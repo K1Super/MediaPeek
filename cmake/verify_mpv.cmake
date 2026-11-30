@@ -1,0 +1,4 @@
+file(SHA256 "${MPV_DLL}" ACTUAL_HASH)
+if(NOT ACTUAL_HASH STREQUAL EXPECTED_HASH)
+    message(FATAL_ERROR "libmpv-2.dll SHA256 mismatch: ${ACTUAL_HASH}")
+endif()

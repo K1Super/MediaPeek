@@ -1,0 +1,8 @@
+component=libmpv
+asset=mpv-dev-lgpl-x86_64-20261130-git-6a98198312.7z
+release=2026-11-30-6a98198312
+archive_sha256=dce3508ee0e3ce68eaad794059ebb819fc06c184239749d7f0abebc636df0734
+dll_sha256=4e617d1867ec70d61c87fb5c625c0f9fabb885cc4655cf896344b5841594789c
+license=LGPL-2.1-or-later
+source=https://github.com/zhongfly/mpv-winbuild
+upstream=https://github.com/mpv-player/mpv

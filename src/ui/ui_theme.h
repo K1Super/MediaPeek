@@ -1,0 +1,42 @@
+#pragma once
+
+#include <d2d1.h>
+
+#include <cstdint>
+
+namespace mediapeek {
+
+// 画布与自绘窗口共用的视觉常量，所有尺寸均为 DIP。
+constexpr uint32_t kCanvasColor = 0xFFFFFF;
+constexpr float kTitleBarHeightDip = 56.0f;
+constexpr float kTitlePaddingDip = 20.0f;
+constexpr float kLogoSizeDip = 30.0f;
+constexpr float kCaptionButtonWidthDip = 46.0f;
+constexpr float kDeleteButtonSizeDip = 34.0f;
+constexpr float kResizeBorderDip = 5.0f;
+
+enum class ChromeButton {
+    None,
+    Delete,
+    Minimize,
+    Maximize,
+    Close,
+};
+
+struct ChromeLayout {
+    D2D1_RECT_F titleBar{};
+    D2D1_RECT_F logo{};
+    D2D1_RECT_F title{};
+    D2D1_RECT_F meta{};
+    D2D1_RECT_F deleteButton{};
+    D2D1_RECT_F minimizeButton{};
+    D2D1_RECT_F maximizeButton{};
+    D2D1_RECT_F closeButton{};
+};
+
+ChromeLayout ComputeChromeLayout(float width, float height, float dpiScale);
+
+// 返回指针下的自绘按钮；是否可用由调用方结合当前媒体状态判断。
+ChromeButton HitTestChromeButton(const ChromeLayout& layout, float x, float y);
+
+}  // namespace mediapeek

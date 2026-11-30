@@ -1,0 +1,77 @@
+#pragma once
+
+#include <windows.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "media/media_list.h"
+
+namespace mediapeek {
+
+class FolderIndex {
+public:
+    struct ScanResult {
+        uint64_t generation = 0;
+        std::wstring directory;
+        std::wstring targetPath;
+        std::vector<MediaItem> items;
+    };
+
+    FolderIndex(HWND notifyWindow, UINT readyMessage);
+    ~FolderIndex();
+
+    FolderIndex(const FolderIndex&) = delete;
+    FolderIndex& operator=(const FolderIndex&) = delete;
+
+    void Open(const std::wstring& filePath);
+    void ApplyScanResult(std::unique_ptr<ScanResult> result);
+
+    const MediaItem* CurrentItem() const { return list_.CurrentItem(); }
+    bool TargetFound() const { return list_.TargetFound(); }
+    bool ContainsPath(const std::wstring& path) const { return list_.ContainsPath(path); }
+    bool IsLoading() const { return list_.IsLoading(); }
+    size_t CurrentIndex() const { return list_.CurrentIndex(); }
+    size_t VisibleOrdinal() const { return list_.VisibleOrdinal(); }
+    size_t VisibleCount() const { return list_.VisibleCount(); }
+    size_t TotalCount() const { return list_.TotalCount(); }
+
+    std::optional<std::wstring> Next() { return list_.Next(); }
+    std::optional<std::wstring> Previous() { return list_.Previous(); }
+    std::optional<PendingDeleteInfo> MarkCurrentPendingDelete() {
+        return list_.MarkCurrentPendingDelete();
+    }
+    void CommitDelete(uint64_t token) { list_.CommitDelete(token); }
+    size_t RollbackDelete(uint64_t token) { return list_.RollbackDelete(token); }
+    std::optional<std::wstring> GetPathByToken(uint64_t token) const {
+        return list_.GetPathByToken(token);
+    }
+
+private:
+    struct ScanRequest {
+        uint64_t generation = 0;
+        std::wstring directory;
+        std::wstring targetPath;
+    };
+
+    void WorkerLoop(std::stop_token stopToken);
+
+    HWND notifyWindow_ = nullptr;
+    UINT readyMessage_ = 0;
+    std::jthread worker_;
+    std::mutex mutex_;
+    std::condition_variable_any condition_;
+    std::optional<ScanRequest> pending_;
+    std::atomic<uint64_t> latestGeneration_{0};
+
+    MediaList list_;
+};
+
+}  // namespace mediapeek

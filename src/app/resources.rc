@@ -1,0 +1,6 @@
+#include <windows.h>
+
+#include "resource_ids.h"
+
+IDI_MEDIAPEEK_APP ICON "assets/mediapeek.ico"
+IDR_MEDIAPEEK_LOGO RCDATA "assets/logo.png"

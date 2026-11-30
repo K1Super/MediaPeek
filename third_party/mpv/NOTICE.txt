@@ -1,0 +1,14 @@
+MediaPeek bundles libmpv-2.dll, an LGPL build of libmpv produced by zhongfly/mpv-winbuild.
+
+Release: 2026-11-30-6a98198312
+Asset: mpv-dev-lgpl-x86_64-20261130-git-6a98198312.7z
+Archive SHA256: dce3508ee0e3ce68eaad794059ebb819fc06c184239749d7f0abebc636df0734
+DLL SHA256: 4e617d1867ec70d61c87fb5c625c0f9fabb885cc4655cf896344b5841594789c
+
+libmpv is licensed under LGPL-2.1-or-later. The full license text is in LICENSE-LGPL-2.1.txt.
+Sources and build scripts:
+- https://github.com/zhongfly/mpv-winbuild
+- https://github.com/mpv-player/mpv
+- https://ffmpeg.org
+
+The DLL is dynamically loaded from the application directory and can be replaced by the user.
