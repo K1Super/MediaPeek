@@ -41,6 +41,7 @@ EditOverlayLayout ComputeEditOverlayLayout(float contentWidth, float contentHeig
                                            bool videoMode) {
     EditOverlayLayout layout;
     layout.videoMode = videoMode;
+    (void)cropping;
     const float scale = std::max(1.0f, dpiScale);
     layout.content = MakeRect(0.0f, topBar, std::max(0.0f, contentWidth),
                               std::max(0.0f, contentHeight));

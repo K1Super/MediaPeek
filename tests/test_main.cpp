@@ -648,8 +648,15 @@ void TestEditOverlayLayout() {
     const EditOverlayLayout video =
         ComputeEditOverlayLayout(1280.0f, 720.0f, 56.0f, 1.0f, false, false, true);
     Expect(video.videoMode, "video dock mode");
-    ExpectNear(video.toolbar.bottom - video.toolbar.top, 48.0f, 0.001f, "video dock height");
-    const D2D1_RECT_F& deleteRect = video.toolbarItems[0];
+    ExpectNear(video.toolbar.bottom - video.toolbar.top, 208.0f, 0.001f, "video dock height");
+    const D2D1_RECT_F& trimRect = video.toolbarItems[1];
+    const EditOverlayHit trimHit =
+        HitTestEditOverlay(video, EditPopup::None, false,
+                           (trimRect.left + trimRect.right) * 0.5f,
+                           (trimRect.top + trimRect.bottom) * 0.5f);
+    Expect(trimHit.insideToolbar && trimHit.action == EditAction::TrimVideo,
+           "video dock trim hit");
+    const D2D1_RECT_F& deleteRect = video.toolbarItems[4];
     const EditOverlayHit videoHit =
         HitTestEditOverlay(video, EditPopup::None, false,
                            (deleteRect.left + deleteRect.right) * 0.5f,
