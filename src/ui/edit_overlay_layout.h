@@ -12,6 +12,7 @@ enum class EditAction {
     FlipHorizontal,
     FlipVertical,
     ToggleCrop,
+    TrimVideo,
     Reset,
     Save,
     SaveAs,

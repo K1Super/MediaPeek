@@ -336,6 +336,9 @@ void EditController::ApplyAction(EditAction action) {
         case EditAction::ToggleCrop:
             EnterCrop();
             break;
+        case EditAction::TrimVideo:
+            // 视频长度调整待后续接入，当前仅保留样式与命中入口。
+            break;
         case EditAction::Reset:
             ResetState();
             SyncViewToState();

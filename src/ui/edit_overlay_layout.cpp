@@ -61,7 +61,7 @@ EditOverlayLayout ComputeEditOverlayLayout(float contentWidth, float contentHeig
         return layout;
     }
 
-    const int itemCount = videoMode ? 1 : 5;
+    const int itemCount = 5;
     const float totalHeight = DockHeight(itemCount) * scale;
     const float dockTop =
         areaTop + std::max(12.0f * scale, (areaHeight - totalHeight) * 0.5f);
@@ -186,8 +186,15 @@ EditOverlayHit HitTestEditOverlay(const EditOverlayLayout& layout, EditPopup pop
     if (layout.videoMode) {
         if (PointInRect(layout.toolbar, x, y)) {
             hit.insideToolbar = true;
-            if (PointInRect(layout.toolbarItems[0], x, y)) {
-                hit.action = EditAction::Delete;
+            const EditAction actions[5] = {
+                EditAction::ToggleCrop, EditAction::TrimVideo, EditAction::Save,
+                EditAction::SaveAs,     EditAction::Delete,
+            };
+            for (int index = 0; index < 5; ++index) {
+                if (PointInRect(layout.toolbarItems[index], x, y)) {
+                    hit.action = actions[index];
+                    return hit;
+                }
             }
         }
         return hit;

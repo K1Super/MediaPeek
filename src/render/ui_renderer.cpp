@@ -61,6 +61,7 @@ void UiRenderer::Shutdown() {
     titleFormat_.Reset();
     brandFormat_.Reset();
     statusFormat_.Reset();
+    toastFormat_.Reset();
     ellipsisSign_.Reset();
     barBrush_.Reset();
     hairlineBrush_.Reset();
@@ -138,6 +139,7 @@ void UiRenderer::CreateTextFormats() {
     titleFormat_.Reset();
     brandFormat_.Reset();
     statusFormat_.Reset();
+    toastFormat_.Reset();
     ellipsisSign_.Reset();
     if (!dwriteFactory_) {
         return;
@@ -152,6 +154,9 @@ void UiRenderer::CreateTextFormats() {
     dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                      12.0f * scale, L"zh-CN", &statusFormat_);
+    dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     12.0f * scale, L"zh-CN", &toastFormat_);
 
     const auto configure = [](IDWriteTextFormat* format, DWRITE_TEXT_ALIGNMENT alignment) {
         if (format != nullptr) {
@@ -163,6 +168,7 @@ void UiRenderer::CreateTextFormats() {
     configure(titleFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
     configure(brandFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
     configure(statusFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+    configure(toastFormat_.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
 
     if (titleFormat_) {
         ComPtr<IDWriteInlineObject> sign;
@@ -290,7 +296,7 @@ void UiRenderer::DrawChrome(const ChromePaintState& state) {
 
 // 底部居中媒体索引：第几个 / 总数，轻玻璃键保证在任意画面上都可读。
 void UiRenderer::DrawMediaCounter(const ChromePaintState& state, float scale) {
-    if (state.counter.empty() || !statusFormat_ || !dwriteFactory_ || !toastSurfaceBrush_ ||
+    if (state.counter.empty() || !toastFormat_ || !dwriteFactory_ || !toastSurfaceBrush_ ||
         !toastBorderBrush_ || !toastTextBrush_) {
         return;
     }
@@ -302,7 +308,7 @@ void UiRenderer::DrawMediaCounter(const ChromePaintState& state, float scale) {
     Microsoft::WRL::ComPtr<IDWriteTextLayout> textLayout;
     if (FAILED(dwriteFactory_->CreateTextLayout(
             state.counter.c_str(), static_cast<UINT32>(state.counter.size()),
-            statusFormat_.Get(), 320.0f * scale, 26.0f * scale,
+            toastFormat_.Get(), 320.0f * scale, 26.0f * scale,
             textLayout.GetAddressOf()))) {
         return;
     }
@@ -311,8 +317,7 @@ void UiRenderer::DrawMediaCounter(const ChromePaintState& state, float scale) {
         return;
     }
     const float height = 26.0f * scale;
-    const float width =
-        std::max(56.0f * scale, metrics.widthIncludingTrailingWhitespace + paddingX * 2.0f);
+    const float width = std::max(56.0f * scale, metrics.width + paddingX * 2.0f);
     const float bottom = state.height - state.bottomInset - 16.0f * scale;
     const float left = (state.width - width) * 0.5f;
     const D2D1_RECT_F pill = D2D1::RectF(left, bottom - height, left + width, bottom);
@@ -329,28 +334,25 @@ void UiRenderer::DrawMediaCounter(const ChromePaintState& state, float scale) {
     const D2D1_RECT_F textRect =
         D2D1::RectF(pill.left + paddingX, pill.top, pill.right - paddingX, pill.bottom);
     context_->DrawText(state.counter.c_str(), static_cast<UINT32>(state.counter.size()),
-                       statusFormat_.Get(), textRect, toastTextBrush_.Get(),
+                       toastFormat_.Get(), textRect, toastTextBrush_.Get(),
                        D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }
 
 // 顶部居中 Toast：半透明白色玻璃基底 + 细描边，随状态时间线淡入淡出。
 void UiRenderer::DrawStatusToast(const ChromePaintState& state, const ChromeLayout& layout,
                                  float scale) {
-    if (state.status.empty() || !statusFormat_ || !dwriteFactory_ || !toastSurfaceBrush_ ||
-        !toastBorderBrush_ || !toastTextBrush_) {
+    if (state.status.empty() || state.statusOpacity <= 0.01f || !toastFormat_ ||
+        !dwriteFactory_ || !toastSurfaceBrush_ || !toastBorderBrush_ || !toastTextBrush_) {
         return;
     }
     const float opacity = std::clamp(state.statusOpacity, 0.0f, 1.0f);
-    if (opacity <= 0.01f) {
-        return;
-    }
     const float paddingX = 20.0f * scale;
     const float maxWidth = std::max(160.0f * scale, state.width - 96.0f * scale);
     const float maxTextWidth = maxWidth - paddingX * 2.0f;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> textLayout;
     if (FAILED(dwriteFactory_->CreateTextLayout(
             state.status.c_str(), static_cast<UINT32>(state.status.size()),
-            statusFormat_.Get(), maxTextWidth, 40.0f * scale,
+            toastFormat_.Get(), maxTextWidth, 40.0f * scale,
             textLayout.GetAddressOf()))) {
         return;
     }
@@ -358,7 +360,7 @@ void UiRenderer::DrawStatusToast(const ChromePaintState& state, const ChromeLayo
     if (FAILED(textLayout->GetMetrics(&metrics))) {
         return;
     }
-    const float textWidth = std::min(metrics.widthIncludingTrailingWhitespace, maxTextWidth);
+    const float textWidth = std::min(metrics.width, maxTextWidth);
     const float height = 36.0f * scale;
     const float width = std::max(120.0f * scale, textWidth + paddingX * 2.0f);
     const float top = state.fullscreen ? 16.0f * scale
@@ -379,7 +381,7 @@ void UiRenderer::DrawStatusToast(const ChromePaintState& state, const ChromeLayo
     const D2D1_RECT_F textRect =
         D2D1::RectF(toast.left + paddingX, toast.top, toast.right - paddingX, toast.bottom);
     context_->DrawText(state.status.c_str(), static_cast<UINT32>(state.status.size()),
-                       statusFormat_.Get(), textRect, toastTextBrush_.Get(),
+                       toastFormat_.Get(), textRect, toastTextBrush_.Get(),
                        D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }
 

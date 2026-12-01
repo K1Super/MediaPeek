@@ -149,6 +149,26 @@ void DrawCropGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float s
                       IconPoint(rect, 6.65f, -7.15f, scale), brush, stroke);
 }
 
+// 调整长度：两端裁剪把手 + 双向箭头，表达在视频首尾之间调整范围。
+void DrawTrimGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
+                   ID2D1Brush* brush) {
+    const float stroke = 1.35f * scale;
+    StrokeLine(context, IconPoint(rect, -6.4f, -5.4f, scale),
+               IconPoint(rect, -6.4f, 5.4f, scale), brush, stroke);
+    StrokeLine(context, IconPoint(rect, 6.4f, -5.4f, scale),
+               IconPoint(rect, 6.4f, 5.4f, scale), brush, stroke);
+    StrokeLine(context, IconPoint(rect, -3.4f, 0.0f, scale),
+               IconPoint(rect, 3.4f, 0.0f, scale), brush, stroke);
+    StrokeLine(context, IconPoint(rect, -3.4f, 0.0f, scale),
+               IconPoint(rect, -1.6f, -1.45f, scale), brush, stroke);
+    StrokeLine(context, IconPoint(rect, -3.4f, 0.0f, scale),
+               IconPoint(rect, -1.6f, 1.45f, scale), brush, stroke);
+    StrokeLine(context, IconPoint(rect, 3.4f, 0.0f, scale),
+               IconPoint(rect, 1.6f, -1.45f, scale), brush, stroke);
+    StrokeLine(context, IconPoint(rect, 3.4f, 0.0f, scale),
+               IconPoint(rect, 1.6f, 1.45f, scale), brush, stroke);
+}
+
 void DrawResetGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
                     ID2D1Brush* brush) {
     FillIconGeometry(context, rect, scale, brush, kResetIcon);

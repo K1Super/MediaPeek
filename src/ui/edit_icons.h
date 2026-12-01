@@ -22,6 +22,8 @@ void DrawFlipGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float s
                    ID2D1Brush* brush, bool vertical);
 void DrawCropGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
                    ID2D1Brush* brush);
+void DrawTrimGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
+                   ID2D1Brush* brush);
 void DrawResetGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
                     ID2D1Brush* brush);
 void DrawSaveGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,

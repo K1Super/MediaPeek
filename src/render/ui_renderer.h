@@ -86,6 +86,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> brandFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> statusFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> toastFormat_;
     Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsisSign_;
 
     HINSTANCE instance_ = nullptr;

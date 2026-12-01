@@ -26,7 +26,7 @@ namespace {
 
 constexpr wchar_t kWindowClass[] = L"MediaPeek.MainWindow";
 constexpr UINT_PTR kStatusTimerId = 1;
-constexpr UINT kStatusDurationMs = 5000;
+constexpr UINT kStatusDurationMs = 2000;
 constexpr UINT_PTR kCounterTimerId = 2;
 
 void GetClientSize(HWND hwnd, uint32_t& width, uint32_t& height) {

@@ -66,8 +66,13 @@ void EditController::DrawOverlay(ID2D1DeviceContext* context, float width, float
 void EditController::DrawToolbar(ID2D1DeviceContext* context,
                                  const EditOverlayLayout& layout) {
     const float scale = std::max(1.0f, dpiScale_);
-    edit_icons::DrawSurface(context, layout.toolbar, scale, surfaceBrush_.Get(),
-                            hairlineBrush_.Get());
+    const float panelRadius = kGlassPanelRadiusDip * scale;
+    context->FillRoundedRectangle(
+        D2D1::RoundedRect(layout.toolbar, panelRadius, panelRadius),
+        glassPanelBrush_.Get());
+    context->DrawRoundedRectangle(
+        D2D1::RoundedRect(layout.toolbar, panelRadius, panelRadius),
+        glassBorderBrush_.Get(), 1.0f);
 
     const EditAction itemActions[5] = {
         EditAction::ToggleCrop, EditAction::Reset, EditAction::Save,
@@ -109,19 +114,55 @@ void EditController::DrawToolbar(ID2D1DeviceContext* context,
 void EditController::DrawVideoDock(ID2D1DeviceContext* context,
                                    const EditOverlayLayout& layout) {
     const float scale = std::max(1.0f, dpiScale_);
-    edit_icons::DrawSurface(context, layout.toolbar, scale, surfaceBrush_.Get(),
-                            hairlineBrush_.Get());
-    const D2D1_RECT_F& rect = layout.toolbarItems[0];
-    const bool hovered =
-        hoverAction_ == EditAction::Delete || pressedAction_ == EditAction::Delete;
-    edit_icons::DrawHoverFill(context, rect, scale,
-                              pressedAction_ == EditAction::Delete ? pressedBrush_.Get()
-                                                                   : hoverBrush_.Get(),
-                              hovered);
-    edit_icons::DrawDeleteGlyph(context, rect, scale,
-                                hovered ? errorBrush_.Get() : textBrush_.Get());
-    if (hovered) {
-        edit_icons::DrawTooltip(context, layout.content, rect, L"删除", scale,
+    const float panelRadius = kGlassPanelRadiusDip * scale;
+    context->FillRoundedRectangle(
+        D2D1::RoundedRect(layout.toolbar, panelRadius, panelRadius),
+        glassPanelBrush_.Get());
+    context->DrawRoundedRectangle(
+        D2D1::RoundedRect(layout.toolbar, panelRadius, panelRadius),
+        glassBorderBrush_.Get(), 1.0f);
+    const EditAction itemActions[5] = {
+        EditAction::ToggleCrop, EditAction::TrimVideo, EditAction::Save,
+        EditAction::SaveAs,     EditAction::Delete,
+    };
+    const wchar_t* labels[5] = {L"裁剪", L"调整长度", L"保存", L"另存为", L"删除"};
+    int hoverIndex = -1;
+    for (int index = 0; index < 5; ++index) {
+        const D2D1_RECT_F& rect = layout.toolbarItems[index];
+        const EditAction action = itemActions[index];
+        const bool hovered = IsHovered(hoverAction_, action, pressedAction_);
+        if (hovered) {
+            hoverIndex = index;
+        }
+        edit_icons::DrawHoverFill(context, rect, scale,
+                                  pressedAction_ == action ? pressedBrush_.Get()
+                                                           : hoverBrush_.Get(),
+                                  hovered);
+        ID2D1Brush* brush = textBrush_.Get();
+        if (index == 4 && hovered) {
+            brush = errorBrush_.Get();
+        }
+        switch (index) {
+            case 0:
+                edit_icons::DrawCropGlyph(context, rect, scale, brush);
+                break;
+            case 1:
+                edit_icons::DrawTrimGlyph(context, rect, scale, brush);
+                break;
+            case 2:
+                edit_icons::DrawSaveGlyph(context, rect, scale, brush);
+                break;
+            case 3:
+                edit_icons::DrawSaveAsGlyph(context, rect, scale, brush);
+                break;
+            default:
+                edit_icons::DrawDeleteGlyph(context, rect, scale, brush);
+                break;
+        }
+    }
+    if (hoverIndex >= 0) {
+        edit_icons::DrawTooltip(context, layout.content,
+                                layout.toolbarItems[hoverIndex], labels[hoverIndex], scale,
                                 surfaceBrush_.Get(), hairlineBrush_.Get(),
                                 secondaryBrush_.Get(), smallFormat_.Get());
     }
