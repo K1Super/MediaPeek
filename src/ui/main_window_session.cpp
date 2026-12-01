@@ -35,9 +35,10 @@ void MainWindow::OnSessionEvent(MediaSession::Event event) {
                 uint32_t width = 0;
                 uint32_t height = 0;
                 ClientSize(hwnd_, width, height);
-                viewState_.SetViewport(std::max(1.0f, static_cast<float>(width)),
-                                       std::max(1.0f, static_cast<float>(height)),
-                                       ViewportTop(), ContentMargin());
+                viewState_.SetViewport(
+                    std::max(1.0f, static_cast<float>(width)),
+                    std::max(1.0f, static_cast<float>(height) - ViewportBottomInset()),
+                    ViewportTop(), ContentMargin());
                 viewState_.SetImage(image->width, image->height);
             }
             if (editController_) {
@@ -53,9 +54,10 @@ void MainWindow::OnSessionEvent(MediaSession::Event event) {
                 uint32_t width = 0;
                 uint32_t height = 0;
                 ClientSize(hwnd_, width, height);
-                viewState_.SetViewport(std::max(1.0f, static_cast<float>(width)),
-                                       std::max(1.0f, static_cast<float>(height)),
-                                       ViewportTop(), ContentMargin());
+                viewState_.SetViewport(
+                    std::max(1.0f, static_cast<float>(width)),
+                    std::max(1.0f, static_cast<float>(height) - ViewportBottomInset()),
+                    ViewportTop(), ContentMargin());
                 viewState_.SetContentSize(image->width, image->height);
             }
             if (editController_) {

@@ -224,6 +224,10 @@ void EditController::RequestRender() {
 
 const ImageBitmap* EditController::CurrentImage() const { return session_.image(); }
 
+float EditController::CropReservedPixels() const {
+    return cropping_ ? 60.0f * std::max(1.0f, dpiScale_) : 0.0f;
+}
+
 void EditController::RefreshSource() {
     const ImageBitmap* image = CurrentImage();
     hasSource_ = image != nullptr && !session_.current_path().empty() &&

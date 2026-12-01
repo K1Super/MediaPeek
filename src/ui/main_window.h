@@ -58,6 +58,7 @@ private:
     float TopBarHeight() const;
     float ContentMargin() const;
     float ViewportTop() const;
+    float ViewportBottomInset() const;
     std::wstring IndexText() const;
     void HandleDeviceLost();
     void FailAndCloseRenderer(const wchar_t* text);

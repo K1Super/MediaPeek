@@ -46,9 +46,10 @@ void MainWindow::Render() {
     if (videoActive) {
         video->Draw(renderer_, TopBarHeight());
     } else {
-        viewState_.SetViewport(std::max(1.0f, static_cast<float>(width)),
-                               std::max(1.0f, static_cast<float>(height)), ViewportTop(),
-                               ContentMargin());
+        viewState_.SetViewport(
+            std::max(1.0f, static_cast<float>(width)),
+            std::max(1.0f, static_cast<float>(height) - ViewportBottomInset()),
+            ViewportTop(), ContentMargin());
         if (const ImageBitmap* image = mediaSession_ ? mediaSession_->image() : nullptr) {
             D2D1_MATRIX_3X2_F transform = viewState_.Transform();
             if (preview) {

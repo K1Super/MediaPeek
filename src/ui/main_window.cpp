@@ -180,9 +180,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 const uint32_t height = HIWORD(lParam);
                 if (width > 0 && height > 0) {
                     renderer_.Resize(width, height);
-                    viewState_.SetViewport(std::max(1.0f, static_cast<float>(width)),
-                                           std::max(1.0f, static_cast<float>(height)),
-                                           ViewportTop(), ContentMargin());
+                    viewState_.SetViewport(
+                        std::max(1.0f, static_cast<float>(width)),
+                        std::max(1.0f, static_cast<float>(height) - ViewportBottomInset()),
+                        ViewportTop(), ContentMargin());
                     RequestRender();
                 }
             }
@@ -203,9 +204,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             uint32_t height = 0;
             GetClientSize(hwnd_, width, height);
             renderer_.Resize(width, height);
-            viewState_.SetViewport(std::max(1.0f, static_cast<float>(width)),
-                                   std::max(1.0f, static_cast<float>(height)),
-                                   ViewportTop(), ContentMargin());
+            viewState_.SetViewport(
+                std::max(1.0f, static_cast<float>(width)),
+                std::max(1.0f, static_cast<float>(height) - ViewportBottomInset()),
+                ViewportTop(), ContentMargin());
             RequestRender();
             return 0;
         }
@@ -584,13 +586,18 @@ void MainWindow::RefitIfNeeded() {
     uint32_t width = 0;
     uint32_t height = 0;
     GetClientSize(hwnd_, width, height);
-    viewState_.SetViewport(std::max(1.0f, static_cast<float>(width)),
-                           std::max(1.0f, static_cast<float>(height)), ViewportTop(),
-                           ContentMargin());
+    viewState_.SetViewport(
+        std::max(1.0f, static_cast<float>(width)),
+        std::max(1.0f, static_cast<float>(height) - ViewportBottomInset()), ViewportTop(),
+        ContentMargin());
 }
 
 float MainWindow::ViewportTop() const {
     return TopBarHeight();
+}
+
+float MainWindow::ViewportBottomInset() const {
+    return editController_ ? editController_->CropReservedPixels() : 0.0f;
 }
 
 float MainWindow::DpiScale() const {

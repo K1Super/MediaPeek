@@ -49,6 +49,8 @@ public:
     bool cropping() const { return cropping_; }
     bool dirty() const { return dirty_; }
     bool has_source() const { return hasSource_; }
+    // 裁剪底栏占用的窗口底部高度，裁剪时画面视口需上移让出空间。
+    float CropReservedPixels() const;
 
     // 离开当前图像前确认未保存修改；返回 true 表示允许继续。
     bool CanLeave();
