@@ -11,7 +11,8 @@ if (-not $OutputDir) {
     $OutputDir = Join-Path $root 'dist'
 }
 
-$required = @('MediaPeek.exe', 'libmpv-2.dll', 'libmpv-NOTICE.txt', 'libmpv-LICENSE-LGPL-2.1.txt')
+$required = @('MediaPeek.exe', 'libmpv-2.dll', 'libmpv-NOTICE.txt',
+              'libmpv-LICENSE-LGPL-2.1.txt', 'jpeg-turbo-LICENSE.md', 'jpeg-turbo-README.ijg')
 foreach ($name in $required) {
     $path = Join-Path $sourceDir $name
     if (-not (Test-Path $path)) {

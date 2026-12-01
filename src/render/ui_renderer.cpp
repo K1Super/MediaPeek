@@ -43,9 +43,14 @@ bool UiRenderer::Initialize(ID2D1DeviceContext* context, HINSTANCE instance) {
         return false;
     }
     if (!CreateDeviceResources()) {
+        Shutdown();
         return false;
     }
     CreateTextFormats();
+    if (!titleFormat_ || !brandFormat_ || !statusFormat_) {
+        Shutdown();
+        return false;
+    }
     LoadIcon(IDR_MEDIAPEEK_LOGO, logo_);
     return true;
 }
@@ -55,7 +60,6 @@ void UiRenderer::Shutdown() {
     playGeometry_.Reset();
     titleFormat_.Reset();
     brandFormat_.Reset();
-    metaFormat_.Reset();
     statusFormat_.Reset();
     ellipsisSign_.Reset();
     barBrush_.Reset();
@@ -72,6 +76,9 @@ void UiRenderer::Shutdown() {
     inkAccentBrush_.Reset();
     borderBrush_.Reset();
     borderInactiveBrush_.Reset();
+    toastSurfaceBrush_.Reset();
+    toastBorderBrush_.Reset();
+    toastTextBrush_.Reset();
     dwriteFactory_.Reset();
     wicFactory_.Reset();
     context_.Reset();
@@ -101,6 +108,9 @@ bool UiRenderer::CreateDeviceResources() {
     inkAccentBrush_.Attach(CreateBrush(context_.Get(), 0x1A1A1A));
     borderBrush_.Attach(CreateBrush(context_.Get(), 0xD2D2D2));
     borderInactiveBrush_.Attach(CreateBrush(context_.Get(), 0xE4E4E4));
+    toastSurfaceBrush_.Attach(CreateBrush(context_.Get(), 0xFFFFFF));
+    toastBorderBrush_.Attach(CreateBrush(context_.Get(), 0x000000));
+    toastTextBrush_.Attach(CreateBrush(context_.Get(), 0x1A1A1A));
 
     Microsoft::WRL::ComPtr<ID2D1Factory> factory;
     context_->GetFactory(&factory);
@@ -117,13 +127,16 @@ bool UiRenderer::CreateDeviceResources() {
             }
         }
     }
-    return barBrush_ && textBrush_ && secondaryBrush_ && dangerBrush_;
+    return barBrush_ && hairlineBrush_ && textBrush_ && secondaryBrush_ && mutedBrush_ &&
+           hoverBrush_ && pressedBrush_ && dangerBrush_ && closeHoverBrush_ &&
+           videoBarBrush_ && trackBrush_ && inkAccentBrush_ && borderBrush_ &&
+           borderInactiveBrush_ && toastSurfaceBrush_ && toastBorderBrush_ &&
+           toastTextBrush_ && playGeometry_;
 }
 
 void UiRenderer::CreateTextFormats() {
     titleFormat_.Reset();
     brandFormat_.Reset();
-    metaFormat_.Reset();
     statusFormat_.Reset();
     ellipsisSign_.Reset();
     if (!dwriteFactory_) {
@@ -138,9 +151,6 @@ void UiRenderer::CreateTextFormats() {
                                      14.5f * scale, L"zh-CN", &brandFormat_);
     dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                     12.0f * scale, L"zh-CN", &metaFormat_);
-    dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                      12.0f * scale, L"zh-CN", &statusFormat_);
 
     const auto configure = [](IDWriteTextFormat* format, DWRITE_TEXT_ALIGNMENT alignment) {
@@ -152,7 +162,6 @@ void UiRenderer::CreateTextFormats() {
     };
     configure(titleFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
     configure(brandFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
-    configure(metaFormat_.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
     configure(statusFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
     if (titleFormat_) {
@@ -248,13 +257,7 @@ void UiRenderer::DrawChrome(const ChromePaintState& state) {
                                    D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             }
         }
-        if (!state.meta.empty() && metaFormat_) {
-            context_->DrawText(state.meta.c_str(), static_cast<UINT32>(state.meta.size()),
-                               metaFormat_.Get(), layout.meta, secondaryBrush_.Get(),
-                               D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-        }
 
-        DrawDeleteButton(state, layout, scale);
         DrawCaptionButtons(state, layout, scale);
 
         if (!state.hasMedia && !state.videoActive && logo_) {
@@ -269,19 +272,6 @@ void UiRenderer::DrawChrome(const ChromePaintState& state) {
             context_->DrawBitmap(logo_.Get(), iconRect, 0.18f,
                                  D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
-
-        if (!state.status.empty() && statusFormat_) {
-            const float padding = kTitlePaddingDip * scale;
-            const float statusHeight = 22.0f * scale;
-            const float bottom = state.height - state.bottomInset - 16.0f * scale;
-            ID2D1Brush* brush = state.statusError ? dangerBrush_.Get() : secondaryBrush_.Get();
-            context_->DrawText(state.status.c_str(),
-                               static_cast<UINT32>(state.status.size()), statusFormat_.Get(),
-                               D2D1::RectF(padding, bottom - statusHeight, state.width - padding,
-                                           bottom),
-                               brush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                               DWRITE_MEASURING_MODE_NATURAL);
-        }
     }
 
     if (state.videoActive) {
@@ -293,55 +283,108 @@ void UiRenderer::DrawChrome(const ChromePaintState& state) {
         context_->DrawRectangle(D2D1::RectF(0.5f, 0.5f, state.width - 0.5f, state.height - 0.5f),
                                 border, 1.0f);
     }
+
+    DrawMediaCounter(state, scale);
+    DrawStatusToast(state, layout, scale);
 }
 
-void UiRenderer::DrawDeleteButton(const ChromePaintState& state, const ChromeLayout& layout,
-                                  float scale) {
-    const bool enabled = state.hasMedia;
-    const bool highlighted =
-        enabled && (state.hovered == ChromeButton::Delete || state.pressed == ChromeButton::Delete);
-    if (highlighted) {
-        ID2D1Brush* fill =
-            state.pressed == ChromeButton::Delete ? pressedBrush_.Get() : hoverBrush_.Get();
-        context_->FillRoundedRectangle(
-            D2D1::RoundedRect(layout.deleteButton, 8.0f * scale, 8.0f * scale), fill);
+// 底部居中媒体索引：第几个 / 总数，轻玻璃键保证在任意画面上都可读。
+void UiRenderer::DrawMediaCounter(const ChromePaintState& state, float scale) {
+    if (state.counter.empty() || !statusFormat_ || !dwriteFactory_ || !toastSurfaceBrush_ ||
+        !toastBorderBrush_ || !toastTextBrush_) {
+        return;
     }
-
-    ID2D1Brush* glyph = mutedBrush_.Get();
-    if (enabled) {
-        glyph = highlighted ? dangerBrush_.Get() : secondaryBrush_.Get();
+    const float opacity = std::clamp(state.counterOpacity, 0.0f, 1.0f);
+    if (opacity <= 0.01f) {
+        return;
     }
+    const float paddingX = 13.0f * scale;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> textLayout;
+    if (FAILED(dwriteFactory_->CreateTextLayout(
+            state.counter.c_str(), static_cast<UINT32>(state.counter.size()),
+            statusFormat_.Get(), 320.0f * scale, 26.0f * scale,
+            textLayout.GetAddressOf()))) {
+        return;
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(textLayout->GetMetrics(&metrics))) {
+        return;
+    }
+    const float height = 26.0f * scale;
+    const float width =
+        std::max(56.0f * scale, metrics.widthIncludingTrailingWhitespace + paddingX * 2.0f);
+    const float bottom = state.height - state.bottomInset - 16.0f * scale;
+    const float left = (state.width - width) * 0.5f;
+    const D2D1_RECT_F pill = D2D1::RectF(left, bottom - height, left + width, bottom);
+    const float radius = kGlassChipRadiusDip * scale;
 
-    const float centerX = (layout.deleteButton.left + layout.deleteButton.right) * 0.5f;
-    const float centerY = (layout.deleteButton.top + layout.deleteButton.bottom) * 0.5f;
-    const float stroke = 1.3f * scale;
-    context_->DrawLine(D2D1::Point2F(centerX - 7.0f * scale, centerY - 5.5f * scale),
-                       D2D1::Point2F(centerX + 7.0f * scale, centerY - 5.5f * scale), glyph,
-                       stroke);
-    context_->DrawLine(D2D1::Point2F(centerX - 2.5f * scale, centerY - 8.0f * scale),
-                       D2D1::Point2F(centerX + 2.5f * scale, centerY - 8.0f * scale), glyph,
-                       stroke);
-    context_->DrawRoundedRectangle(
-        D2D1::RoundedRect(
-            D2D1::RectF(centerX - 5.0f * scale, centerY - 2.5f * scale,
-                        centerX + 5.0f * scale, centerY + 8.0f * scale),
-            1.8f * scale, 1.8f * scale),
-        glyph, stroke);
-    context_->DrawLine(D2D1::Point2F(centerX - 1.7f * scale, centerY + 0.5f * scale),
-                       D2D1::Point2F(centerX - 1.7f * scale, centerY + 4.5f * scale), glyph,
-                       stroke * 0.9f);
-    context_->DrawLine(D2D1::Point2F(centerX + 1.7f * scale, centerY + 0.5f * scale),
-                       D2D1::Point2F(centerX + 1.7f * scale, centerY + 4.5f * scale), glyph,
-                       stroke * 0.9f);
+    toastSurfaceBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassSurfaceAlpha * opacity));
+    toastBorderBrush_->SetColor(D2D1::ColorF(0x000000, kGlassBorderAlpha * opacity));
+    toastTextBrush_->SetColor(D2D1::ColorF(0x1A1A1A, opacity));
+
+    context_->FillRoundedRectangle(D2D1::RoundedRect(pill, radius, radius),
+                                   toastSurfaceBrush_.Get());
+    context_->DrawRoundedRectangle(D2D1::RoundedRect(pill, radius, radius),
+                                   toastBorderBrush_.Get(), 1.0f);
+    const D2D1_RECT_F textRect =
+        D2D1::RectF(pill.left + paddingX, pill.top, pill.right - paddingX, pill.bottom);
+    context_->DrawText(state.counter.c_str(), static_cast<UINT32>(state.counter.size()),
+                       statusFormat_.Get(), textRect, toastTextBrush_.Get(),
+                       D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+}
+
+// 顶部居中 Toast：半透明白色玻璃基底 + 细描边，随状态时间线淡入淡出。
+void UiRenderer::DrawStatusToast(const ChromePaintState& state, const ChromeLayout& layout,
+                                 float scale) {
+    if (state.status.empty() || !statusFormat_ || !dwriteFactory_ || !toastSurfaceBrush_ ||
+        !toastBorderBrush_ || !toastTextBrush_) {
+        return;
+    }
+    const float opacity = std::clamp(state.statusOpacity, 0.0f, 1.0f);
+    if (opacity <= 0.01f) {
+        return;
+    }
+    const float paddingX = 20.0f * scale;
+    const float maxWidth = std::max(160.0f * scale, state.width - 96.0f * scale);
+    const float maxTextWidth = maxWidth - paddingX * 2.0f;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> textLayout;
+    if (FAILED(dwriteFactory_->CreateTextLayout(
+            state.status.c_str(), static_cast<UINT32>(state.status.size()),
+            statusFormat_.Get(), maxTextWidth, 40.0f * scale,
+            textLayout.GetAddressOf()))) {
+        return;
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(textLayout->GetMetrics(&metrics))) {
+        return;
+    }
+    const float textWidth = std::min(metrics.widthIncludingTrailingWhitespace, maxTextWidth);
+    const float height = 36.0f * scale;
+    const float width = std::max(120.0f * scale, textWidth + paddingX * 2.0f);
+    const float top = state.fullscreen ? 16.0f * scale
+                                       : layout.titleBar.bottom + 12.0f * scale;
+    const float left = (state.width - width) * 0.5f;
+    const D2D1_RECT_F toast = D2D1::RectF(left, top, left + width, top + height);
+    const float radius = kGlassPanelRadiusDip * scale;
+
+    toastSurfaceBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassStrongAlpha * opacity));
+    toastBorderBrush_->SetColor(
+        D2D1::ColorF(0x000000, kGlassBorderStrongAlpha * opacity));
+    toastTextBrush_->SetColor(D2D1::ColorF(state.statusError ? 0xB3261E : 0x1A1A1A, opacity));
+
+    context_->FillRoundedRectangle(D2D1::RoundedRect(toast, radius, radius),
+                                   toastSurfaceBrush_.Get());
+    context_->DrawRoundedRectangle(D2D1::RoundedRect(toast, radius, radius),
+                                   toastBorderBrush_.Get(), 1.0f);
+    const D2D1_RECT_F textRect =
+        D2D1::RectF(toast.left + paddingX, toast.top, toast.right - paddingX, toast.bottom);
+    context_->DrawText(state.status.c_str(), static_cast<UINT32>(state.status.size()),
+                       statusFormat_.Get(), textRect, toastTextBrush_.Get(),
+                       D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }
 
 void UiRenderer::DrawCaptionButtons(const ChromePaintState& state, const ChromeLayout& layout,
                                     float scale) {
-    const float separatorX = layout.minimizeButton.left - 6.0f * scale;
-    context_->DrawLine(D2D1::Point2F(separatorX, layout.titleBar.bottom * 0.34f),
-                       D2D1::Point2F(separatorX, layout.titleBar.bottom * 0.66f),
-                       hairlineBrush_.Get(), 1.0f);
-
     const ChromeButton buttons[] = {ChromeButton::Minimize, ChromeButton::Maximize,
                                     ChromeButton::Close};
     const D2D1_RECT_F rects[] = {layout.minimizeButton, layout.maximizeButton,
@@ -351,9 +394,14 @@ void UiRenderer::DrawCaptionButtons(const ChromePaintState& state, const ChromeL
         const D2D1_RECT_F& rect = rects[index];
         const bool highlighted = state.hovered == button || state.pressed == button;
         if (highlighted) {
+            // 选中底色取正方形并略收高度，与窗口标题栏的留白保持克制。
+            const float side =
+                std::min(rect.right - rect.left, rect.bottom - rect.top) - 8.0f * scale;
+            const float centerX = (rect.left + rect.right) * 0.5f;
+            const float centerY = (rect.top + rect.bottom) * 0.5f;
             const D2D1_RECT_F fill =
-                D2D1::RectF(rect.left + 4.0f * scale, rect.top + 6.0f * scale,
-                            rect.right - 4.0f * scale, rect.bottom - 6.0f * scale);
+                D2D1::RectF(centerX - side * 0.5f, centerY - side * 0.5f,
+                            centerX + side * 0.5f, centerY + side * 0.5f);
             ID2D1Brush* brush = hoverBrush_.Get();
             if (button == ChromeButton::Close) {
                 brush = closeHoverBrush_.Get();
@@ -376,8 +424,8 @@ void UiRenderer::DrawCaptionGlyph(ChromeButton button, const D2D1_RECT_F& rect,
     const float stroke = 1.2f * scale;
     switch (button) {
         case ChromeButton::Minimize:
-            context_->DrawLine(D2D1::Point2F(centerX - 5.0f * scale, centerY + 3.0f * scale),
-                               D2D1::Point2F(centerX + 5.0f * scale, centerY + 3.0f * scale),
+            context_->DrawLine(D2D1::Point2F(centerX - 5.0f * scale, centerY),
+                               D2D1::Point2F(centerX + 5.0f * scale, centerY),
                                brush, stroke);
             break;
         case ChromeButton::Maximize:

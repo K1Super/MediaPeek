@@ -153,13 +153,6 @@ ChromeButton WindowChrome::ButtonAt(HWND hwnd, POINT client, bool fullscreen) co
                                static_cast<float>(client.y));
 }
 
-bool WindowChrome::IsEnabled(ChromeButton button, bool hasMedia) {
-    if (button == ChromeButton::Delete) {
-        return hasMedia;
-    }
-    return button != ChromeButton::None;
-}
-
 LRESULT WindowChrome::HitTest(HWND hwnd, POINT client, bool fullscreen) const {
     if (hwnd == nullptr) {
         return HTCLIENT;
@@ -211,19 +204,19 @@ LRESULT WindowChrome::HitTest(HWND hwnd, POINT client, bool fullscreen) const {
     return HTCLIENT;
 }
 
-bool WindowChrome::OnLButtonDown(HWND hwnd, POINT client, bool fullscreen, bool hasMedia) {
+bool WindowChrome::OnLButtonDown(HWND hwnd, POINT client, bool fullscreen) {
     if (fullscreen || static_cast<float>(client.y) >= TitleBarHeight(fullscreen)) {
         return false;
     }
     const ChromeButton button = ButtonAt(hwnd, client, fullscreen);
-    if (button != ChromeButton::None && IsEnabled(button, hasMedia)) {
+    if (button != ChromeButton::None) {
         pressed_ = button;
         SetCapture(hwnd);
     }
     return true;
 }
 
-bool WindowChrome::OnLButtonUp(HWND hwnd, POINT client, bool fullscreen, bool hasMedia,
+bool WindowChrome::OnLButtonUp(HWND hwnd, POINT client, bool fullscreen,
                                ChromeButton& action) {
     action = ChromeButton::None;
     if (pressed_ == ChromeButton::None) {
@@ -233,7 +226,7 @@ bool WindowChrome::OnLButtonUp(HWND hwnd, POINT client, bool fullscreen, bool ha
     pressed_ = ChromeButton::None;
     ReleaseCapture();
     const ChromeButton hit = ButtonAt(hwnd, client, fullscreen);
-    if (hit == button && IsEnabled(button, hasMedia)) {
+    if (hit == button) {
         action = button;
     }
     return true;
@@ -256,13 +249,11 @@ bool WindowChrome::OnMouseLeave() {
     return true;
 }
 
-bool WindowChrome::UpdateCursor(HWND hwnd, POINT client, bool fullscreen,
-                                bool hasMedia) const {
-    const ChromeButton button = ButtonAt(hwnd, client, fullscreen);
-    if (button == ChromeButton::None) {
+bool WindowChrome::UpdateCursor(HWND hwnd, POINT client, bool fullscreen) const {
+    if (ButtonAt(hwnd, client, fullscreen) == ChromeButton::None) {
         return false;
     }
-    SetCursor(LoadCursorW(nullptr, IsEnabled(button, hasMedia) ? IDC_HAND : IDC_NO));
+    SetCursor(LoadCursorW(nullptr, IDC_HAND));
     return true;
 }
 

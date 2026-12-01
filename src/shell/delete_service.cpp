@@ -98,7 +98,7 @@ bool DeleteService::CanRecycle(const std::wstring& path) {
 void DeleteService::Delete(uint64_t token, std::wstring path, DeleteMode mode) {
     {
         std::lock_guard lock(mutex_);
-        if (shuttingDown_) {
+        if (shuttingDown_.load()) {
             return;
         }
         queue_.push_back(Request{token, std::move(path), mode});
@@ -109,10 +109,9 @@ void DeleteService::Delete(uint64_t token, std::wstring path, DeleteMode mode) {
 }
 
 void DeleteService::Shutdown() {
-    if (shuttingDown_) {
+    if (shuttingDown_.exchange(true)) {
         return;
     }
-    shuttingDown_ = true;
     if (stopEvent_ != nullptr) {
         SetEvent(stopEvent_);
     }
@@ -172,7 +171,7 @@ void DeleteService::WorkerLoop(std::stop_token stopToken) {
 
     MSG message{};
     bool quit = false;
-    while (!quit && !stopToken.stop_requested() && !shuttingDown_) {
+    while (!quit && !stopToken.stop_requested() && !shuttingDown_.load()) {
         const DWORD waitResult = MsgWaitForMultipleObjectsEx(
             1, &stopEvent_, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (waitResult == WAIT_OBJECT_0) {

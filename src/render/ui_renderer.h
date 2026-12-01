@@ -24,9 +24,11 @@ struct ChromePaintState {
     bool videoActive = false;
     bool paused = true;
     std::wstring title;
-    std::wstring meta;
+    std::wstring counter;
+    float counterOpacity = 1.0f;
     std::wstring status;
     bool statusError = false;
+    float statusOpacity = 1.0f;
     float bottomInset = 0.0f;
     ChromeButton hovered = ChromeButton::None;
     ChromeButton pressed = ChromeButton::None;
@@ -47,9 +49,11 @@ private:
     bool CreateDeviceResources();
     void CreateTextFormats();
     bool LoadIcon(int resourceId, Microsoft::WRL::ComPtr<ID2D1Bitmap1>& target);
-    void DrawDeleteButton(const ChromePaintState& state, const ChromeLayout& layout, float scale);
     void DrawCaptionButtons(const ChromePaintState& state, const ChromeLayout& layout,
                             float scale);
+    void DrawStatusToast(const ChromePaintState& state, const ChromeLayout& layout,
+                         float scale);
+    void DrawMediaCounter(const ChromePaintState& state, float scale);
     void DrawCaptionGlyph(ChromeButton button, const D2D1_RECT_F& rect, ID2D1Brush* brush,
                           bool maximized, float scale);
     void DrawVideoControls(const ChromePaintState& state, float scale);
@@ -72,13 +76,15 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> inkAccentBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderInactiveBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> toastSurfaceBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> toastBorderBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> toastTextBrush_;
 
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> logo_;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> playGeometry_;
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> brandFormat_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> metaFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> statusFormat_;
     Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsisSign_;
 

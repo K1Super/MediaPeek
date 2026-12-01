@@ -1,0 +1,447 @@
+#include "ui/edit_controller.h"
+
+#include <algorithm>
+#include <optional>
+#include <utility>
+
+#include <winreg.h>
+
+#include "diagnostics/perf_log.h"
+#include "edit/save_pipeline.h"
+#include "platform/file_commit.h"
+#include "platform/path_utils.h"
+#include "platform/temp_journal.h"
+#include "shell/file_dialog.h"
+#include "ui/ui_theme.h"
+
+namespace mediapeek {
+namespace {
+
+constexpr wchar_t kEditPreferencesKey[] = L"Software\\MediaPeek\\Edit";
+
+bool ReadSkipOverwriteConfirmation() {
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, kEditPreferencesKey, L"SkipOverwriteConfirmation",
+                     RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS) {
+        return false;
+    }
+    return value != 0;
+}
+
+void WriteSkipOverwriteConfirmation(bool value) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kEditPreferencesKey, 0, nullptr, 0, KEY_SET_VALUE,
+                        nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    const DWORD data = value ? 1 : 0;
+    RegSetValueExW(key, L"SkipOverwriteConfirmation", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&data), sizeof(data));
+    RegCloseKey(key);
+}
+
+std::wstring StemOf(const std::wstring& path) {
+    const std::wstring name = GetFileName(path);
+    const size_t dot = name.find_last_of(L'.');
+    return dot == std::wstring::npos ? name : name.substr(0, dot);
+}
+
+std::wstring ContainerExtension(SourceContainer container) {
+    switch (container) {
+        case SourceContainer::Jpeg:
+            return L".jpg";
+        case SourceContainer::Bmp:
+            return L".bmp";
+        case SourceContainer::Tiff:
+            return L".tif";
+        default:
+            return L".png";
+    }
+}
+
+}  // namespace
+
+EditController::EditController(HWND hwnd, MediaSession& session, ViewState& viewState)
+    : hwnd_(hwnd), session_(session), viewState_(viewState) {}
+
+EditController::~EditController() { Shutdown(); }
+
+bool EditController::Initialize(HINSTANCE instance, ID2D1DeviceContext* context,
+                                std::function<void()> requestRender,
+                                std::function<void(std::wstring, bool)> setStatus,
+                                std::function<void()> onSaved) {
+    instance_ = instance;
+    TempJournal::CleanupStale();
+    requestRender_ = std::move(requestRender);
+    setStatus_ = std::move(setStatus);
+    onSaved_ = std::move(onSaved);
+    skipConfirmation_ = ReadSkipOverwriteConfirmation();
+    dpiScale_ = static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f;
+    if (dpiScale_ < 1.0f) {
+        dpiScale_ = 1.0f;
+    }
+    context_ = context;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   reinterpret_cast<IUnknown**>(
+                                       dwriteFactory_.GetAddressOf())))) {
+        return false;
+    }
+    CreateVisuals();
+    CreateTextFormats();
+    return true;
+}
+
+void EditController::Shutdown() {
+    saveCancel_.store(true);
+    if (saveThread_.joinable()) {
+        saveThread_.join();
+    }
+    DiscardPendingSaveResult();
+    ShutdownVisuals();
+    dwriteFactory_.Reset();
+    context_.Reset();
+    cropping_ = false;
+    saving_ = false;
+    dirty_ = false;
+    hasSource_ = false;
+}
+
+void EditController::CreateVisuals() {
+    if (!context_) {
+        return;
+    }
+    const auto create = [this](uint32_t color, float alpha,
+                               Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>& brush) {
+        context_->CreateSolidColorBrush(D2D1::ColorF(color, alpha), &brush);
+    };
+    create(0x1A1A1A, 1.0f, textBrush_);
+    create(0x6E6E6E, 1.0f, secondaryBrush_);
+    create(0xA6A6A6, 1.0f, mutedBrush_);
+    create(0xE5E5E5, 1.0f, hairlineBrush_);
+    create(0xF4F4F4, 1.0f, hoverBrush_);
+    create(0xEAEAEA, 1.0f, pressedBrush_);
+    create(0xE0E0E0, 1.0f, buttonHoverBrush_);
+    create(0xFFFFFF, 1.0f, surfaceBrush_);
+    create(0xFFFFFF, kGlassPanelAlpha, glassPanelBrush_);
+    create(0xFFFFFF, kGlassSurfaceAlpha, glassBrush_);
+    create(0xFFFFFF, kGlassHoverAlpha, glassHoverBrush_);
+    create(0xFFFFFF, kGlassStrongAlpha, glassStrongBrush_);
+    create(0x000000, kGlassBorderAlpha, glassBorderBrush_);
+    create(0x000000, kGlassBorderStrongAlpha, glassBorderStrongBrush_);
+    create(0xFFFFFF, 1.0f, inverseBrush_);
+    create(0x000000, 0.32f, dimBrush_);
+    create(0xFFFFFF, 0.55f, gridBrush_);
+    create(0xB3261E, 1.0f, errorBrush_);
+}
+
+void EditController::ShutdownVisuals() {
+    labelFormat_.Reset();
+    valueFormat_.Reset();
+    buttonFormat_.Reset();
+    smallFormat_.Reset();
+    textBrush_.Reset();
+    secondaryBrush_.Reset();
+    mutedBrush_.Reset();
+    hairlineBrush_.Reset();
+    hoverBrush_.Reset();
+    pressedBrush_.Reset();
+    buttonHoverBrush_.Reset();
+    surfaceBrush_.Reset();
+    glassPanelBrush_.Reset();
+    glassBrush_.Reset();
+    glassHoverBrush_.Reset();
+    glassStrongBrush_.Reset();
+    glassBorderBrush_.Reset();
+    glassBorderStrongBrush_.Reset();
+    inverseBrush_.Reset();
+    dimBrush_.Reset();
+    gridBrush_.Reset();
+    errorBrush_.Reset();
+}
+
+void EditController::CreateTextFormats() {
+    labelFormat_.Reset();
+    valueFormat_.Reset();
+    buttonFormat_.Reset();
+    smallFormat_.Reset();
+    if (!dwriteFactory_) {
+        return;
+    }
+    const float scale = std::max(1.0f, dpiScale_);
+    dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     12.0f * scale, L"zh-CN", &labelFormat_);
+    dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     12.5f * scale, L"zh-CN", &valueFormat_);
+    dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     12.0f * scale, L"zh-CN", &buttonFormat_);
+    dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     11.0f * scale, L"zh-CN", &smallFormat_);
+    const auto configure = [](IDWriteTextFormat* format, DWRITE_TEXT_ALIGNMENT alignment) {
+        if (format != nullptr) {
+            format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            format->SetTextAlignment(alignment);
+        }
+    };
+    configure(labelFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+    configure(valueFormat_.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+    configure(buttonFormat_.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    configure(smallFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+}
+
+void EditController::SetDpiScale(float scale) {
+    dpiScale_ = std::max(1.0f, scale);
+    CreateTextFormats();
+    RequestRender();
+}
+
+bool EditController::Reinitialize(ID2D1DeviceContext* context) {
+    ShutdownVisuals();
+    context_ = context;
+    if (!dwriteFactory_) {
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(
+                                           dwriteFactory_.GetAddressOf())))) {
+            return false;
+        }
+    }
+    CreateVisuals();
+    CreateTextFormats();
+    RequestRender();
+    return true;
+}
+
+void EditController::RequestRender() {
+    if (requestRender_) {
+        requestRender_();
+    }
+}
+
+const ImageBitmap* EditController::CurrentImage() const { return session_.image(); }
+
+void EditController::RefreshSource() {
+    const ImageBitmap* image = CurrentImage();
+    hasSource_ = image != nullptr && !session_.current_path().empty() &&
+                 session_.CanEditCurrent();
+    if (!hasSource_) {
+        state_ = EditState{};
+        dirty_ = false;
+        cropping_ = false;
+        popup_ = EditPopup::None;
+        angleDragging_ = false;
+        cropDragging_ = false;
+        return;
+    }
+    caps_ = session_.source_caps();
+    if (caps_.logicalWidth == 0 || caps_.logicalHeight == 0) {
+        caps_.storedWidth = image->width;
+        caps_.storedHeight = image->height;
+        caps_.logicalWidth = image->width;
+        caps_.logicalHeight = image->height;
+        caps_.orientation = 1;
+    }
+}
+
+void EditController::OnImageReady() {
+    RefreshSource();
+    ResetState();
+    SyncViewToState();
+}
+
+void EditController::OnImageReloaded() {
+    RefreshSource();
+    ResetState();
+    SyncViewToState();
+}
+
+bool EditController::SkipConfirmation() const { return skipConfirmation_; }
+
+void EditController::PersistSkipConfirmation(bool value) { WriteSkipOverwriteConfirmation(value); }
+
+std::wstring EditController::DefaultSaveName(const std::wstring& extension) const {
+    return StemOf(session_.current_path()) + L"_edited" + extension;
+}
+
+void EditController::RequestSave() {
+    if (!hasSource_ || saving_ || session_.reload_pending()) {
+        return;
+    }
+    if (!dirty_) {
+        if (setStatus_) {
+            setStatus_(L"没有可保存的修改", false);
+        }
+        return;
+    }
+    if (!WithinMemoryBudget()) {
+        return;
+    }
+    popup_ = EditPopup::None;
+    if (skipConfirmation_) {
+        StartOverwriteSave(RequiresJpegReencode());
+    } else {
+        popupSkip_ = false;
+        popup_ = EditPopup::Overwrite;
+        RequestRender();
+    }
+}
+
+void EditController::RequestSaveAs() {
+    if (!hasSource_ || saving_ || session_.reload_pending()) {
+        return;
+    }
+    if (!dirty_) {
+        if (setStatus_) {
+            setStatus_(L"没有可保存的修改", false);
+        }
+        return;
+    }
+    if (!WithinMemoryBudget()) {
+        return;
+    }
+    const std::wstring extension = ContainerExtension(caps_.container);
+    const std::optional<std::wstring> path =
+        PromptSaveImageFile(hwnd_, DefaultSaveName(extension), extension);
+    if (path) {
+        StartSaveAs(*path, true);
+    }
+}
+
+void EditController::StartOverwriteSave(bool allowLossy) {
+    if (saving_ || !dirty_) {
+        return;
+    }
+    const std::wstring source = session_.current_path();
+    if (source.empty()) {
+        return;
+    }
+    const std::wstring temp = MakeSiblingTempPath(source, L"edit", L".tmp");
+    BeginSave(source, temp, true, allowLossy, L"");
+}
+
+void EditController::StartSaveAs(const std::wstring& targetPath, bool allowLossy) {
+    if (saving_ || targetPath.empty()) {
+        return;
+    }
+    const std::wstring source = session_.current_path();
+    if (source.empty()) {
+        return;
+    }
+    const std::wstring temp =
+        MakeSiblingTempPath(targetPath, L"edit", GetExtension(targetPath).c_str());
+    BeginSave(source, temp, false, allowLossy, targetPath);
+}
+
+bool EditController::CanLeave() {
+    if (saving_) {
+        if (setStatus_) {
+            setStatus_(L"正在保存，请稍候", false);
+        }
+        return false;
+    }
+    if (cropping_) {
+        ExitCrop(false);
+    }
+    if (popup_ != EditPopup::None) {
+        popup_ = EditPopup::None;
+        RequestRender();
+    }
+    if (!dirty_) {
+        return true;
+    }
+    const int answer = MessageBoxW(
+        hwnd_,
+        L"当前照片有未保存的修改。\n\n是：保存修改\n否：放弃修改\n取消：留在当前照片",
+        L"MediaPeek", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+    if (answer == IDNO) {
+        ResetState();
+        SyncViewToState();
+        return true;
+    }
+    if (answer == IDYES) {
+        RequestSave();
+    }
+    return false;
+}
+
+bool EditController::RequestClose() {
+    if (saving_) {
+        const int answer = MessageBoxW(hwnd_, L"正在保存，是否取消并退出？", L"MediaPeek",
+                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        if (answer != IDYES) {
+            return false;
+        }
+        saveCancel_.store(true);
+        if (saveThread_.joinable()) {
+            saveThread_.join();
+        }
+        DiscardPendingSaveResult();
+        saving_ = false;
+        return true;
+    }
+    if (cropping_) {
+        ExitCrop(false);
+    }
+    if (popup_ != EditPopup::None) {
+        popup_ = EditPopup::None;
+        RequestRender();
+    }
+    if (!dirty_) {
+        return true;
+    }
+    const int answer = MessageBoxW(
+        hwnd_,
+        L"当前照片有未保存的修改。\n\n是：保存修改\n否：放弃修改并退出\n取消：返回编辑",
+        L"MediaPeek", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+    if (answer == IDNO) {
+        ResetState();
+        SyncViewToState();
+        return true;
+    }
+    if (answer == IDYES) {
+        closeAfterSave_ = true;
+        RequestSave();
+    }
+    return false;
+}
+
+void EditController::PrepareForShutdown() { saveCancel_.store(true); }
+
+EditOverlayLayout EditController::Layout() const {
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    return ComputeEditOverlayLayout(static_cast<float>(client.right - client.left),
+                                    static_cast<float>(client.bottom - client.top),
+                                    topBarHeight_, dpiScale_, saving_, cropping_,
+                                    session_.VideoActive());
+}
+
+void EditController::UpdateHover(float x, float y) {
+    EditAction nextAction = EditAction::None;
+    bool changed = false;
+    if (!cropping_) {
+        const EditOverlayLayout layout = Layout();
+        const EditOverlayHit hit =
+            HitTestEditOverlay(layout, popup_, saving_, x, y);
+        nextAction = hit.action;
+        if (saving_) {
+            if (hoverSaveCancel_ != (hit.action == EditAction::CancelSave)) {
+                hoverSaveCancel_ = hit.action == EditAction::CancelSave;
+                changed = true;
+            }
+        }
+        if (nextAction != hoverAction_) {
+            hoverAction_ = nextAction;
+            changed = true;
+        }
+    }
+    if (changed) {
+        RequestRender();
+    }
+}
+
+}  // namespace mediapeek

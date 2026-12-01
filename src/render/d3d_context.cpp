@@ -204,15 +204,17 @@ bool D3DContext::EndFrame() {
     return SUCCEEDED(presentResult);
 }
 
-void D3DContext::DrawImage(const ImageBitmap& image, const D2D1_MATRIX_3X2_F& transform) {
+void D3DContext::DrawImage(const ImageBitmap& image, const D2D1_MATRIX_3X2_F& transform,
+                           D2D1_INTERPOLATION_MODE interpolation) {
     if (!d2dContext_ || !image.bitmap) {
         return;
     }
     d2dContext_->SetTransform(transform);
-    d2dContext_->DrawBitmap(image.bitmap.Get(),
-                            D2D1::RectF(0.0f, 0.0f, static_cast<float>(image.width),
-                                        static_cast<float>(image.height)),
-                            1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    d2dContext_->DrawImage(
+        image.bitmap.Get(), D2D1::Point2F(0.0f, 0.0f),
+        D2D1::RectF(0.0f, 0.0f, static_cast<float>(image.width),
+                    static_cast<float>(image.height)),
+        interpolation, D2D1_COMPOSITE_MODE_SOURCE_OVER);
     d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 

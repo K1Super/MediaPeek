@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "diagnostics/perf.h"
+#include "image/jpeg_header_probe.h"
 #include "platform/win32_error.h"
 
 namespace mediapeek {
@@ -36,6 +37,7 @@ uint16_t ReadOrientation(IWICBitmapFrameDecode* frame) {
     const wchar_t* queries[] = {
         L"/app1/ifd/{ushort=274}",
         L"/ifd/{ushort=274}",
+        L"/eXIf/ifd/{ushort=274}",
     };
     for (const wchar_t* query : queries) {
         PROPVARIANT value;
@@ -111,6 +113,110 @@ std::vector<uint8_t> ApplyOrientation(const std::vector<uint8_t>& source, uint32
         }
     }
     return destination;
+}
+
+SourceContainer ContainerFromGuid(const GUID& guid) {
+    if (IsEqualGUID(guid, GUID_ContainerFormatJpeg)) {
+        return SourceContainer::Jpeg;
+    }
+    if (IsEqualGUID(guid, GUID_ContainerFormatPng)) {
+        return SourceContainer::Png;
+    }
+    if (IsEqualGUID(guid, GUID_ContainerFormatBmp)) {
+        return SourceContainer::Bmp;
+    }
+    if (IsEqualGUID(guid, GUID_ContainerFormatTiff)) {
+        return SourceContainer::Tiff;
+    }
+    if (IsEqualGUID(guid, GUID_ContainerFormatGif)) {
+        return SourceContainer::Gif;
+    }
+    if (IsEqualGUID(guid, GUID_ContainerFormatIco)) {
+        return SourceContainer::Ico;
+    }
+    return SourceContainer::Unknown;
+}
+
+void FillPixelFormatCaps(const GUID& format, SourceCaps& caps) {
+    caps.bitsPerComponent = 8;
+    caps.componentCount = 0;
+    caps.hasAlpha = false;
+    caps.isIndexed = false;
+    caps.isCmyk = false;
+    if (IsEqualGUID(format, GUID_WICPixelFormat1bppIndexed) ||
+        IsEqualGUID(format, GUID_WICPixelFormat2bppIndexed) ||
+        IsEqualGUID(format, GUID_WICPixelFormat4bppIndexed) ||
+        IsEqualGUID(format, GUID_WICPixelFormat8bppIndexed)) {
+        caps.componentCount = 1;
+        caps.isIndexed = true;
+    } else if (IsEqualGUID(format, GUID_WICPixelFormat8bppGray) ||
+               IsEqualGUID(format, GUID_WICPixelFormat8bppAlpha)) {
+        caps.componentCount = 1;
+    } else if (IsEqualGUID(format, GUID_WICPixelFormat24bppBGR) ||
+               IsEqualGUID(format, GUID_WICPixelFormat32bppBGR)) {
+        caps.componentCount = 3;
+    } else if (IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA) ||
+               IsEqualGUID(format, GUID_WICPixelFormat32bppPBGRA)) {
+        caps.componentCount = 4;
+        caps.hasAlpha = true;
+    } else if (IsEqualGUID(format, GUID_WICPixelFormat64bppRGBA) ||
+               IsEqualGUID(format, GUID_WICPixelFormat64bppBGRA) ||
+               IsEqualGUID(format, GUID_WICPixelFormat64bppPRGBA) ||
+               IsEqualGUID(format, GUID_WICPixelFormat64bppPBGRA)) {
+        caps.componentCount = 4;
+        caps.bitsPerComponent = 16;
+        caps.hasAlpha = true;
+    } else if (IsEqualGUID(format, GUID_WICPixelFormat128bppRGBAFloat) ||
+               IsEqualGUID(format, GUID_WICPixelFormat128bppPRGBAFloat)) {
+        caps.componentCount = 4;
+        caps.bitsPerComponent = 32;
+        caps.hasAlpha = true;
+    } else if (IsEqualGUID(format, GUID_WICPixelFormat32bppCMYK)) {
+        caps.componentCount = 4;
+        caps.isCmyk = true;
+    }
+}
+
+void FillSourceCaps(const std::wstring& path, IWICBitmapDecoder* decoder,
+                    IWICBitmapFrameDecode* frame, uint32_t storedWidth, uint32_t storedHeight,
+                    uint16_t orientation, bool downscaled, SourceCaps& caps) {
+    caps = SourceCaps{};
+    caps.storedWidth = storedWidth;
+    caps.storedHeight = storedHeight;
+    caps.orientation = orientation;
+    caps.previewDownscaled = downscaled;
+    const bool swaps = orientation >= 5 && orientation <= 8;
+    caps.logicalWidth = swaps ? storedHeight : storedWidth;
+    caps.logicalHeight = swaps ? storedWidth : storedHeight;
+
+    GUID container{};
+    if (SUCCEEDED(decoder->GetContainerFormat(&container))) {
+        caps.container = ContainerFromGuid(container);
+    }
+    UINT frameCount = 0;
+    if (SUCCEEDED(decoder->GetFrameCount(&frameCount)) && frameCount > 0) {
+        caps.frameCount = frameCount;
+    }
+    GUID pixelFormat{};
+    if (SUCCEEDED(frame->GetPixelFormat(&pixelFormat))) {
+        FillPixelFormatCaps(pixelFormat, caps);
+    }
+    UINT colorContextCount = 0;
+    if (SUCCEEDED(frame->GetColorContexts(0, nullptr, &colorContextCount))) {
+        caps.colorContextCount = colorContextCount;
+    }
+    if (caps.container == SourceContainer::Jpeg) {
+        JpegHeaderInfo header;
+        std::wstring ignored;
+        if (ProbeJpegHeaderFile(path, header, ignored)) {
+            caps.jpegHeaderValid = true;
+            caps.isProgressive = header.progressive;
+            caps.isArithmetic = header.arithmetic;
+            caps.hasMpf = header.hasMpf;
+            caps.componentCount = header.componentCount;
+            caps.isCmyk = header.componentCount == 4;
+        }
+    }
 }
 
 }  // namespace
@@ -225,6 +331,8 @@ bool DecodeImageWithWic(const std::wstring& path, ImageData& out, std::wstring& 
     out.stride = orientedWidth * 4;
     out.sourceOrientation = orientation;
     out.decodeMs = totalStopwatch.ElapsedMs();
+    FillSourceCaps(path, decoder.Get(), frame.Get(), width, height, orientation,
+                   maxDimension > kMaxTextureDimension, out.sourceCaps);
     out.pixels = std::move(pixels);
     return true;
 }

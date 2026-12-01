@@ -20,6 +20,7 @@ std::span<const std::wstring_view> ImageExtensions();
 std::span<const std::wstring_view> VideoExtensions();
 
 std::wstring GetFileName(const std::wstring& path);
+std::wstring GetExtension(const std::wstring& path);
 std::wstring GetParentDirectory(const std::wstring& path);
 std::wstring NormalizePath(const std::wstring& path);
 bool IsDirectory(const std::wstring& path);

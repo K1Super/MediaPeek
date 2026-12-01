@@ -13,6 +13,7 @@ namespace {
 constexpr DWORD kMaxMessageBytes = 32768;
 constexpr DWORD kPipeBufferBytes = kMaxMessageBytes + sizeof(DWORD);
 constexpr DWORD kGoTimeoutMs = 1000;
+constexpr DWORD kClientIoTimeoutMs = 2000;
 
 enum class WaitOutcome {
     Signaled,
@@ -75,11 +76,11 @@ WaitOutcome WaitForOverlapped(HANDLE pipe, OVERLAPPED* overlapped, HANDLE stopEv
         return GetLastError() == ERROR_OPERATION_ABORTED ? WaitOutcome::Stopped
                                                          : WaitOutcome::Error;
     }
-    if (waitResult == WAIT_TIMEOUT) {
+    if (waitResult == WAIT_TIMEOUT || waitResult == WAIT_FAILED) {
         CancelIoEx(pipe, overlapped);
         DWORD ignored = 0;
         GetOverlappedResult(pipe, overlapped, &ignored, TRUE);
-        return WaitOutcome::Timeout;
+        return waitResult == WAIT_TIMEOUT ? WaitOutcome::Timeout : WaitOutcome::Error;
     }
     return WaitOutcome::Error;
 }
@@ -132,30 +133,63 @@ bool WritePipeMessage(HANDLE pipe, HANDLE stopEvent, const void* data, DWORD siz
     return success;
 }
 
-bool WriteAll(HANDLE pipe, const void* data, DWORD size) {
-    const auto* bytes = static_cast<const BYTE*>(data);
-    DWORD written = 0;
-    while (written < size) {
-        DWORD chunk = 0;
-        if (!WriteFile(pipe, bytes + written, size - written, &chunk, nullptr) || chunk == 0) {
+bool WaitForClientIo(HANDLE pipe, OVERLAPPED& overlapped, DWORD timeoutMs,
+                     DWORD& transferred) {
+    transferred = 0;
+    const DWORD waitResult = WaitForSingleObject(overlapped.hEvent, timeoutMs);
+    if (waitResult == WAIT_OBJECT_0) {
+        return GetOverlappedResult(pipe, &overlapped, &transferred, FALSE) != FALSE;
+    }
+    if (waitResult == WAIT_TIMEOUT || waitResult == WAIT_FAILED) {
+        CancelIoEx(pipe, &overlapped);
+        DWORD ignored = 0;
+        GetOverlappedResult(pipe, &overlapped, &ignored, TRUE);
+    }
+    return false;
+}
+
+bool ReadExactWithTimeout(HANDLE pipe, void* data, DWORD size, DWORD timeoutMs) {
+    auto* bytes = static_cast<BYTE*>(data);
+    DWORD total = 0;
+    while (total < size) {
+        OVERLAPPED overlapped{};
+        overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (overlapped.hEvent == nullptr) {
             return false;
         }
-        written += chunk;
+        DWORD chunk = 0;
+        const BOOL ok = ReadFile(pipe, bytes + total, size - total, &chunk, &overlapped);
+        bool success = false;
+        if (ok) {
+            success = true;
+        } else if (GetLastError() == ERROR_IO_PENDING) {
+            success = WaitForClientIo(pipe, overlapped, timeoutMs, chunk);
+        }
+        CloseHandle(overlapped.hEvent);
+        if (!success || chunk == 0) {
+            return false;
+        }
+        total += chunk;
     }
     return true;
 }
 
-bool ReadAll(HANDLE pipe, void* data, DWORD size) {
-    auto* bytes = static_cast<BYTE*>(data);
-    DWORD read = 0;
-    while (read < size) {
-        DWORD chunk = 0;
-        if (!ReadFile(pipe, bytes + read, size - read, &chunk, nullptr) || chunk == 0) {
-            return false;
-        }
-        read += chunk;
+bool WriteMessageWithTimeout(HANDLE pipe, const void* data, DWORD size, DWORD timeoutMs) {
+    OVERLAPPED overlapped{};
+    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (overlapped.hEvent == nullptr) {
+        return false;
     }
-    return true;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(pipe, data, size, &written, &overlapped);
+    bool success = false;
+    if (ok) {
+        success = true;
+    } else if (GetLastError() == ERROR_IO_PENDING) {
+        success = WaitForClientIo(pipe, overlapped, timeoutMs, written);
+    }
+    CloseHandle(overlapped.hEvent);
+    return success && written == size;
 }
 
 }  // namespace
@@ -225,7 +259,7 @@ bool SingleInstance::SendOpenRequest(const std::wstring& path) const {
     HANDLE pipe = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 20; ++attempt) {
         pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
+                           OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (pipe != INVALID_HANDLE_VALUE) {
             break;
         }
@@ -236,24 +270,32 @@ bool SingleInstance::SendOpenRequest(const std::wstring& path) const {
     }
 
     const DWORD pathBytes = static_cast<DWORD>(path.size() * sizeof(wchar_t));
+    if (pathBytes > kMaxMessageBytes) {
+        CloseHandle(pipe);
+        return false;
+    }
     std::vector<BYTE> message(sizeof(DWORD) + pathBytes);
     std::memcpy(message.data(), &pathBytes, sizeof(DWORD));
     if (pathBytes > 0) {
         std::memcpy(message.data() + sizeof(DWORD), path.data(), pathBytes);
     }
-    if (!WriteAll(pipe, message.data(), static_cast<DWORD>(message.size()))) {
+    if (!WriteMessageWithTimeout(pipe, message.data(), static_cast<DWORD>(message.size()),
+                                 kClientIoTimeoutMs)) {
         CloseHandle(pipe);
         return false;
     }
 
     DWORD serverPid = 0;
-    if (!ReadAll(pipe, &serverPid, sizeof(serverPid))) {
+    if (!ReadExactWithTimeout(pipe, &serverPid, sizeof(serverPid), kClientIoTimeoutMs)) {
         CloseHandle(pipe);
         return false;
     }
     AllowSetForegroundWindow(serverPid);
     const BYTE go = 1;
-    WriteAll(pipe, &go, 1);
+    if (!WriteMessageWithTimeout(pipe, &go, 1, kGoTimeoutMs)) {
+        CloseHandle(pipe);
+        return false;
+    }
     CloseHandle(pipe);
     return true;
 }
@@ -361,7 +403,7 @@ void SingleInstance::ServerLoop(HWND notifyWindow, std::stop_token stopToken) {
         if (stopToken.stop_requested() || stopping_) {
             break;
         }
-        if (goOutcome == WaitOutcome::Error) {
+        if (goOutcome != WaitOutcome::Signaled) {
             continue;
         }
 

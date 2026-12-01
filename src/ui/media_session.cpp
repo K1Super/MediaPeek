@@ -41,6 +41,8 @@ void MediaSession::Shutdown() {
     videoPresenter_.reset();
     imageBitmap_.reset();
     currentPath_.clear();
+    reloadSilently_ = false;
+    sourceCapsStale_ = false;
 }
 
 bool MediaSession::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
@@ -81,6 +83,9 @@ void MediaSession::Open(const std::wstring& path, bool rescanDirectory) {
     if (!initialized_ || !folderIndex_ || !imageLoader_) {
         return;
     }
+    if (navigationGuard_ && !navigationGuard_()) {
+        return;
+    }
     const std::wstring normalized = NormalizePath(path);
     if (normalized.empty()) {
         SetStatus(L"路径无效", true);
@@ -101,8 +106,11 @@ void MediaSession::Open(const std::wstring& path, bool rescanDirectory) {
     currentPath_ = normalized;
     Emit(Event::Opened);
 
+    reloadSilently_ = false;
+    sourceCapsStale_ = false;
     if (kind == MediaKind::Video) {
         imageBitmap_.reset();
+        sourceCaps_ = SourceCaps{};
         if (videoPresenter_) {
             videoPresenter_->Open(normalized);
         } else {
@@ -116,6 +124,7 @@ void MediaSession::Open(const std::wstring& path, bool rescanDirectory) {
         videoPresenter_->Stop();
     }
     imageBitmap_.reset();
+    sourceCaps_ = SourceCaps{};
     currentGeneration_ = imageLoader_->Load(normalized);
     RequestRender();
 }
@@ -126,14 +135,31 @@ void MediaSession::OnImageReady(std::unique_ptr<ImageLoadResult> result) {
         return;
     }
     if (!result->image) {
+        if (reloadSilently_) {
+            reloadSilently_ = false;
+            sourceCapsStale_ = true;
+            SetStatus(result->error.empty() ? L"预览更新失败" : result->error, true);
+            Emit(Event::ImageReloaded);
+            return;
+        }
         imageBitmap_.reset();
+        sourceCaps_ = SourceCaps{};
         SetStatus(result->error.empty() ? L"图像加载失败" : result->error, true);
         return;
     }
 
+    sourceCaps_ = result->image->sourceCaps;
+    sourceCapsStale_ = false;
     std::wstring error;
     std::unique_ptr<ImageBitmap> bitmap = renderer_.CreateImageBitmap(*result->image, error);
     if (!bitmap) {
+        if (reloadSilently_) {
+            reloadSilently_ = false;
+            sourceCapsStale_ = true;
+            SetStatus(error, true);
+            Emit(Event::ImageReloaded);
+            return;
+        }
         imageBitmap_.reset();
         SetStatus(error, true);
         return;
@@ -142,14 +168,25 @@ void MediaSession::OnImageReady(std::unique_ptr<ImageLoadResult> result) {
     imageBitmap_ = std::move(bitmap);
     PerfLogEvent("image_media_ready", mediaOpenStopwatch_.ElapsedMs());
     PerfLogEvent("image_decode_ms", result->image->decodeMs);
-    Emit(Event::ImageReady);
+    if (reloadSilently_) {
+        reloadSilently_ = false;
+        Emit(Event::ImageReloaded);
+    } else {
+        Emit(Event::ImageReady);
+    }
 }
 
 void MediaSession::OnIndexReady(std::unique_ptr<FolderIndex::ScanResult> result) {
     if (!result || !folderIndex_) {
         return;
     }
-    folderIndex_->ApplyScanResult(std::move(result));
+    const std::wstring error = result->error;
+    if (!folderIndex_->ApplyScanResult(std::move(result))) {
+        return;
+    }
+    if (!error.empty()) {
+        SetStatus(error, true);
+    }
     Emit(Event::IndexReady);
 }
 
@@ -192,6 +229,7 @@ void MediaSession::OnDeleteResult(std::unique_ptr<DeleteResult> result) {
                      GetParentDirectory(result->path).c_str()) == 0;
         if (sameDirectory) {
             imageBitmap_.reset();
+            sourceCaps_ = SourceCaps{};
             currentPath_.clear();
             SetStatus(L"没有更多项目", false);
             cleared = true;
@@ -205,6 +243,13 @@ void MediaSession::OnDeleteResult(std::unique_ptr<DeleteResult> result) {
 }
 
 void MediaSession::GoNext() {
+    if (reloadSilently_) {
+        SetStatus(L"正在更新预览，请稍候", false);
+        return;
+    }
+    if (navigationGuard_ && !navigationGuard_()) {
+        return;
+    }
     if (!folderIndex_) {
         return;
     }
@@ -221,6 +266,13 @@ void MediaSession::GoNext() {
 }
 
 void MediaSession::GoPrevious() {
+    if (reloadSilently_) {
+        SetStatus(L"正在更新预览，请稍候", false);
+        return;
+    }
+    if (navigationGuard_ && !navigationGuard_()) {
+        return;
+    }
     if (!folderIndex_) {
         return;
     }
@@ -237,6 +289,13 @@ void MediaSession::GoPrevious() {
 }
 
 void MediaSession::DeleteCurrent(bool permanent) {
+    if (reloadSilently_) {
+        SetStatus(L"正在更新预览，请稍候", true);
+        return;
+    }
+    if (navigationGuard_ && !navigationGuard_()) {
+        return;
+    }
     if (!initialized_ || !folderIndex_ || !deleteService_ || currentPath_.empty()) {
         return;
     }
@@ -310,6 +369,33 @@ void MediaSession::ReloadAfterDeviceReset() {
         currentGeneration_ = imageLoader_->Load(currentPath_);
     }
     reloadingVideo_ = false;
+}
+
+bool MediaSession::CanEditCurrent() const {
+    if (imageBitmap_ == nullptr || currentPath_.empty() || VideoActive() || reloadSilently_ ||
+        sourceCapsStale_) {
+        return false;
+    }
+    const SourceCaps& caps = sourceCaps_;
+    const bool containerSupported =
+        caps.container == SourceContainer::Jpeg || caps.container == SourceContainer::Png ||
+        caps.container == SourceContainer::Bmp || caps.container == SourceContainer::Tiff;
+    if (!containerSupported || caps.bitsPerComponent != 8 || caps.isIndexed || caps.isCmyk ||
+        caps.hasMpf || caps.frameCount > 1) {
+        return false;
+    }
+    if (caps.container == SourceContainer::Jpeg && !caps.jpegHeaderValid) {
+        return false;
+    }
+    return caps.logicalWidth > 0 && caps.logicalHeight > 0;
+}
+
+void MediaSession::ReloadCurrentSilently() {
+    if (!initialized_ || imageLoader_ == nullptr || currentPath_.empty() || VideoActive()) {
+        return;
+    }
+    reloadSilently_ = true;
+    currentGeneration_ = imageLoader_->Load(currentPath_);
 }
 
 bool MediaSession::VideoActive() const {

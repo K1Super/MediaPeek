@@ -14,6 +14,9 @@
 
 namespace mediapeek {
 
+// 自定义事件：mpv 的 END_FILE 只携带原因，加载失败需要额外的显式事件通知界面。
+constexpr int kVideoLoadErrorEvent = 1000;
+
 // 一个可复用的 libmpv 实例：通过 D3D11 render API 把视频画到调用方提供的纹理，
 // 与图片、UI 共用同一个 D3D11 设备，不使用子窗口或 airspace 叠加。
 class MpvVideoEngine {
@@ -35,6 +38,7 @@ public:
     bool IsPaused() const { return paused_; }
     bool IsEofReached() const;
     bool HasRenderedFrame() const { return renderedFrame_; }
+    bool ConsumeLoadError(std::wstring& error);
 
     void TogglePause();
     void SeekRelative(double seconds);
@@ -71,6 +75,9 @@ private:
     std::atomic<bool> ended_{false};
     std::atomic<bool> eofNotified_{false};
     std::atomic<bool> renderedFrame_{false};
+    std::atomic<int64_t> currentEntryId_{-1};
+    std::atomic<bool> loadFailed_{false};
+    std::atomic<int> loadErrorCode_{0};
     std::wstring lastError_;
 };
 

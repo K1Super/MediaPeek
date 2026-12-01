@@ -61,7 +61,7 @@ private:
     HANDLE stopEvent_ = nullptr;
     std::mutex mutex_;
     std::vector<Request> queue_;
-    bool shuttingDown_ = false;
+    std::atomic<bool> shuttingDown_{false};
 };
 
 }  // namespace mediapeek

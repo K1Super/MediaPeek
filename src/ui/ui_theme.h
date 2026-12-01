@@ -12,12 +12,20 @@ constexpr float kTitleBarHeightDip = 56.0f;
 constexpr float kTitlePaddingDip = 20.0f;
 constexpr float kLogoSizeDip = 30.0f;
 constexpr float kCaptionButtonWidthDip = 46.0f;
-constexpr float kDeleteButtonSizeDip = 34.0f;
 constexpr float kResizeBorderDip = 5.0f;
+
+// 悬浮玻璃体系：编辑底栏与顶部 Toast 共用同一套透明色阶、描边与圆角。
+constexpr float kGlassPanelAlpha = 0.30f;
+constexpr float kGlassSurfaceAlpha = 0.55f;
+constexpr float kGlassHoverAlpha = 0.75f;
+constexpr float kGlassStrongAlpha = 0.92f;
+constexpr float kGlassBorderAlpha = 0.08f;
+constexpr float kGlassBorderStrongAlpha = 0.20f;
+constexpr float kGlassPanelRadiusDip = 12.0f;
+constexpr float kGlassChipRadiusDip = 8.0f;
 
 enum class ChromeButton {
     None,
-    Delete,
     Minimize,
     Maximize,
     Close,
@@ -27,8 +35,6 @@ struct ChromeLayout {
     D2D1_RECT_F titleBar{};
     D2D1_RECT_F logo{};
     D2D1_RECT_F title{};
-    D2D1_RECT_F meta{};
-    D2D1_RECT_F deleteButton{};
     D2D1_RECT_F minimizeButton{};
     D2D1_RECT_F maximizeButton{};
     D2D1_RECT_F closeButton{};

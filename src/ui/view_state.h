@@ -12,6 +12,9 @@ namespace mediapeek {
 class ViewState {
 public:
     void SetImage(uint32_t width, uint32_t height);
+    // 只更新内容逻辑尺寸，保留当前缩放/平移；fit 模式重新适配。
+    void SetContentSize(uint32_t width, uint32_t height);
+    void ResetRotation();
     void SetViewport(float width, float height, float topBarHeight, float margin);
 
     void FitToViewport();
@@ -28,6 +31,9 @@ public:
     float OrientedWidth() const;
     float OrientedHeight() const;
     D2D1::Matrix3x2F Transform() const;
+    // 内容坐标（图像逻辑像素）与窗口坐标互转，用于裁剪手柄等叠加交互。
+    D2D1_POINT_2F ContentToScreen(float x, float y) const;
+    D2D1_POINT_2F ScreenToContent(float x, float y) const;
 
 private:
     float CenterX() const { return viewportWidth_ * 0.5f; }

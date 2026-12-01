@@ -54,4 +54,53 @@ std::optional<std::wstring> PromptOpenMediaFile(HWND owner) {
     return result;
 }
 
+std::optional<std::wstring> PromptSaveImageFile(HWND owner, const std::wstring& defaultName,
+                                                const std::wstring& defaultExtension) {
+    ComPtr<IFileSaveDialog> dialog;
+    HRESULT hr = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&dialog));
+    if (FAILED(hr)) {
+        return std::nullopt;
+    }
+    FILEOPENDIALOGOPTIONS options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
+    const COMDLG_FILTERSPEC filters[] = {
+        {L"PNG 图像", L"*.png"},
+        {L"JPEG 图像", L"*.jpg;*.jpeg"},
+        {L"BMP 图像", L"*.bmp"},
+        {L"TIFF 图像", L"*.tif;*.tiff"},
+    };
+    dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    UINT filterIndex = 1;
+    if (_wcsicmp(defaultExtension.c_str(), L".jpg") == 0 ||
+        _wcsicmp(defaultExtension.c_str(), L".jpeg") == 0) {
+        filterIndex = 2;
+    } else if (_wcsicmp(defaultExtension.c_str(), L".bmp") == 0) {
+        filterIndex = 3;
+    } else if (_wcsicmp(defaultExtension.c_str(), L".tif") == 0 ||
+               _wcsicmp(defaultExtension.c_str(), L".tiff") == 0) {
+        filterIndex = 4;
+    }
+    dialog->SetFileTypeIndex(filterIndex);
+    dialog->SetDefaultExtension(defaultExtension.c_str());
+    dialog->SetFileName(defaultName.c_str());
+    dialog->SetTitle(L"另存图片");
+    hr = dialog->Show(owner);
+    if (FAILED(hr)) {
+        return std::nullopt;
+    }
+    ComPtr<IShellItem> item;
+    if (FAILED(dialog->GetResult(&item))) {
+        return std::nullopt;
+    }
+    LPWSTR filePath = nullptr;
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &filePath)) || filePath == nullptr) {
+        return std::nullopt;
+    }
+    std::wstring result(filePath);
+    CoTaskMemFree(filePath);
+    return result;
+}
+
 }  // namespace mediapeek

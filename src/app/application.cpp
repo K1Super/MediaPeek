@@ -17,8 +17,6 @@ int Application::Run(HINSTANCE instance, const std::vector<std::wstring>& argume
         }
     }
 
-    RefreshMediaAssociations();
-
     if (!singleInstance_.Initialize()) {
         if (!singleInstance_.SendOpenRequest(initialPath)) {
             MessageBoxW(nullptr, L"无法连接到已运行的 MediaPeek 实例", L"MediaPeek",
@@ -34,9 +32,9 @@ int Application::Run(HINSTANCE instance, const std::vector<std::wstring>& argume
     }
     singleInstance_.StartServer(window_->hwnd());
 
-    if (initialPath.empty()) {
-        window_->PromptOpenFile(true);
-    }
+    // 只有主实例可以改写“打开方式”注册，避免副实例启动时把命令路径改成自身副本。
+    // 放在 StartServer 之后，缩短副实例在本实例启动阶段的连接等待。
+    RefreshMediaAssociations();
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

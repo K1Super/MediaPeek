@@ -203,6 +203,9 @@ void MpvVideoEngine::Stop() {
     eofNotified_ = false;
     renderedFrame_ = false;
     framePending_ = true;
+    currentEntryId_ = -1;
+    loadFailed_ = false;
+    loadErrorCode_ = 0;
 }
 
 void MpvVideoEngine::RenderFrame(ID3D11Texture2D* texture, bool force) {
@@ -238,6 +241,17 @@ void MpvVideoEngine::ConsumeFrameNotification() {
 bool MpvVideoEngine::IsEofReached() const {
     bool eof = false;
     return GetFlagProperty("eof-reached", eof) && eof;
+}
+
+bool MpvVideoEngine::ConsumeLoadError(std::wstring& error) {
+    if (!loadFailed_.exchange(false)) {
+        return false;
+    }
+    const int code = loadErrorCode_.exchange(0);
+    const char* text = api_.error_string != nullptr ? api_.error_string(code) : nullptr;
+    const std::wstring detail = Utf8ToWide(text);
+    error = detail.empty() ? L"视频加载失败" : L"视频加载失败：" + detail;
+    return true;
 }
 
 void MpvVideoEngine::TogglePause() {
@@ -355,14 +369,34 @@ void MpvVideoEngine::EventLoop(std::stop_token stopToken) {
                 break;
             case MPV_EVENT_SHUTDOWN:
                 return;
+            case MPV_EVENT_START_FILE: {
+                const auto* startFile = static_cast<const mpv_event_start_file*>(event->data);
+                if (startFile != nullptr) {
+                    currentEntryId_ = startFile->playlist_entry_id;
+                }
+                break;
+            }
             case MPV_EVENT_FILE_LOADED:
                 paused_ = false;
                 PostEvent(MPV_EVENT_FILE_LOADED);
                 break;
             case MPV_EVENT_END_FILE: {
                 const auto* endFile = static_cast<const mpv_event_end_file*>(event->data);
-                const bool eof =
-                    endFile != nullptr && endFile->reason == MPV_END_FILE_REASON_EOF;
+                const int64_t currentEntry = currentEntryId_.load();
+                // 迟到的旧文件事件不能覆盖或终止刚切换的新文件。
+                if (endFile == nullptr || currentEntry < 0 ||
+                    endFile->playlist_entry_id != currentEntry) {
+                    break;
+                }
+                if (endFile->reason == MPV_END_FILE_REASON_ERROR) {
+                    loadErrorCode_ = endFile->error;
+                    loadFailed_ = true;
+                    paused_ = true;
+                    ended_ = false;
+                    PostEvent(kVideoLoadErrorEvent);
+                    break;
+                }
+                const bool eof = endFile->reason == MPV_END_FILE_REASON_EOF;
                 paused_ = true;
                 ended_ = eof;
                 // stop/loadfile 也会产生 END_FILE，不能把它们误报成播放结束。

@@ -33,7 +33,8 @@ public:
     bool BeginFrame();
     bool EndFrame();
 
-    void DrawImage(const ImageBitmap& image, const D2D1_MATRIX_3X2_F& transform);
+    void DrawImage(const ImageBitmap& image, const D2D1_MATRIX_3X2_F& transform,
+                   D2D1_INTERPOLATION_MODE interpolation = D2D1_INTERPOLATION_MODE_LINEAR);
 
     std::unique_ptr<ImageBitmap> CreateImageBitmap(const ImageData& data, std::wstring& error);
     std::unique_ptr<ImageBitmap> CreateRenderTargetBitmap(uint32_t width, uint32_t height,

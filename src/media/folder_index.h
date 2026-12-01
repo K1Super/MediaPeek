@@ -22,6 +22,7 @@ public:
         uint64_t generation = 0;
         std::wstring directory;
         std::wstring targetPath;
+        std::wstring error;
         std::vector<MediaItem> items;
     };
 
@@ -32,7 +33,8 @@ public:
     FolderIndex& operator=(const FolderIndex&) = delete;
 
     void Open(const std::wstring& filePath);
-    void ApplyScanResult(std::unique_ptr<ScanResult> result);
+    // 返回 true 表示结果属于最新请求并已应用；过期结果会被丢弃。
+    bool ApplyScanResult(std::unique_ptr<ScanResult> result);
 
     const MediaItem* CurrentItem() const { return list_.CurrentItem(); }
     bool TargetFound() const { return list_.TargetFound(); }

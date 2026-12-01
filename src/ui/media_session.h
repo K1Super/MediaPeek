@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "diagnostics/perf.h"
 #include "image/image_loader.h"
@@ -23,6 +24,7 @@ public:
     enum class Event {
         Opened,
         ImageReady,
+        ImageReloaded,
         IndexReady,
         DeleteFinished,
         ContentCleared,
@@ -31,6 +33,8 @@ public:
     using StatusCallback = std::function<void(std::wstring, bool)>;
     using RenderCallback = std::function<void()>;
     using EventCallback = std::function<void(Event)>;
+    // 导航前置守卫：返回 false 时取消打开/切换/删除，用于未保存修改确认。
+    using NavigationGuard = std::function<bool()>;
 
     MediaSession(HWND notifyWindow, D3DContext& renderer);
     ~MediaSession();
@@ -40,6 +44,7 @@ public:
 
     void Initialize(StatusCallback statusCallback, RenderCallback renderCallback,
                     EventCallback eventCallback);
+    void SetNavigationGuard(NavigationGuard guard) { navigationGuard_ = std::move(guard); }
     void Shutdown();
 
     // 服务线程回投的窗口消息；返回 true 表示消息已被消费。
@@ -49,6 +54,13 @@ public:
     void GoNext();
     void GoPrevious();
     void DeleteCurrent(bool permanent);
+    bool CanEditCurrent() const;
+    // 保存后静默重载进行中：源文件与内存中的 caps 尚未同步。
+    bool reload_pending() const { return reloadSilently_; }
+    // 静默重载失败：内存帧与源文件可能不一致，禁止再次编辑。
+    bool source_caps_stale() const { return sourceCapsStale_; }
+    // 保存后静默重载：保留旧帧直到新帧解码完成。
+    void ReloadCurrentSilently();
 
     // 设备丢失前释放设备相关资源，设备重建后按原媒体类型恢复。
     void PrepareForDeviceReset();
@@ -56,6 +68,7 @@ public:
 
     const std::wstring& current_path() const { return currentPath_; }
     const ImageBitmap* image() const { return imageBitmap_.get(); }
+    const SourceCaps& source_caps() const { return sourceCaps_; }
     VideoPresenter* video() { return videoPresenter_.get(); }
     bool VideoActive() const;
     const FolderIndex* index() const { return folderIndex_.get(); }
@@ -76,14 +89,18 @@ private:
     std::unique_ptr<DeleteService> deleteService_;
     std::unique_ptr<VideoPresenter> videoPresenter_;
     std::unique_ptr<ImageBitmap> imageBitmap_;
+    SourceCaps sourceCaps_{};
     std::wstring currentPath_;
     uint64_t currentGeneration_ = 0;
     Stopwatch mediaOpenStopwatch_;
     bool initialized_ = false;
     bool reloadingVideo_ = false;
+    bool reloadSilently_ = false;
+    bool sourceCapsStale_ = false;
     StatusCallback statusCallback_;
     RenderCallback renderCallback_;
     EventCallback eventCallback_;
+    NavigationGuard navigationGuard_;
 };
 
 }  // namespace mediapeek

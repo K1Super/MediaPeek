@@ -8,8 +8,11 @@
 #include "diagnostics/perf.h"
 #include "render/d3d_context.h"
 #include "render/ui_renderer.h"
+#include "ui/edit_controller.h"
+#include "ui/image_viewport_input.h"
 #include "ui/media_session.h"
 #include "ui/status_indicator.h"
+#include "ui/media_counter.h"
 #include "ui/view_state.h"
 #include "ui/window_chrome.h"
 
@@ -26,7 +29,7 @@ public:
     bool Create(HINSTANCE instance, const std::wstring& initialPath);
     HWND hwnd() const { return hwnd_; }
 
-    void PromptOpenFile(bool closeOnCancel);
+    void PromptOpenFile();
 
 private:
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -34,14 +37,12 @@ private:
 
     void OpenPath(const std::wstring& path);
     void OnSessionEvent(MediaSession::Event event);
+    bool InitializeEditController();
+    void ShutdownEditController();
 
-    bool HasMedia() const;
     void PerformChromeAction(ChromeButton button);
 
     float VideoBarHeight() const;
-
-    void ZoomBy(float factor);
-    void HandleWheel(short delta, LPARAM lParam);
 
     void Render();
     void RequestRender();
@@ -56,8 +57,10 @@ private:
     float DpiScale() const;
     float TopBarHeight() const;
     float ContentMargin() const;
-    std::wstring MetaText() const;
+    float ViewportTop() const;
+    std::wstring IndexText() const;
     void HandleDeviceLost();
+    void FailAndCloseRenderer(const wchar_t* text);
 
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -66,23 +69,23 @@ private:
     D3DContext renderer_;
     UiRenderer uiRenderer_;
     std::unique_ptr<MediaSession> mediaSession_;
+    std::unique_ptr<EditController> editController_;
+    std::unique_ptr<ImageViewportInput> imageInput_;
     ViewState viewState_;
 
     Stopwatch lifecycleStopwatch_;
     bool firstPresentLogged_ = false;
 
     StatusIndicator status_;
+    MediaCounter counter_;
     float dpiScale_ = 1.0f;
 
     bool fullscreen_ = false;
-    bool dragging_ = false;
-    POINT lastMouse_{};
     RECT savedWindowRect_{};
     LONG_PTR savedStyle_ = 0;
 
     WindowChrome chrome_;
     bool trackingMouseLeave_ = false;
-    int wheelAccumulator_ = 0;
 };
 
 }  // namespace mediapeek

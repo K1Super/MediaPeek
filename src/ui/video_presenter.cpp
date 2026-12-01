@@ -215,8 +215,27 @@ void VideoPresenter::OnFrameMessage() {
 }
 
 void VideoPresenter::OnEventMessage(int eventId) {
-    if (eventId == MPV_EVENT_END_FILE && statusCallback_) {
-        statusCallback_(L"播放结束", false);
+    if (engine_ == nullptr) {
+        if (renderCallback_) {
+            renderCallback_();
+        }
+        return;
+    }
+    if (eventId == kVideoLoadErrorEvent) {
+        std::wstring error;
+        if (engine_->ConsumeLoadError(error)) {
+            active_ = false;
+            awaitingFirstFrame_ = false;
+            bitmap_.reset();
+            spareBitmap_.reset();
+            if (statusCallback_) {
+                statusCallback_(std::move(error), true);
+            }
+        }
+    } else if (eventId == MPV_EVENT_END_FILE) {
+        if (statusCallback_) {
+            statusCallback_(L"播放结束", false);
+        }
     }
     if (renderCallback_) {
         renderCallback_();

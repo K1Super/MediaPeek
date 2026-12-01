@@ -24,6 +24,28 @@ void ViewState::SetImage(uint32_t width, uint32_t height) {
     }
 }
 
+void ViewState::SetContentSize(uint32_t width, uint32_t height) {
+    imageWidth_ = width;
+    imageHeight_ = height;
+    if (fitMode_) {
+        FitToViewport();
+    } else {
+        ClampPan();
+    }
+}
+
+void ViewState::ResetRotation() {
+    if (rotationQuarterTurns_ == 0) {
+        return;
+    }
+    rotationQuarterTurns_ = 0;
+    if (fitMode_) {
+        FitToViewport();
+    } else {
+        ClampPan();
+    }
+}
+
 void ViewState::SetViewport(float width, float height, float topBarHeight, float margin) {
     viewportWidth_ = width;
     viewportHeight_ = height;
@@ -149,6 +171,19 @@ D2D1::Matrix3x2F ViewState::Transform() const {
     const float m31 = CenterX() + panX_ - m11 * halfWidth - m21 * halfHeight;
     const float m32 = CenterY() + panY_ - m12 * halfWidth - m22 * halfHeight;
     return D2D1::Matrix3x2F(m11, m12, m21, m22, m31, m32);
+}
+
+D2D1_POINT_2F ViewState::ContentToScreen(float x, float y) const {
+    const D2D1::Matrix3x2F matrix = Transform();
+    return D2D1::Point2F(x * matrix._11 + y * matrix._21 + matrix._31,
+                         x * matrix._12 + y * matrix._22 + matrix._32);
+}
+
+D2D1_POINT_2F ViewState::ScreenToContent(float x, float y) const {
+    float contentX = 0.0f;
+    float contentY = 0.0f;
+    InverseTransformPoint(x, y, contentX, contentY);
+    return D2D1::Point2F(contentX, contentY);
 }
 
 void ViewState::ClampPan() {

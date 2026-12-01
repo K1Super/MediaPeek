@@ -35,17 +35,15 @@ public:
 
     LRESULT HitTest(HWND hwnd, POINT client, bool fullscreen) const;
     ChromeButton ButtonAt(HWND hwnd, POINT client, bool fullscreen) const;
-    static bool IsEnabled(ChromeButton button, bool hasMedia);
 
     // 返回 true 表示消息属于自绘标题栏并已被消费。
-    bool OnLButtonDown(HWND hwnd, POINT client, bool fullscreen, bool hasMedia);
-    bool OnLButtonUp(HWND hwnd, POINT client, bool fullscreen, bool hasMedia,
-                     ChromeButton& action);
+    bool OnLButtonDown(HWND hwnd, POINT client, bool fullscreen);
+    bool OnLButtonUp(HWND hwnd, POINT client, bool fullscreen, ChromeButton& action);
     bool UpdateHover(HWND hwnd, POINT client, bool fullscreen);
     bool OnMouseLeave();
     void CancelPressed() { pressed_ = ChromeButton::None; }
     void ResetHover() { hovered_ = ChromeButton::None; }
-    bool UpdateCursor(HWND hwnd, POINT client, bool fullscreen, bool hasMedia) const;
+    bool UpdateCursor(HWND hwnd, POINT client, bool fullscreen) const;
 
     ChromeButton hovered() const { return hovered_; }
     ChromeButton pressed() const { return pressed_; }

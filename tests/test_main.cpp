@@ -1,10 +1,27 @@
+#include <windows.h>
+#include <objbase.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "edit/crop_geometry.h"
+#include "edit/edit_geometry.h"
+#include "edit/save_pipeline.h"
+#include "image/exif_transform.h"
+#include "image/jpeg_header_probe.h"
+#include "image/jpeg_lossless.h"
+#include "image/metadata_fixer.h"
+#include "image/wic_transform.h"
 #include "media/media_list.h"
+#include "platform/file_commit.h"
 #include "platform/path_utils.h"
+#include "ui/edit_overlay_layout.h"
 #include "ui/ui_theme.h"
 #include "ui/video_input.h"
 #include "ui/video_layout.h"
@@ -13,7 +30,257 @@
 
 namespace {
 
+using Microsoft::WRL::ComPtr;
+
 int failures = 0;
+std::wstring g_testDirectory;
+
+std::wstring TestPath(const wchar_t* name) {
+    return g_testDirectory + L"\\" + name;
+}
+
+bool CreateJpeg(const std::wstring& path, uint32_t width, uint32_t height) {
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory)))) {
+        return false;
+    }
+    ComPtr<IWICStream> stream;
+    if (FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) {
+        return false;
+    }
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> properties;
+    if (FAILED(encoder->CreateNewFrame(&frame, &properties)) ||
+        FAILED(frame->Initialize(properties.Get())) || FAILED(frame->SetSize(width, height))) {
+        return false;
+    }
+    WICPixelFormatGUID format = GUID_WICPixelFormat8bppGray;
+    if (FAILED(frame->SetPixelFormat(&format))) {
+        return false;
+    }
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * height);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            pixels[static_cast<size_t>(y) * width + x] =
+                static_cast<uint8_t>((x * 5 + y * 3) & 0xFF);
+        }
+    }
+    if (FAILED(frame->WritePixels(height, width,
+                                  static_cast<UINT>(pixels.size()), pixels.data())) ||
+        FAILED(frame->Commit()) || FAILED(encoder->Commit())) {
+        return false;
+    }
+    return true;
+}
+
+bool CreateColorJpeg(const std::wstring& path, uint32_t width, uint32_t height) {
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory)))) {
+        return false;
+    }
+    ComPtr<IWICStream> stream;
+    if (FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) {
+        return false;
+    }
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> properties;
+    if (FAILED(encoder->CreateNewFrame(&frame, &properties)) ||
+        FAILED(frame->Initialize(properties.Get())) || FAILED(frame->SetSize(width, height))) {
+        return false;
+    }
+    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+    if (FAILED(frame->SetPixelFormat(&format))) {
+        return false;
+    }
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 3);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t offset = (static_cast<size_t>(y) * width + x) * 3;
+            const bool left = x < width / 2;
+            const bool top = y < height / 2;
+            uint8_t red = 0;
+            uint8_t green = 0;
+            uint8_t blue = 0;
+            if (left && top) {
+                red = 250;
+            } else if (!left && top) {
+                green = 200;
+            } else if (left && !top) {
+                blue = 240;
+            } else {
+                red = 250;
+                green = 250;
+            }
+            pixels[offset + 0] = blue;
+            pixels[offset + 1] = green;
+            pixels[offset + 2] = red;
+        }
+    }
+    if (FAILED(frame->WritePixels(height, width * 3, static_cast<UINT>(pixels.size()),
+                                  pixels.data())) ||
+        FAILED(frame->Commit()) || FAILED(encoder->Commit())) {
+        return false;
+    }
+    return true;
+}
+
+bool CreatePng(const std::wstring& path, uint32_t width, uint32_t height) {
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory)))) {
+        return false;
+    }
+    ComPtr<IWICStream> stream;
+    if (FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) {
+        return false;
+    }
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> properties;
+    if (FAILED(encoder->CreateNewFrame(&frame, &properties)) ||
+        FAILED(frame->Initialize(properties.Get())) || FAILED(frame->SetSize(width, height))) {
+        return false;
+    }
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(frame->SetPixelFormat(&format))) {
+        return false;
+    }
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t offset = (static_cast<size_t>(y) * width + x) * 4;
+            const bool left = x < width / 2;
+            const bool top = y < height / 2;
+            if (left && top) {
+                pixels[offset + 0] = 0;
+                pixels[offset + 1] = 0;
+                pixels[offset + 2] = 250;
+            } else if (!left && top) {
+                pixels[offset + 0] = 0;
+                pixels[offset + 1] = 200;
+                pixels[offset + 2] = 0;
+            } else if (left && !top) {
+                pixels[offset + 0] = 240;
+                pixels[offset + 1] = 0;
+                pixels[offset + 2] = 0;
+            } else {
+                pixels[offset + 0] = 0;
+                pixels[offset + 1] = 250;
+                pixels[offset + 2] = 250;
+            }
+            pixels[offset + 3] = 255;
+        }
+    }
+    if (FAILED(frame->WritePixels(height, width * 4, static_cast<UINT>(pixels.size()),
+                                  pixels.data())) ||
+        FAILED(frame->Commit()) || FAILED(encoder->Commit())) {
+        return false;
+    }
+    return true;
+}
+
+bool ReadRgba(const std::wstring& path, std::vector<uint8_t>& pixels, uint32_t& width,
+              uint32_t& height) {
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory)))) {
+        return false;
+    }
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                   WICDecodeMetadataCacheOnDemand, &decoder))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) {
+        return false;
+    }
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+    UINT sourceWidth = 0;
+    UINT sourceHeight = 0;
+    if (FAILED(converter->GetSize(&sourceWidth, &sourceHeight))) {
+        return false;
+    }
+    width = sourceWidth;
+    height = sourceHeight;
+    pixels.resize(static_cast<size_t>(width) * height * 4);
+    return SUCCEEDED(converter->CopyPixels(nullptr, width * 4,
+                                           static_cast<UINT>(pixels.size()), pixels.data()));
+}
+
+struct Point {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+};
+
+Point MapOrientation(int orientation, int width, int height, int x, int y) {
+    const bool swaps = orientation >= 5;
+    Point result;
+    result.width = swaps ? height : width;
+    result.height = swaps ? width : height;
+    switch (orientation) {
+        case 2:
+            result.x = width - 1 - x;
+            result.y = y;
+            break;
+        case 3:
+            result.x = width - 1 - x;
+            result.y = height - 1 - y;
+            break;
+        case 4:
+            result.x = x;
+            result.y = height - 1 - y;
+            break;
+        case 5:
+            result.x = y;
+            result.y = x;
+            break;
+        case 6:
+            result.x = height - 1 - y;
+            result.y = x;
+            break;
+        case 7:
+            result.x = height - 1 - y;
+            result.y = width - 1 - x;
+            break;
+        case 8:
+            result.x = y;
+            result.y = width - 1 - x;
+            break;
+        default:
+            result.x = x;
+            result.y = y;
+            break;
+    }
+    return result;
+}
 
 void Expect(bool condition, const char* name) {
     if (!condition) {
@@ -254,16 +521,144 @@ void TestVideoBarHitTest() {
 }
 
 void TestWindowText() {
-    using mediapeek::BuildMetaText;
     using mediapeek::BuildWindowTitle;
     Expect(BuildWindowTitle(L"") == L"MediaPeek", "window title empty");
     Expect(BuildWindowTitle(L"C:\\photos\\a.png") == L"MediaPeek    a.png",
            "window title file");
-    Expect(BuildMetaText(true, 2, 5, false, true, 1.25f) == L"2 / 5    125%",
-           "meta image zoom");
-    Expect(BuildMetaText(true, 3, 8, true, false, 2.0f) == L"3 / 8", "meta video");
-    Expect(BuildMetaText(false, 0, 0, false, true, 0.66f) == L"66%", "meta no index");
-    Expect(BuildMetaText(false, 0, 0, false, false, 1.0f).empty(), "meta empty");
+}
+
+void TestCropGeometry() {
+    using namespace mediapeek;
+    const CropRect full = MakeFullCrop(400.0f, 200.0f);
+    Expect(full.left == 0.0f && full.top == 0.0f && full.right == 400.0f &&
+               full.bottom == 200.0f,
+           "crop full rect");
+    Expect(CropIsFull(full, 400.0f, 200.0f), "crop full detection");
+
+    const CropRect moved = MoveCrop(CropRect{100.0f, 50.0f, 300.0f, 150.0f}, 400.0f, 400.0f,
+                                    400.0f, 200.0f);
+    ExpectNear(moved.left, 200.0f, 0.01f, "crop move clamp x");
+    ExpectNear(moved.top, 100.0f, 0.01f, "crop move clamp y");
+    ExpectNear(moved.right, 400.0f, 0.01f, "crop move keep width");
+
+    const CropRect resized = ResizeCrop(CropRect{100.0f, 50.0f, 300.0f, 150.0f},
+                                        CropHit::BottomRight, 50.0f, 25.0f, 0.0f, 400.0f,
+                                        200.0f, 16.0f);
+    ExpectNear(resized.right, 350.0f, 0.01f, "crop resize width");
+    ExpectNear(resized.bottom, 175.0f, 0.01f, "crop resize height");
+
+    const CropRect aspectResized =
+        ResizeCrop(CropRect{100.0f, 50.0f, 300.0f, 150.0f}, CropHit::BottomRight, 50.0f, 0.0f,
+                   1.0f, 400.0f, 200.0f, 16.0f);
+    ExpectNear(aspectResized.right - aspectResized.left,
+               aspectResized.bottom - aspectResized.top, 0.01f, "crop aspect square");
+
+    const CropRect fitted = FitCropAspect(400.0f, 200.0f, 1.0f);
+    ExpectNear(fitted.left, 100.0f, 0.01f, "crop fit left");
+    ExpectNear(fitted.right, 300.0f, 0.01f, "crop fit right");
+
+    const CropRect square{100.0f, 50.0f, 300.0f, 150.0f};
+    Expect(HitTestCrop(square, 101.0f, 51.0f, 8.0f) == CropHit::TopLeft,
+           "crop hit top left");
+    Expect(HitTestCrop(square, 200.0f, 100.0f, 8.0f) == CropHit::Move, "crop hit move");
+    Expect(HitTestCrop(square, 300.0f, 100.0f, 8.0f) == CropHit::Right, "crop hit right");
+
+    const CropRect rotated =
+        RotateCropClockwise(CropRect{0.0f, 0.0f, 0.5f, 0.25f});
+    ExpectNear(rotated.left, 0.75f, 0.001f, "crop rotate left");
+    ExpectNear(rotated.top, 0.0f, 0.001f, "crop rotate top");
+    ExpectNear(rotated.right, 1.0f, 0.001f, "crop rotate right");
+    ExpectNear(rotated.bottom, 0.5f, 0.001f, "crop rotate bottom");
+    const CropRect flipped = FlipCropHorizontal(CropRect{0.0f, 0.0f, 0.5f, 0.25f});
+    ExpectNear(flipped.left, 0.5f, 0.001f, "crop flip left");
+    ExpectNear(flipped.right, 1.0f, 0.001f, "crop flip right");
+
+    const CropRect pixel{10.0f, 20.0f, 110.0f, 70.0f};
+    const CropRect clockwise = RotateCropRectClockwise(pixel, 200.0f);
+    ExpectNear(clockwise.left, 130.0f, 0.001f, "pixel crop cw left");
+    ExpectNear(clockwise.top, 10.0f, 0.001f, "pixel crop cw top");
+    ExpectNear(clockwise.right, 180.0f, 0.001f, "pixel crop cw right");
+    ExpectNear(clockwise.bottom, 110.0f, 0.001f, "pixel crop cw bottom");
+    const CropRect counterClockwise = RotateCropRectCounterClockwise(pixel, 400.0f);
+    ExpectNear(counterClockwise.left, 20.0f, 0.001f, "pixel crop ccw left");
+    ExpectNear(counterClockwise.top, 290.0f, 0.001f, "pixel crop ccw top");
+    ExpectNear(counterClockwise.right, 70.0f, 0.001f, "pixel crop ccw right");
+    ExpectNear(counterClockwise.bottom, 390.0f, 0.001f, "pixel crop ccw bottom");
+    const CropRect pixelFlipH = FlipCropRectHorizontal(pixel, 400.0f);
+    ExpectNear(pixelFlipH.left, 290.0f, 0.001f, "pixel crop flip h left");
+    ExpectNear(pixelFlipH.right, 390.0f, 0.001f, "pixel crop flip h right");
+    const CropRect pixelFlipV = FlipCropRectVertical(pixel, 200.0f);
+    ExpectNear(pixelFlipV.top, 130.0f, 0.001f, "pixel crop flip v top");
+    ExpectNear(pixelFlipV.bottom, 180.0f, 0.001f, "pixel crop flip v bottom");
+    const CropRect restored = RotateCropRectCounterClockwise(clockwise, 200.0f);
+    ExpectNear(restored.left, pixel.left, 0.001f, "pixel crop rotate roundtrip left");
+    ExpectNear(restored.top, pixel.top, 0.001f, "pixel crop rotate roundtrip top");
+    ExpectNear(restored.right, pixel.right, 0.001f, "pixel crop rotate roundtrip right");
+    ExpectNear(restored.bottom, pixel.bottom, 0.001f, "pixel crop rotate roundtrip bottom");
+
+    const CropRect scaled =
+        ScaleCropRect(CropRect{100.0f, 50.0f, 300.0f, 150.0f}, 400.0f, 200.0f, 200.0f, 100.0f);
+    ExpectNear(scaled.left, 50.0f, 0.001f, "crop scale left");
+    ExpectNear(scaled.top, 25.0f, 0.001f, "crop scale top");
+    ExpectNear(scaled.right, 150.0f, 0.001f, "crop scale right");
+    ExpectNear(scaled.bottom, 75.0f, 0.001f, "crop scale bottom");
+    const CropRect degenerate =
+        ScaleCropRect(CropRect{10.0f, 20.0f, 30.0f, 40.0f}, 0.0f, 0.0f, 200.0f, 100.0f);
+    ExpectNear(degenerate.left, 10.0f, 0.001f, "crop scale degenerate");
+}
+
+void TestEditOverlayLayout() {
+    using namespace mediapeek;
+    const EditOverlayLayout layout =
+        ComputeEditOverlayLayout(1280.0f, 720.0f, 56.0f, 1.0f, false, true);
+    ExpectNear(layout.cropBar.top, 720.0f - 22.0f - 38.0f, 0.001f, "crop bar top");
+    ExpectNear(layout.cropBar.bottom - layout.cropBar.top, 38.0f, 0.001f, "crop bar height");
+    Expect(layout.cropTransforms[0].left > layout.cropBar.left, "crop transform inside bar");
+    Expect(layout.cropTransforms[4].right < layout.cropRatios[0].left,
+           "crop transforms before ratios");
+    Expect(layout.cropRatios[5].right < layout.cropCancel.left, "crop ratios before cancel");
+    Expect(layout.cropCancel.right < layout.cropApply.left, "crop cancel before apply");
+    Expect(layout.cropBar.right <= 1280.0f, "crop bar within content");
+    for (int index = 0; index < 5; ++index) {
+        ExpectNear(layout.cropTransforms[index].top, layout.cropBar.top + 6.0f, 0.001f,
+                   "crop transform top");
+        ExpectNear(layout.cropTransforms[index].bottom, layout.cropBar.bottom - 6.0f, 0.001f,
+                   "crop transform bottom");
+    }
+    Expect(layout.anglePopup.bottom <= layout.cropBar.top, "angle popup above crop bar");
+    const EditOverlayLayout narrow =
+        ComputeEditOverlayLayout(640.0f, 480.0f, 56.0f, 1.0f, false, true);
+    Expect(narrow.cropBar.left >= 8.0f && narrow.cropBar.right <= 640.0f,
+           "crop bar fits minimum window");
+
+    const EditOverlayLayout normal =
+        ComputeEditOverlayLayout(1280.0f, 720.0f, 56.0f, 1.0f, false, false);
+    Expect(normal.toolbarItems[4].top > normal.toolbarItems[3].top,
+           "toolbar delete below save as");
+    Expect(normal.toolbarItems[4].bottom <= normal.toolbar.bottom,
+           "toolbar delete inside dock");
+    const D2D1_RECT_F& track = normal.angleTrack;
+    const EditOverlayHit angleHit =
+        HitTestEditOverlay(normal, EditPopup::Angle, false,
+                           (track.left + track.right) * 0.5f,
+                           (track.top + track.bottom) * 0.5f);
+    Expect(angleHit.insidePopup, "angle track inside popup");
+    Expect(angleHit.action == EditAction::None, "angle track has no click action");
+
+    const EditOverlayLayout video =
+        ComputeEditOverlayLayout(1280.0f, 720.0f, 56.0f, 1.0f, false, false, true);
+    Expect(video.videoMode, "video dock mode");
+    ExpectNear(video.toolbar.bottom - video.toolbar.top, 48.0f, 0.001f, "video dock height");
+    const D2D1_RECT_F& deleteRect = video.toolbarItems[0];
+    const EditOverlayHit videoHit =
+        HitTestEditOverlay(video, EditPopup::None, false,
+                           (deleteRect.left + deleteRect.right) * 0.5f,
+                           (deleteRect.top + deleteRect.bottom) * 0.5f);
+    Expect(videoHit.insideToolbar && videoHit.action == EditAction::Delete,
+           "video dock delete hit");
+    const EditOverlayHit videoOutside =
+        HitTestEditOverlay(video, EditPopup::None, false, 100.0f, 100.0f);
+    Expect(!videoOutside.insideToolbar, "video dock outside ignored");
 }
 
 void TestChromeLayout() {
@@ -281,15 +676,12 @@ void TestChromeLayout() {
            "chrome maximize hit");
     Expect(HitTestChromeButton(layout, 985.0f, 28.0f) == ChromeButton::Minimize,
            "chrome minimize hit");
-    Expect(HitTestChromeButton(layout, 933.0f, 28.0f) == ChromeButton::Delete,
-           "chrome delete hit");
+    Expect(HitTestChromeButton(layout, 933.0f, 28.0f) == ChromeButton::None,
+           "chrome delete area removed");
     Expect(HitTestChromeButton(layout, 600.0f, 28.0f) == ChromeButton::None,
            "chrome caption area");
     Expect(HitTestChromeButton(layout, 600.0f, 100.0f) == ChromeButton::None,
            "chrome content area");
-    const mediapeek::ChromeLayout scaled = ComputeChromeLayout(2200.0f, 1520.0f, 2.0f);
-    Expect(HitTestChromeButton(scaled, 1866.0f, 56.0f) == ChromeButton::Delete,
-           "chrome delete hit at 2x dpi");
 }
 
 void TestViewStateRotation() {
@@ -303,9 +695,530 @@ void TestViewStateRotation() {
     ExpectNear(state.Zoom(), 1.8f, 0.001f, "fit zoom after rotation");
 }
 
+void TestEditGeometry() {
+    using namespace mediapeek;
+    EditState identity;
+    Expect(EditStateIsIdentity(identity, 400, 200), "edit identity");
+    EditGeometry geometry = ComputeEditGeometry(identity, 400, 200, 400, 200);
+    Expect(geometry.outputWidth == 400 && geometry.outputHeight == 200,
+           "geometry identity size");
+
+    EditState rotated;
+    rotated.rotationQuarterTurns = 1;
+    geometry = ComputeEditGeometry(rotated, 400, 200, 400, 200);
+    Expect(geometry.outputWidth == 200 && geometry.outputHeight == 400,
+           "geometry rotate size");
+    const D2D1_POINT_2F origin = D2D1::Point2F(0.0f, 0.0f);
+    const float x = origin.x * geometry.textureToOutput._11 +
+                    origin.y * geometry.textureToOutput._21 + geometry.textureToOutput._31;
+    const float y = origin.x * geometry.textureToOutput._12 +
+                    origin.y * geometry.textureToOutput._22 + geometry.textureToOutput._32;
+    ExpectNear(x, 200.0f, 0.01f, "geometry rotate origin x");
+    ExpectNear(y, 0.0f, 0.01f, "geometry rotate origin y");
+
+    EditState flipped;
+    flipped.flipHorizontal = true;
+    geometry = ComputeEditGeometry(flipped, 400, 200, 400, 200);
+    Expect(geometry.outputWidth == 400 && geometry.outputHeight == 200,
+           "geometry flip size");
+    const D2D1_POINT_2F flipOrigin =
+        D2D1::Point2F(geometry.textureToOutput._31, geometry.textureToOutput._32);
+    ExpectNear(flipOrigin.x, 400.0f, 0.01f, "geometry flip origin");
+
+    EditState crop;
+    crop.cropLeft = 0.25f;
+    crop.cropTop = 0.25f;
+    crop.cropRight = 0.75f;
+    crop.cropBottom = 0.75f;
+    geometry = ComputeEditGeometry(crop, 400, 200, 400, 200);
+    Expect(geometry.outputWidth == 200 && geometry.outputHeight == 100,
+           "geometry crop size");
+    Expect(geometry.cropX == 100 && geometry.cropY == 50, "geometry crop offset");
+    const D2D1_POINT_2F cropOrigin =
+        D2D1::Point2F(geometry.textureToOutput._31, geometry.textureToOutput._32);
+    ExpectNear(cropOrigin.x, -100.0f, 0.01f, "geometry crop origin x");
+    ExpectNear(cropOrigin.y, -50.0f, 0.01f, "geometry crop origin y");
+
+    EditState angle;
+    angle.angleDegrees = 45.0;
+    geometry = ComputeEditGeometry(angle, 400, 200, 400, 200);
+    Expect(geometry.outputWidth > 0 && geometry.outputHeight > 0 &&
+               geometry.outputWidth < 400,
+           "geometry angle crop");
+    Expect(!EditStateIsIdentity(rotated, 400, 200), "edit rotated not identity");
+
+    // 自由角度与裁剪合成：输出尺寸必须等于裁剪尺寸，裁剪框必须落在画布内。
+    EditState angleCrop;
+    angleCrop.angleDegrees = 30.0;
+    angleCrop.cropLeft = 0.2f;
+    angleCrop.cropTop = 0.2f;
+    angleCrop.cropRight = 0.8f;
+    angleCrop.cropBottom = 0.8f;
+    geometry = ComputeEditGeometry(angleCrop, 400, 200, 400, 200);
+    Expect(geometry.canvasWidth > 0 && geometry.canvasHeight > 0, "angle crop canvas");
+    Expect(geometry.outputWidth == geometry.cropWidth &&
+               geometry.outputHeight == geometry.cropHeight,
+           "angle crop output matches crop");
+    Expect(geometry.cropX + geometry.cropWidth <= geometry.canvasWidth,
+           "angle crop width inside canvas");
+    Expect(geometry.cropY + geometry.cropHeight <= geometry.canvasHeight,
+           "angle crop height inside canvas");
+
+    // 45° 正方形：内接画布边长为 floor(边长 / (cos45 + sin45))。
+    EditState squareAngle;
+    squareAngle.angleDegrees = 45.0;
+    geometry = ComputeEditGeometry(squareAngle, 400, 400, 400, 400);
+    Expect(geometry.canvasWidth == 282 && geometry.canvasHeight == 282,
+           "angle square inscribed canvas");
+
+    // 全裁剪时源中心必须映射到输出中心，预览与保存共用同一矩阵。
+    const float centerX = 200.0f * geometry.textureToOutput._11 +
+                          200.0f * geometry.textureToOutput._21 + geometry.textureToOutput._31;
+    const float centerY = 200.0f * geometry.textureToOutput._12 +
+                          200.0f * geometry.textureToOutput._22 + geometry.textureToOutput._32;
+    ExpectNear(centerX, static_cast<float>(geometry.outputWidth) * 0.5f, 1.0f,
+               "angle center x");
+    ExpectNear(centerY, static_cast<float>(geometry.outputHeight) * 0.5f, 1.0f,
+               "angle center y");
+
+    // 角度归零后画布恢复到原始尺寸，裁剪坐标与比例一致。
+    angleCrop.angleDegrees = 0.0;
+    geometry = ComputeEditGeometry(angleCrop, 400, 200, 400, 200);
+    Expect(geometry.canvasWidth == 400 && geometry.canvasHeight == 200,
+           "angle reset canvas");
+    Expect(geometry.cropX == 80 && geometry.cropY == 40, "angle reset crop origin");
+    Expect(geometry.cropWidth == 240 && geometry.cropHeight == 120, "angle reset crop size");
+}
+
+void TestDihedralComposition() {
+    using namespace mediapeek;
+    const int width = 2;
+    const int height = 3;
+    for (int source = 1; source <= 8; ++source) {
+        for (int user = 1; user <= 8; ++user) {
+            const Dihedral composed =
+                ComposeDihedral(ToDihedral(user), ToDihedral(source));
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const Point first = MapOrientation(source, width, height, x, y);
+                    const Point second = MapOrientation(user, first.width, first.height,
+                                                        first.x, first.y);
+                    const Point combined =
+                        MapOrientation(static_cast<int>(composed), width, height, x, y);
+                    if (second.width != combined.width || second.height != combined.height ||
+                        second.x != combined.x || second.y != combined.y) {
+                        Expect(false, "dihedral composition matrix");
+                    }
+                }
+            }
+        }
+    }
+    Expect(ComposeDihedral(Dihedral::Rotate90, Dihedral::Rotate90) ==
+               Dihedral::Rotate180,
+           "dihedral rotate twice");
+    Expect(ComposeDihedral(Dihedral::FlipHorizontal, Dihedral::FlipHorizontal) ==
+               Dihedral::Identity,
+           "dihedral flip twice");
+}
+
+void TestJpegLossless() {
+    using namespace mediapeek;
+    const std::wstring sourcePath = TestPath(L"lossless-source.jpg");
+    const std::wstring rotatedPath = TestPath(L"lossless-rotated.jpg");
+    const std::wstring fixedPath = TestPath(L"lossless-fixed.jpg");
+    Expect(CreateJpeg(sourcePath, 64, 48), "create jpeg fixture");
+    std::vector<uint8_t> sourceBytes;
+    std::wstring error;
+    Expect(ReadWholeFile(sourcePath, sourceBytes, error), "read jpeg fixture");
+
+    JpegHeaderInfo header;
+    Expect(ProbeJpegHeader(sourceBytes.data(), sourceBytes.size(), header),
+           "probe jpeg header");
+    Expect(header.width == 64 && header.height == 48 && header.componentCount == 1,
+           "jpeg header dimensions");
+
+    JpegInspection inspection;
+    Expect(InspectJpegBytes(sourceBytes, Dihedral::Rotate90, inspection, error),
+           "inspect jpeg");
+    Expect(inspection.perfect, "jpeg rotate perfect");
+
+    std::vector<uint8_t> rotatedBytes;
+    bool perfect = false;
+    Expect(TransformJpegBytes(sourceBytes, Dihedral::Rotate90, rotatedBytes, perfect, error),
+           "transform jpeg");
+    Expect(perfect && !rotatedBytes.empty(), "transform jpeg perfect output");
+    Expect(WriteWholeFile(rotatedPath, rotatedBytes.data(), rotatedBytes.size(), error),
+           "write rotated jpeg");
+
+    std::vector<uint8_t> sourcePixels;
+    std::vector<uint8_t> rotatedPixels;
+    uint32_t sourceWidth = 0;
+    uint32_t sourceHeight = 0;
+    uint32_t rotatedWidth = 0;
+    uint32_t rotatedHeight = 0;
+    Expect(ReadRgba(sourcePath, sourcePixels, sourceWidth, sourceHeight), "decode source jpeg");
+    Expect(ReadRgba(rotatedPath, rotatedPixels, rotatedWidth, rotatedHeight),
+           "decode rotated jpeg");
+    Expect(sourceWidth == 64 && sourceHeight == 48, "source jpeg size");
+    Expect(rotatedWidth == 48 && rotatedHeight == 64, "rotated jpeg size");
+    int mismatches = 0;
+    for (uint32_t y = 0; y < rotatedHeight; ++y) {
+        for (uint32_t x = 0; x < rotatedWidth; ++x) {
+            const uint32_t sourceX = y;
+            const uint32_t sourceY = 47 - x;
+            const size_t sourceOffset =
+                (static_cast<size_t>(sourceY) * sourceWidth + sourceX) * 4;
+            const size_t rotatedOffset =
+                (static_cast<size_t>(y) * rotatedWidth + x) * 4;
+            for (int channel = 0; channel < 4; ++channel) {
+                const int difference =
+                    std::abs(static_cast<int>(sourcePixels[sourceOffset + channel]) -
+                             static_cast<int>(rotatedPixels[rotatedOffset + channel]));
+                if (difference > 1) {
+                    ++mismatches;
+                }
+            }
+        }
+    }
+    Expect(mismatches == 0, "jpeg lossless pixel equality");
+
+    std::vector<uint8_t> fixedBytes;
+    Expect(FixJpegMetadataBytes(rotatedBytes, 48, 64, fixedBytes, error),
+           "fix jpeg metadata");
+    Expect(WriteWholeFile(fixedPath, fixedBytes.data(), fixedBytes.size(), error),
+           "write fixed jpeg");
+    std::vector<uint8_t> fixedPixels;
+    uint32_t fixedWidth = 0;
+    uint32_t fixedHeight = 0;
+    Expect(ReadRgba(fixedPath, fixedPixels, fixedWidth, fixedHeight), "decode fixed jpeg");
+    Expect(fixedWidth == 48 && fixedHeight == 64, "fixed jpeg size");
+    DeleteFileW(sourcePath.c_str());
+    DeleteFileW(rotatedPath.c_str());
+    DeleteFileW(fixedPath.c_str());
+}
+
+void TestWicTransform() {
+    using namespace mediapeek;
+    const std::wstring sourcePath = TestPath(L"transform-source.png");
+    const std::wstring outputPath = TestPath(L"transform-output.png");
+    Expect(CreatePng(sourcePath, 64, 64), "create png fixture");
+    SourceCaps caps;
+    caps.container = SourceContainer::Png;
+    caps.bitsPerComponent = 8;
+    caps.componentCount = 4;
+    caps.hasAlpha = false;
+    caps.orientation = 1;
+    caps.logicalWidth = 64;
+    caps.logicalHeight = 64;
+    RgbaBitmap loaded;
+    std::wstring error;
+    Expect(LoadOrientedRgba(sourcePath, caps, loaded, error), "load png rgba");
+    Expect(loaded.width == 64 && loaded.height == 64, "loaded png size");
+    if (!loaded.pixels.empty()) {
+        Expect(loaded.pixels[0] >= 245 && loaded.pixels[1] <= 5 && loaded.pixels[2] <= 5,
+               "loaded png red channel");
+    }
+    RgbaBitmap scaled;
+    scaled = loaded;
+    Expect(EncodeRgba(sourcePath, outputPath, scaled, SourceContainer::Png, 0.95, error),
+           "encode png rgba");
+    std::vector<uint8_t> outputPixels;
+    uint32_t outputWidth = 0;
+    uint32_t outputHeight = 0;
+    Expect(ReadRgba(outputPath, outputPixels, outputWidth, outputHeight), "decode output png");
+    Expect(outputWidth == 64 && outputHeight == 64, "output png size");
+    if (outputPixels.size() >= 4) {
+        Expect(outputPixels[0] >= 245 && outputPixels[1] <= 5 && outputPixels[2] <= 5,
+               "output png red channel");
+    }
+    DeleteFileW(sourcePath.c_str());
+    DeleteFileW(outputPath.c_str());
+}
+
+void TestJpegReencodeColors() {
+    using namespace mediapeek;
+    const std::wstring sourcePath = TestPath(L"reencode-source.jpg");
+    const std::wstring outputPath = TestPath(L"reencode-output.jpg");
+    Expect(CreateColorJpeg(sourcePath, 64, 64), "create color jpeg fixture");
+    SourceCaps caps;
+    caps.container = SourceContainer::Jpeg;
+    caps.bitsPerComponent = 8;
+    caps.componentCount = 3;
+    caps.orientation = 1;
+    caps.logicalWidth = 64;
+    caps.logicalHeight = 64;
+    RgbaBitmap loaded;
+    std::wstring error;
+    Expect(LoadOrientedRgba(sourcePath, caps, loaded, error), "load color jpeg");
+    RgbaBitmap scaled;
+    scaled = loaded;
+    Expect(EncodeRgba(sourcePath, outputPath, scaled, SourceContainer::Jpeg, 0.95, error),
+           "encode color jpeg");
+    Expect(FixJpegMetadataFile(outputPath, 64, 64, error), "fix color jpeg metadata");
+    std::vector<uint8_t> pixels;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    Expect(ReadRgba(outputPath, pixels, width, height), "decode color jpeg output");
+    Expect(width == 64 && height == 64, "color jpeg output size");
+    const auto sample = [&pixels, width](uint32_t x, uint32_t y, int channel) {
+        return static_cast<int>(pixels[(static_cast<size_t>(y) * width + x) * 4 + channel]);
+    };
+    Expect(sample(5, 5, 0) > 235 && sample(5, 5, 1) < 20 && sample(5, 5, 2) < 20,
+           "color jpeg red");
+    Expect(sample(58, 5, 0) < 20 && sample(58, 5, 1) > 180 && sample(58, 5, 2) < 20,
+           "color jpeg green");
+    Expect(sample(5, 58, 0) < 20 && sample(5, 58, 1) < 20 && sample(5, 58, 2) > 225,
+           "color jpeg blue");
+    Expect(sample(58, 58, 0) > 235 && sample(58, 58, 1) > 235 && sample(58, 58, 2) < 20,
+           "color jpeg yellow");
+    DeleteFileW(sourcePath.c_str());
+    DeleteFileW(outputPath.c_str());
+}
+
+void TestFileCommit() {
+    using namespace mediapeek;
+    const std::wstring sourcePath = TestPath(L"commit-source.bin");
+    const std::wstring tempPath = TestPath(L"commit-temp.bin");
+    const std::string original = "original";
+    const std::string replacement = "replacement";
+    std::wstring error;
+    Expect(WriteWholeFile(sourcePath, reinterpret_cast<const uint8_t*>(original.data()),
+                          original.size(), error),
+           "write commit source");
+    SourceLock lock;
+    Expect(lock.Open(sourcePath, error), "open source lock");
+    Expect(WriteWholeFile(tempPath, reinterpret_cast<const uint8_t*>(replacement.data()),
+                          replacement.size(), error),
+           "write commit temp");
+    Expect(CommitOverwrite(lock, tempPath, error), "commit overwrite");
+    std::vector<uint8_t> content;
+    Expect(ReadWholeFile(sourcePath, content, error), "read committed file");
+    Expect(std::string(content.begin(), content.end()) == replacement,
+           "commit overwrite content");
+    DeleteFileW(sourcePath.c_str());
+    DeleteFileW(tempPath.c_str());
+}
+
+void TestJpegLosslessNonPerfect() {
+    using namespace mediapeek;
+    const std::wstring oddPath = TestPath(L"lossless-odd.jpg");
+    const std::wstring alignedPath = TestPath(L"lossless-aligned.jpg");
+    Expect(CreateJpeg(oddPath, 1000, 667), "create odd jpeg fixture");
+    std::vector<uint8_t> oddBytes;
+    std::wstring error;
+    Expect(ReadWholeFile(oddPath, oddBytes, error), "read odd jpeg fixture");
+    JpegInspection inspection;
+    Expect(InspectJpegBytes(oddBytes, Dihedral::Rotate90, inspection, error),
+           "inspect odd jpeg");
+    Expect(!inspection.perfect, "odd jpeg rotate not perfect");
+    std::vector<uint8_t> output;
+    bool perfect = true;
+    Expect(TransformJpegBytes(oddBytes, Dihedral::Rotate90, output, perfect, error),
+           "transform odd jpeg returns without error");
+    Expect(!perfect && output.empty(), "odd jpeg refused lossless transform");
+
+    Expect(CreateJpeg(alignedPath, 96, 64), "create aligned jpeg fixture");
+    std::vector<uint8_t> alignedBytes;
+    Expect(ReadWholeFile(alignedPath, alignedBytes, error), "read aligned jpeg fixture");
+    Expect(InspectJpegBytes(alignedBytes, Dihedral::Rotate90, inspection, error) &&
+               inspection.perfect,
+           "aligned jpeg rotate perfect");
+    DeleteFileW(oddPath.c_str());
+    DeleteFileW(alignedPath.c_str());
+}
+
+void TestExifMetadataFixer() {
+    using namespace mediapeek;
+    std::vector<uint8_t> tiff;
+    const auto put16 = [&tiff](uint16_t value) {
+        tiff.push_back(static_cast<uint8_t>(value & 0xFF));
+        tiff.push_back(static_cast<uint8_t>((value >> 8) & 0xFF));
+    };
+    const auto put32 = [&tiff](uint32_t value) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            tiff.push_back(static_cast<uint8_t>((value >> shift) & 0xFF));
+        }
+    };
+    tiff.push_back('I');
+    tiff.push_back('I');
+    put16(42);
+    put32(8);
+    put16(2);
+    put16(0x0112);  // Orientation
+    put16(3);
+    put32(1);
+    put16(6);
+    put16(0);
+    put16(0x8769);  // Exif 子 IFD 指针
+    put16(4);
+    put32(1);
+    put32(38);
+    put32(0);       // IFD0 next
+    put16(2);
+    put16(0xA002);  // PixelXDimension
+    put16(4);
+    put32(1);
+    put32(1000);
+    put16(0xA003);  // PixelYDimension
+    put16(4);
+    put32(1);
+    put32(667);
+    put32(0);
+
+    std::vector<uint8_t> jpeg = {0xFF, 0xD8, 0xFF, 0xE1};
+    const std::vector<uint8_t> payloadPrefix = {'E', 'x', 'i', 'f', 0, 0};
+    const uint16_t segmentLength = static_cast<uint16_t>(payloadPrefix.size() + tiff.size() + 2);
+    jpeg.push_back(static_cast<uint8_t>(segmentLength >> 8));
+    jpeg.push_back(static_cast<uint8_t>(segmentLength & 0xFF));
+    jpeg.insert(jpeg.end(), payloadPrefix.begin(), payloadPrefix.end());
+    jpeg.insert(jpeg.end(), tiff.begin(), tiff.end());
+    jpeg.push_back(0xFF);
+    jpeg.push_back(0xD9);
+
+    std::vector<uint8_t> output;
+    std::wstring error;
+    Expect(FixJpegMetadataBytes(jpeg, 800, 600, output, error), "fix exif metadata bytes");
+    const size_t tiffStart = 12;  // SOI(2) + 标记(2) + 长度(2) + "Exif\0\0"(6)
+    const auto read16 = [&output](size_t offset) {
+        return static_cast<uint16_t>(output[offset] |
+                                     (static_cast<uint16_t>(output[offset + 1]) << 8));
+    };
+    const auto read32 = [&output](size_t offset) {
+        return static_cast<uint32_t>(output[offset]) |
+               (static_cast<uint32_t>(output[offset + 1]) << 8) |
+               (static_cast<uint32_t>(output[offset + 2]) << 16) |
+               (static_cast<uint32_t>(output[offset + 3]) << 24);
+    };
+    Expect(read32(tiffStart + 4) == 8, "exif ifd0 offset");
+    const size_t ifd0 = tiffStart + 8;
+    Expect(read16(ifd0) == 2, "exif ifd0 entries");
+    Expect(read16(ifd0 + 2) == 0x0112 && read16(ifd0 + 10) == 1, "exif orientation reset");
+    Expect(read32(ifd0 + 26) == 0, "exif next ifd cleared");
+    const size_t subIfd = tiffStart + 38;
+    Expect(read16(subIfd) == 2, "exif sub ifd entries");
+    Expect(read16(subIfd + 2) == 0xA002 && read32(subIfd + 10) == 800,
+           "exif sub ifd width");
+    Expect(read16(subIfd + 14) == 0xA003 && read32(subIfd + 22) == 600,
+           "exif sub ifd height");
+}
+
+void TestSaveOnWorkerThread() {
+    using namespace mediapeek;
+    const std::wstring sourcePath = TestPath(L"worker-source.png");
+    const std::wstring outputPath = TestPath(L"worker-output.png");
+    Expect(CreatePng(sourcePath, 64, 48), "create worker png fixture");
+    SaveTask task;
+    task.sourcePath = sourcePath;
+    task.destinationPath = outputPath;
+    task.caps.container = SourceContainer::Png;
+    task.caps.bitsPerComponent = 8;
+    task.caps.componentCount = 4;
+    task.caps.storedWidth = 64;
+    task.caps.storedHeight = 48;
+    task.caps.logicalWidth = 64;
+    task.caps.logicalHeight = 48;
+    task.state.cropRight = 0.5f;
+    task.state.cropBottom = 0.5f;
+    std::atomic<bool> cancelled{false};
+    SaveOutcome outcome;
+    // 工作线程不预先初始化 COM；ExecuteSaveTask 必须自行初始化，否则 WIC 保存会失败。
+    std::thread worker([&outcome, &task, &cancelled] {
+        outcome = ExecuteSaveTask(task, cancelled, SaveProgress{});
+    });
+    worker.join();
+    Expect(outcome.ok, "worker thread save ok");
+    std::vector<uint8_t> pixels;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    Expect(ReadRgba(outputPath, pixels, width, height) && width == 32 && height == 24,
+           "worker thread save size");
+    DeleteFileW(sourcePath.c_str());
+    DeleteFileW(outputPath.c_str());
+}
+
+void TestSaveWithFreeAngle() {
+    using namespace mediapeek;
+    const std::wstring sourcePath = TestPath(L"angle-source.png");
+    const std::wstring outputPath = TestPath(L"angle-output.png");
+    Expect(CreatePng(sourcePath, 64, 48), "create angle png fixture");
+    SaveTask task;
+    task.sourcePath = sourcePath;
+    task.destinationPath = outputPath;
+    task.caps.container = SourceContainer::Png;
+    task.caps.bitsPerComponent = 8;
+    task.caps.componentCount = 4;
+    task.caps.storedWidth = 64;
+    task.caps.storedHeight = 48;
+    task.caps.logicalWidth = 64;
+    task.caps.logicalHeight = 48;
+    task.state.angleDegrees = 30.0;
+    task.state.cropLeft = 0.2f;
+    task.state.cropTop = 0.2f;
+    task.state.cropRight = 0.8f;
+    task.state.cropBottom = 0.8f;
+    std::atomic<bool> cancelled{false};
+    const SaveOutcome outcome = ExecuteSaveTask(task, cancelled, SaveProgress{});
+    Expect(outcome.ok, "angle save ok");
+    // 保存结果必须与预览共用同一几何：输出尺寸等于裁剪后的画布尺寸。
+    const EditGeometry geometry = ComputeEditGeometry(task.state, 64, 48, 64, 48);
+    Expect(outcome.width == geometry.outputWidth && outcome.height == geometry.outputHeight,
+           "angle save size matches geometry");
+    std::vector<uint8_t> pixels;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    Expect(ReadRgba(outputPath, pixels, width, height) && width == geometry.outputWidth &&
+               height == geometry.outputHeight,
+           "angle output decode size");
+    DeleteFileW(sourcePath.c_str());
+    DeleteFileW(outputPath.c_str());
+}
+
+void TestSaveAsOutputContainer() {
+    using namespace mediapeek;
+    const std::wstring sourcePath = TestPath(L"saveas-source.jpg");
+    const std::wstring outputPath = TestPath(L"saveas-output.png");
+    Expect(CreateColorJpeg(sourcePath, 32, 32), "create saveas jpeg fixture");
+    SaveTask task;
+    task.sourcePath = sourcePath;
+    task.destinationPath = outputPath;
+    task.caps.container = SourceContainer::Jpeg;
+    task.caps.jpegHeaderValid = true;
+    task.caps.bitsPerComponent = 8;
+    task.caps.componentCount = 3;
+    task.caps.storedWidth = 32;
+    task.caps.storedHeight = 32;
+    task.caps.logicalWidth = 32;
+    task.caps.logicalHeight = 32;
+    task.caps.orientation = 6;
+    task.state.cropRight = 0.5f;
+    task.state.cropBottom = 0.5f;
+    task.allowLossyJpeg = true;
+    std::atomic<bool> cancelled{false};
+    const SaveOutcome outcome = ExecuteSaveTask(task, cancelled, SaveProgress{});
+    Expect(outcome.ok, "save as png succeeds");
+    std::vector<uint8_t> bytes;
+    std::wstring error;
+    Expect(ReadWholeFile(outputPath, bytes, error), "read save as png");
+    Expect(bytes.size() > 8 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' &&
+               bytes[3] == 'G',
+           "save as output is png container");
+    uint16_t orientation = 0;
+    Expect(ReadOrientationFromFile(outputPath, orientation, error) && orientation == 1,
+           "save as png orientation normalized");
+    DeleteFileW(sourcePath.c_str());
+    DeleteFileW(outputPath.c_str());
+}
+
 }  // namespace
 
 int main() {
+    wchar_t tempPath[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tempPath);
+    g_testDirectory = std::wstring(tempPath) + L"MediaPeekTests-" +
+                      std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(g_testDirectory.c_str(), nullptr);
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
     TestPathUtils();
     TestMediaListLoadingState();
     TestMediaListMissingTarget();
@@ -319,6 +1232,24 @@ int main() {
     TestViewStateFit();
     TestViewStateZoomAnchor();
     TestViewStateRotation();
+    TestCropGeometry();
+    TestEditOverlayLayout();
+    TestEditGeometry();
+    TestDihedralComposition();
+    TestJpegLossless();
+    TestJpegLosslessNonPerfect();
+    TestExifMetadataFixer();
+    TestSaveOnWorkerThread();
+    TestSaveWithFreeAngle();
+    TestSaveAsOutputContainer();
+    TestWicTransform();
+    TestJpegReencodeColors();
+    TestFileCommit();
+
+    if (SUCCEEDED(comResult)) {
+        CoUninitialize();
+    }
+    RemoveDirectoryW(g_testDirectory.c_str());
     if (failures == 0) {
         std::printf("All tests passed\n");
         return 0;

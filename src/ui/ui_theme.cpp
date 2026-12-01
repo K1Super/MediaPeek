@@ -26,23 +26,14 @@ ChromeLayout ComputeChromeLayout(float width, float height, float dpiScale) {
     layout.minimizeButton =
         D2D1::RectF(width - captionWidth * 3.0f, 0.0f, width - captionWidth * 2.0f, barHeight);
 
-    const float deleteSize = kDeleteButtonSizeDip * scale;
-    layout.deleteButton = D2D1::RectF(layout.minimizeButton.left - 12.0f * scale - deleteSize,
-                                      (barHeight - deleteSize) * 0.5f,
-                                      layout.minimizeButton.left - 12.0f * scale,
-                                      (barHeight + deleteSize) * 0.5f);
-
     const float padding = kTitlePaddingDip * scale;
     const float logoSize = kLogoSizeDip * scale;
     layout.logo = D2D1::RectF(padding, (barHeight - logoSize) * 0.5f, padding + logoSize,
                              (barHeight + logoSize) * 0.5f);
 
-    const float metaRight = layout.deleteButton.left - 18.0f * scale;
-    const float metaLeft = std::min(width * 0.5f, metaRight);
-    layout.meta = D2D1::RectF(metaLeft, 0.0f, metaRight, barHeight);
+    const float metaRight = layout.minimizeButton.left - 14.0f * scale;
     layout.title = D2D1::RectF(layout.logo.right + 12.0f * scale, 0.0f,
-                               std::max(layout.logo.right + 12.0f * scale,
-                                        metaLeft - 16.0f * scale),
+                               std::max(layout.logo.right + 12.0f * scale, metaRight),
                                barHeight);
     return layout;
 }
@@ -56,9 +47,6 @@ ChromeButton HitTestChromeButton(const ChromeLayout& layout, float x, float y) {
     }
     if (Contains(layout.minimizeButton, x, y)) {
         return ChromeButton::Minimize;
-    }
-    if (Contains(layout.deleteButton, x, y)) {
-        return ChromeButton::Delete;
     }
     return ChromeButton::None;
 }

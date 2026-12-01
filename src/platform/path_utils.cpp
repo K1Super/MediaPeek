@@ -70,6 +70,8 @@ std::wstring GetFileName(const std::wstring& path) {
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
 
+std::wstring GetExtension(const std::wstring& path) { return ExtensionOf(path); }
+
 std::wstring GetParentDirectory(const std::wstring& path) {
     const size_t slash = path.find_last_of(L"\\/");
     if (slash == std::wstring::npos) {

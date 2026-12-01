@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "platform/path_utils.h"
+#include "platform/win32_error.h"
 
 namespace mediapeek {
 namespace {
@@ -72,29 +73,39 @@ void FolderIndex::WorkerLoop(std::stop_token stopToken) {
         pattern.push_back(L'*');
 
         WIN32_FIND_DATAW data{};
+        std::wstring scanError;
         HANDLE handle = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
                                         FindExSearchNameMatch, nullptr,
                                         FIND_FIRST_EX_LARGE_FETCH);
-        if (handle != INVALID_HANDLE_VALUE) {
-            do {
-                if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                    continue;
+        if (handle == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_NO_MORE_FILES) {
+                scanError = L"无法读取目录内容（" + FormatWin32Error(error) + L"）";
+            }
+        } else {
+            for (;;) {
+                if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+                    (data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) == 0) {
+                    const MediaKind kind = ClassifyMediaExtension(data.cFileName);
+                    if (kind != MediaKind::Unknown) {
+                        MediaItem item;
+                        item.path = JoinPath(request.directory, data.cFileName);
+                        item.name = data.cFileName;
+                        item.kind = kind;
+                        result->items.push_back(std::move(item));
+                    }
                 }
-                if ((data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0) {
-                    continue;
+                if (!FindNextFileW(handle, &data)) {
+                    const DWORD error = GetLastError();
+                    if (error != ERROR_NO_MORE_FILES) {
+                        scanError = L"目录读取未完成（" + FormatWin32Error(error) + L"）";
+                    }
+                    break;
                 }
-                const MediaKind kind = ClassifyMediaExtension(data.cFileName);
-                if (kind == MediaKind::Unknown) {
-                    continue;
-                }
-                MediaItem item;
-                item.path = JoinPath(request.directory, data.cFileName);
-                item.name = data.cFileName;
-                item.kind = kind;
-                result->items.push_back(std::move(item));
-            } while (FindNextFileW(handle, &data));
+            }
             FindClose(handle);
         }
+        result->error = std::move(scanError);
 
         std::sort(result->items.begin(), result->items.end(),
                   [](const MediaItem& left, const MediaItem& right) {
@@ -111,11 +122,12 @@ void FolderIndex::WorkerLoop(std::stop_token stopToken) {
     }
 }
 
-void FolderIndex::ApplyScanResult(std::unique_ptr<ScanResult> result) {
+bool FolderIndex::ApplyScanResult(std::unique_ptr<ScanResult> result) {
     if (!result || result->generation != latestGeneration_) {
-        return;
+        return false;
     }
     list_.ApplyItems(std::move(result->items), result->targetPath);
+    return true;
 }
 
 }  // namespace mediapeek

@@ -14,6 +14,7 @@ MediaPeek 以原生 Windows 窗口与硬件加速渲染为核心，专注大图�
 - 图片与视频统一浏览：同一目录下按顺序连续查看
 - 顺手交互：滚轮切换媒体，Ctrl + 滚轮缩放图片或调节视频音量
 - 完整查看能力：适应窗口与原始尺寸、无级缩放、平移、顺时针旋转、全屏
+- 照片编辑：右侧浮动工具条支持 90° 旋转、水平/垂直翻转、自由角度旋转与自由裁剪，可直接覆盖保存或另存为
 - 视频播放：基于 libmpv，支持播放暂停、进度拖动、音量与静音
 - 安全删除：默认移至回收站；不支持回收站的位置会先确认再永久删除
 - 系统集成：单实例运行，仅注册右键「打开方式」，不接管默认应用与文件图标
@@ -37,6 +38,8 @@ AVIF、HEIC / HEIF 依赖系统已安装的 WIC 解码器；GIF 显示首帧。
 | 适应窗口 / 原始尺寸 | 0 / 1，或双击图片 |
 | 平移图片 | 按住左键拖动 |
 | 旋转图片 | R |
+| 照片编辑 | 图片右侧浮动工具条 |
+| 裁剪应用 / 取消 | Enter / Esc |
 | 打开文件 | Ctrl + O |
 | 全屏 | F11、Alt + Enter，或双击视频画面 |
 | 退出全屏 / 关闭 | Esc |
@@ -83,6 +86,8 @@ powershell -ExecutionPolicy Bypass -File installer/build_installer.ps1
 ## 第三方组件
 
 视频播放使用 [libmpv](https://github.com/mpv-player/mpv)，以 LGPL-2.1-or-later 授权，动态加载并随应用分发。许可证全文、构建来源与校验信息见 [third_party/mpv](third_party/mpv)。
+
+JPEG 编辑与无损旋转使用 [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo)，以 IJG/BSD 授权静态链接，许可证见 `third_party/jpeg-turbo/LICENSE.md`。
 
 ## 许可证
 
