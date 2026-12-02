@@ -21,19 +21,14 @@ bool IsHovered(EditAction current, EditAction action, EditAction pressed) {
 
 void EditController::DrawOverlay(ID2D1DeviceContext* context, float width, float height,
                                  float topBar) {
-    const bool videoMode = session_.VideoActive();
-    if (context == nullptr || !surfaceBrush_ || (!hasSource_ && !videoMode)) {
+    if (context == nullptr || !surfaceBrush_ || !hasSource_) {
         return;
     }
     context_ = context;
     topBarHeight_ = topBar;
     const EditOverlayLayout layout = ComputeEditOverlayLayout(
-        width, height, topBar, dpiScale_, saving_, cropping_, videoMode);
+        width, height, topBar, dpiScale_, saving_, cropping_);
     context->SetTransform(D2D1::Matrix3x2F::Identity());
-    if (videoMode) {
-        DrawVideoDock(context, layout);
-        return;
-    }
     if (cropping_) {
         DrawCropOverlay(context, layout);
         DrawCropBar(context, layout);
@@ -53,7 +48,7 @@ void EditController::DrawOverlay(ID2D1DeviceContext* context, float width, float
         DrawConfirmPopup(context, layout);
     } else {
         const int hoverIndex = edit_icons::ActionToIndex(hoverAction_);
-        if (hoverIndex >= 0) {
+        if (hoverIndex >= 0 && hoverHint_.Visible()) {
             edit_icons::DrawTooltip(context, layout.content, layout.toolbarItems[hoverIndex],
                                     edit_icons::ToolbarLabel(hoverIndex),
                                     std::max(1.0f, dpiScale_), surfaceBrush_.Get(),
@@ -81,13 +76,12 @@ void EditController::DrawToolbar(ID2D1DeviceContext* context,
     for (int index = 0; index < 5; ++index) {
         const D2D1_RECT_F& rect = layout.toolbarItems[index];
         const EditAction action = itemActions[index];
-        const bool enabled = index >= 1 && index <= 3 ? dirty_ : true;
-        const bool hovered = enabled && IsHovered(hoverAction_, action, pressedAction_);
+        const bool hovered = IsHovered(hoverAction_, action, pressedAction_);
         edit_icons::DrawHoverFill(context, rect, scale,
                                   pressedAction_ == action ? pressedBrush_.Get()
                                                            : hoverBrush_.Get(),
                                   hovered);
-        ID2D1Brush* brush = enabled ? textBrush_.Get() : mutedBrush_.Get();
+        ID2D1Brush* brush = textBrush_.Get();
         if (index == 4 && hovered) {
             brush = errorBrush_.Get();
         }
@@ -108,63 +102,6 @@ void EditController::DrawToolbar(ID2D1DeviceContext* context,
                 edit_icons::DrawDeleteGlyph(context, rect, scale, brush);
                 break;
         }
-    }
-}
-
-void EditController::DrawVideoDock(ID2D1DeviceContext* context,
-                                   const EditOverlayLayout& layout) {
-    const float scale = std::max(1.0f, dpiScale_);
-    const float panelRadius = kGlassPanelRadiusDip * scale;
-    context->FillRoundedRectangle(
-        D2D1::RoundedRect(layout.toolbar, panelRadius, panelRadius),
-        glassPanelBrush_.Get());
-    context->DrawRoundedRectangle(
-        D2D1::RoundedRect(layout.toolbar, panelRadius, panelRadius),
-        glassBorderBrush_.Get(), 1.0f);
-    const EditAction itemActions[5] = {
-        EditAction::ToggleCrop, EditAction::TrimVideo, EditAction::Save,
-        EditAction::SaveAs,     EditAction::Delete,
-    };
-    const wchar_t* labels[5] = {L"裁剪", L"调整长度", L"保存", L"另存为", L"删除"};
-    int hoverIndex = -1;
-    for (int index = 0; index < 5; ++index) {
-        const D2D1_RECT_F& rect = layout.toolbarItems[index];
-        const EditAction action = itemActions[index];
-        const bool hovered = IsHovered(hoverAction_, action, pressedAction_);
-        if (hovered) {
-            hoverIndex = index;
-        }
-        edit_icons::DrawHoverFill(context, rect, scale,
-                                  pressedAction_ == action ? pressedBrush_.Get()
-                                                           : hoverBrush_.Get(),
-                                  hovered);
-        ID2D1Brush* brush = textBrush_.Get();
-        if (index == 4 && hovered) {
-            brush = errorBrush_.Get();
-        }
-        switch (index) {
-            case 0:
-                edit_icons::DrawCropGlyph(context, rect, scale, brush);
-                break;
-            case 1:
-                edit_icons::DrawTrimGlyph(context, rect, scale, brush);
-                break;
-            case 2:
-                edit_icons::DrawSaveGlyph(context, rect, scale, brush);
-                break;
-            case 3:
-                edit_icons::DrawSaveAsGlyph(context, rect, scale, brush);
-                break;
-            default:
-                edit_icons::DrawDeleteGlyph(context, rect, scale, brush);
-                break;
-        }
-    }
-    if (hoverIndex >= 0) {
-        edit_icons::DrawTooltip(context, layout.content,
-                                layout.toolbarItems[hoverIndex], labels[hoverIndex], scale,
-                                surfaceBrush_.Get(), hairlineBrush_.Get(),
-                                secondaryBrush_.Get(), smallFormat_.Get());
     }
 }
 
@@ -209,7 +146,7 @@ void EditController::DrawSaveBar(ID2D1DeviceContext* context,
     edit_icons::DrawHoverFill(context, layout.saveCancel, scale, hoverBrush_.Get(),
                               hoverSaveCancel_);
     edit_icons::DrawCloseGlyph(context, layout.saveCancel, scale, textBrush_.Get());
-    if (hoverSaveCancel_) {
+    if (hoverSaveCancel_ && hoverHint_.Visible()) {
         edit_icons::DrawTooltip(context, layout.content, layout.saveCancel, L"取消保存",
                                 scale, surfaceBrush_.Get(), hairlineBrush_.Get(),
                                 secondaryBrush_.Get(), smallFormat_.Get());
@@ -527,7 +464,8 @@ void EditController::DrawCropBar(ID2D1DeviceContext* context,
                           textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP,
                           DWRITE_MEASURING_MODE_NATURAL);
     }
-    if (popup_ == EditPopup::None && hoverCropTransform_ >= 0 && hoverCropTransform_ < 5) {
+    if (popup_ == EditPopup::None && hoverCropTransform_ >= 0 && hoverCropTransform_ < 5 &&
+        hoverHint_.Visible()) {
         edit_icons::DrawTooltip(context, layout.content,
                                 layout.cropTransforms[hoverCropTransform_],
                                 edit_icons::CropToolLabel(hoverCropTransform_), scale,

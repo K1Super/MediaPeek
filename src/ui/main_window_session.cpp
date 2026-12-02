@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "diagnostics/video_switch_trace.h"
+
 namespace mediapeek {
 namespace {
 
@@ -25,8 +27,22 @@ void MainWindow::OnSessionEvent(MediaSession::Event event) {
     switch (event) {
         case MediaSession::Event::Opened:
         case MediaSession::Event::ContentCleared:
+            CloseVideoVolumePopup();
+            if (mediaSession_ && mediaSession_->CurrentIsVideo()) {
+                ShowVideoBar();
+            } else {
+                HideVideoBar();
+            }
             viewState_ = ViewState{};
+            if (videoEditController_) {
+                if (mediaSession_ && mediaSession_->CurrentIsVideo()) {
+                    videoEditController_->OnMediaOpened();
+                } else {
+                    videoEditController_->OnMediaCleared();
+                }
+            }
             UpdateTitle();
+            VideoSwitchTrace::Mark("title");
             RequestRender();
             break;
         case MediaSession::Event::ImageReady: {
@@ -92,8 +108,10 @@ bool MainWindow::InitializeEditController() {
         return false;
     }
     editController_->SetDpiScale(dpiScale_);
-    mediaSession_->SetNavigationGuard(
-        [this] { return editController_ == nullptr || editController_->CanLeave(); });
+    mediaSession_->SetNavigationGuard([this] {
+        return (editController_ == nullptr || editController_->CanLeave()) &&
+               (videoEditController_ == nullptr || videoEditController_->CanLeave());
+    });
     return true;
 }
 
@@ -101,6 +119,28 @@ void MainWindow::ShutdownEditController() {
     if (editController_) {
         editController_->Shutdown();
         editController_.reset();
+    }
+}
+
+bool MainWindow::InitializeVideoEditController() {
+    if (!mediaSession_) {
+        return false;
+    }
+    videoEditController_ = std::make_unique<VideoEditController>(hwnd_, *mediaSession_);
+    if (!videoEditController_->Initialize(
+            renderer_.d2d_context(), [this] { RequestRender(); },
+            [this](std::wstring text, bool error) { SetStatus(std::move(text), error); })) {
+        videoEditController_.reset();
+        return false;
+    }
+    videoEditController_->SetDpiScale(dpiScale_);
+    return true;
+}
+
+void MainWindow::ShutdownVideoEditController() {
+    if (videoEditController_) {
+        videoEditController_->Shutdown();
+        videoEditController_.reset();
     }
 }
 

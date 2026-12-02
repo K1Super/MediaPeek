@@ -17,6 +17,7 @@
 #include "edit/edit_geometry.h"
 #include "image/image_data.h"
 #include "ui/edit_overlay_layout.h"
+#include "ui/hover_hint.h"
 #include "ui/media_session.h"
 #include "ui/view_state.h"
 
@@ -49,6 +50,8 @@ public:
     bool cropping() const { return cropping_; }
     bool dirty() const { return dirty_; }
     bool has_source() const { return hasSource_; }
+    // 正在编辑或等待确认时禁止滚轮切换媒体。
+    bool Busy() const { return saving_ || cropping_ || popup_ != EditPopup::None; }
     // 裁剪底栏占用的窗口底部高度，裁剪时画面视口需上移让出空间。
     float CropReservedPixels() const;
 
@@ -93,7 +96,6 @@ private:
     std::wstring DefaultSaveName(const std::wstring& extension) const;
 
     bool HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lParam);
-    bool HandleVideoDockMessage(UINT message, WPARAM wParam, LPARAM lParam);
     bool HandleCropMessage(UINT message, WPARAM wParam, LPARAM lParam);
     EditOverlayLayout Layout() const;
     void UpdateHover(float x, float y);
@@ -106,7 +108,6 @@ private:
     void ShutdownVisuals();
     void CreateTextFormats();
     void DrawToolbar(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
-    void DrawVideoDock(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
     void DrawSaveBar(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
     void DrawAnglePopup(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
     void DrawConfirmPopup(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
@@ -152,6 +153,7 @@ private:
     int hoverCropRatio_ = -1;
     int hoverCropButton_ = 0;  // 0 无、1 取消、2 应用
     bool hoverSaveCancel_ = false;
+    HoverHintGate hoverHint_;
     float topBarHeight_ = 56.0f;
 
     bool saving_ = false;
@@ -166,7 +168,6 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> textBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secondaryBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> mutedBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hairlineBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pressedBrush_;

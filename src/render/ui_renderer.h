@@ -10,6 +10,7 @@
 #include <string>
 
 #include "ui/ui_theme.h"
+#include "ui/video_layout.h"
 
 namespace mediapeek {
 
@@ -34,7 +35,17 @@ struct ChromePaintState {
     ChromeButton pressed = ChromeButton::None;
     double position = 0.0;
     double duration = 0.0;
-    std::wstring timeText;
+    std::wstring positionText;
+    std::wstring durationText;
+    // 视频控制栏的悬停/按压、音量弹层与播放选项，由窗口层维护。
+    VideoBarHit videoHover = VideoBarHit::None;
+    VideoBarHit videoPressed = VideoBarHit::None;
+    bool volumePopup = false;
+    float videoBarOpacity = 0.0f;
+    bool videoHintVisible = false;
+    double volume = 100.0;
+    bool muted = false;
+    bool repeat = false;
 };
 
 // 轻量自绘 UI：拥有 D2D 画刷、文字格式与内嵌图标，不依赖任何原生控件。
@@ -72,8 +83,6 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dangerBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> closeHoverBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> videoBarBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trackBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> inkAccentBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderInactiveBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> toastSurfaceBrush_;
@@ -82,11 +91,13 @@ private:
 
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> logo_;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> playGeometry_;
+    Microsoft::WRL::ComPtr<ID2D1Layer> videoBarLayer_;
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> brandFormat_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> statusFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> toastFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> timeStartFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> timeEndFormat_;
     Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsisSign_;
 
     HINSTANCE instance_ = nullptr;

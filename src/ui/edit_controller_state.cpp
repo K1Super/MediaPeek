@@ -19,6 +19,7 @@ void EditController::ResetState() {
     cropDragging_ = false;
     cropPreset_ = 0;
     closeAfterSave_ = false;
+    hoverHint_.Reset();
 }
 
 void EditController::RecomputeDirty() {
@@ -215,10 +216,12 @@ void EditController::EnterCrop() {
     }
     cropping_ = true;
     popup_ = EditPopup::None;
+    pressedAction_ = EditAction::None;
     angleDragging_ = false;
     hoverCropTransform_ = -1;
     hoverCropRatio_ = -1;
     hoverCropButton_ = 0;
+    hoverHint_.Reset();
     viewState_.ResetRotation();
     SyncViewToState();
     viewState_.FitToViewport();
@@ -253,10 +256,12 @@ void EditController::ExitCrop(bool apply) {
     cropPreset_ = 0;
     popup_ = EditPopup::None;
     hoverAction_ = EditAction::None;
+    pressedAction_ = EditAction::None;
     hoverCropHit_ = CropHit::None;
     hoverCropTransform_ = -1;
     hoverCropRatio_ = -1;
     hoverCropButton_ = 0;
+    hoverHint_.Reset();
     RecomputeDirty();
     SyncViewToState();
 }
@@ -335,9 +340,6 @@ void EditController::ApplyAction(EditAction action) {
             break;
         case EditAction::ToggleCrop:
             EnterCrop();
-            break;
-        case EditAction::TrimVideo:
-            // 视频长度调整待后续接入，当前仅保留样式与命中入口。
             break;
         case EditAction::Reset:
             ResetState();

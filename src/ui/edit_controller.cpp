@@ -12,6 +12,7 @@
 #include "platform/path_utils.h"
 #include "platform/temp_journal.h"
 #include "shell/file_dialog.h"
+#include "ui/edit_icons.h"
 #include "ui/ui_theme.h"
 
 namespace mediapeek {
@@ -76,6 +77,7 @@ bool EditController::Initialize(HINSTANCE instance, ID2D1DeviceContext* context,
     requestRender_ = std::move(requestRender);
     setStatus_ = std::move(setStatus);
     onSaved_ = std::move(onSaved);
+    hoverHint_.Attach(hwnd_, kEditHintTimerId, [this] { RequestRender(); });
     skipConfirmation_ = ReadSkipOverwriteConfirmation();
     dpiScale_ = static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f;
     if (dpiScale_ < 1.0f) {
@@ -117,7 +119,6 @@ void EditController::CreateVisuals() {
     };
     create(0x1A1A1A, 1.0f, textBrush_);
     create(0x6E6E6E, 1.0f, secondaryBrush_);
-    create(0xA6A6A6, 1.0f, mutedBrush_);
     create(0xE5E5E5, 1.0f, hairlineBrush_);
     create(0xF4F4F4, 1.0f, hoverBrush_);
     create(0xEAEAEA, 1.0f, pressedBrush_);
@@ -142,7 +143,6 @@ void EditController::ShutdownVisuals() {
     smallFormat_.Reset();
     textBrush_.Reset();
     secondaryBrush_.Reset();
-    mutedBrush_.Reset();
     hairlineBrush_.Reset();
     hoverBrush_.Reset();
     pressedBrush_.Reset();
@@ -420,8 +420,7 @@ EditOverlayLayout EditController::Layout() const {
     GetClientRect(hwnd_, &client);
     return ComputeEditOverlayLayout(static_cast<float>(client.right - client.left),
                                     static_cast<float>(client.bottom - client.top),
-                                    topBarHeight_, dpiScale_, saving_, cropping_,
-                                    session_.VideoActive());
+                                    topBarHeight_, dpiScale_, saving_, cropping_);
 }
 
 void EditController::UpdateHover(float x, float y) {
@@ -442,6 +441,15 @@ void EditController::UpdateHover(float x, float y) {
             hoverAction_ = nextAction;
             changed = true;
         }
+        // 提示目标随模式切换：保存栏、工具条或弹层打开时统一重新计时。
+        int hintTarget = -1;
+        if (saving_) {
+            hintTarget = hoverSaveCancel_ ? 1 : -1;
+        } else if (popup_ == EditPopup::None) {
+            const int index = edit_icons::ActionToIndex(hoverAction_);
+            hintTarget = index >= 0 ? index : -1;
+        }
+        hoverHint_.SetTarget(hintTarget);
     }
     if (changed) {
         RequestRender();

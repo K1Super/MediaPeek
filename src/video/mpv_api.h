@@ -21,10 +21,9 @@ struct MpvApi {
     decltype(&mpv_initialize) initialize = nullptr;
     decltype(&mpv_terminate_destroy) terminate_destroy = nullptr;
     decltype(&mpv_set_option_string) set_option_string = nullptr;
-    decltype(&mpv_set_property) set_property = nullptr;
-    decltype(&mpv_set_property_string) set_property_string = nullptr;
+    decltype(&mpv_command_async) command_async = nullptr;
     decltype(&mpv_get_property) get_property = nullptr;
-    decltype(&mpv_command) command = nullptr;
+    decltype(&mpv_observe_property) observe_property = nullptr;
     decltype(&mpv_wait_event) wait_event = nullptr;
     decltype(&mpv_wakeup) wakeup = nullptr;
     decltype(&mpv_free) free = nullptr;

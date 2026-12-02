@@ -1,0 +1,289 @@
+#pragma once
+
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <d2d1.h>
+#include <d2d1_1.h>
+#include <dwrite.h>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <wrl/client.h>
+
+#include <condition_variable>
+
+#include "video/edit/video_edit_state.h"
+#include "video/edit/video_probe.h"
+#include "video/export/video_export_plan.h"
+#include "ui/hover_hint.h"
+#include "ui/video_edit/video_edit_layout.h"
+
+namespace mediapeek {
+
+class MediaSession;
+
+// 视频编辑会话：探测、裁剪、截取、导出、守卫与恢复。
+class VideoEditController {
+public:
+    using RenderCallback = std::function<void()>;
+    using StatusCallback = std::function<void(std::wstring, bool)>;
+
+    VideoEditController(HWND hwnd, MediaSession& session);
+    ~VideoEditController();
+
+    VideoEditController(const VideoEditController&) = delete;
+    VideoEditController& operator=(const VideoEditController&) = delete;
+
+    bool Initialize(ID2D1DeviceContext* context, RenderCallback requestRender,
+                    StatusCallback setStatus);
+    void Shutdown();
+    void SetDpiScale(float scale);
+    bool Reinitialize(ID2D1DeviceContext* context);
+
+    bool HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    void DrawOverlay(ID2D1DeviceContext* context, float width, float height, float topBar);
+
+    void OnMediaOpened();
+    void OnMediaCleared();
+
+    // 裁剪模式占用的窗口底部高度；其余模式为 0。
+    float CropReservedPixels() const;
+    // 标准视频控制条是否让位给裁剪底栏、截取条或导出进度。
+    bool SuppressStandardBar() const;
+    bool IsEditing() const;
+    bool IsExporting() const;
+
+    // 已应用裁剪的预览子矩形；未裁剪或正在裁剪编辑时返回 nullptr。
+    const VideoCropRect* PreviewCrop() const;
+
+    bool CanLeave();
+    bool RequestClose();
+    void PrepareForShutdown();
+    // 设备恢复后按当前模式恢复暂停与区间预览。
+    void OnVideoRestored();
+
+private:
+    enum class Mode { None, Editing, Exporting };
+    enum class ExportPhase { None, Preparing, Running, Resuming };
+    enum class Popup { None, Overwrite, DropItems };
+    enum class CropTarget {
+        None,
+        Move,
+        Left,
+        Right,
+        Top,
+        Bottom,
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight,
+    };
+    enum class TrimPart { None, Play, Track, InHandle, OutHandle, CropTool, Cancel, Apply };
+    enum class ConfirmPart { None, Primary, Cancel };
+
+    struct ExportResult {
+        bool ok = false;
+        bool cancelled = false;
+        bool overwrite = false;
+        std::wstring target;
+        std::wstring error;
+    };
+
+    struct ProbeRequest {
+        std::wstring path;
+        uint64_t generation = 0;
+        std::chrono::steady_clock::time_point readyAt{};
+        std::shared_ptr<std::atomic<bool>> cancel;
+    };
+
+    // 工作线程只持有该共享状态，控制器销毁后仍可安全收尾。
+    struct ProbeContext {
+        HWND hwnd = nullptr;
+        std::mutex requestMutex;
+        std::condition_variable requestCv;
+        std::optional<ProbeRequest> request;
+        std::shared_ptr<std::atomic<bool>> activeCancel;
+        std::atomic<bool> stop{false};
+        std::mutex resultMutex;
+        VideoProbeInfo result;
+        bool resultReady = false;
+        std::atomic<bool> done{false};
+    };
+
+    struct ExportContext {
+        HWND hwnd = nullptr;
+        std::wstring sourcePath;
+        uint64_t generation = 0;
+        bool overwrite = false;
+        std::wstring target;
+        VideoEditState state;
+        std::atomic<bool> cancel{false};
+        std::mutex resultMutex;
+        ExportResult result;
+        bool resultReady = false;
+        std::atomic<bool> done{false};
+    };
+
+    bool HandleProbeMessage();
+    bool HandleExportProgress(WPARAM wParam);
+    void HandleFreezeDone(bool ok);
+    void HandleResumeDone(bool ok);
+    void StopResumeTimeout();
+    void QueueProbe(const std::wstring& path, uint64_t generation, uint64_t delayMs = 0);
+    static void ProbeWorker(std::shared_ptr<ProbeContext> context);
+    static void ExportWorker(std::shared_ptr<ExportContext> context);
+    static bool WaitForThread(std::thread& thread, const std::atomic<bool>& done,
+                              int timeoutMs);
+
+    bool HandleDockMessage(UINT message, LPARAM lParam);
+    bool HandleCropMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    bool HandleTrimMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    bool HandleExportingMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    bool HandlePopupMessage(UINT message, WPARAM wParam, LPARAM lParam);
+
+    void ApplyDockAction(VideoDockAction action);
+    void EnterEdit();
+    void ExitEdit(bool apply);
+    void ResetEdits();
+    void ShowTrimTool();
+    void ShowCropTool();
+    void ApplyCropPreset(int preset);
+
+    void RequestOverwriteExport();
+    void RequestSaveAsExport();
+    void StartExport(bool overwrite, const std::wstring& target);
+    void HandleExportFinished();
+    void CancelExportWithConfirm();
+    void ApplyTrimRangeToPresenter();
+    std::wstring DroppedContentSummary() const;
+
+    bool CanEdit() const;
+    bool CanSave() const;
+    bool CanSaveAs() const;
+    std::wstring DisabledReason(VideoDockAction action) const;
+
+    VideoEditLayout Layout() const;
+    VideoCropLayout CropLayout() const;
+    VideoTrimLayout TrimLayout() const;
+    VideoExportLayout ExportLayout() const;
+    VideoConfirmLayout ConfirmLayout() const;
+    D2D1_RECT_F VideoContentRect() const;
+
+    CropTarget HitTestCrop(float x, float y) const;
+    void UpdateCropDrag(float x, float y);
+    void ClampCropRect();
+    PixelCrop CurrentPixelCrop() const;
+
+    void DrawDock(ID2D1DeviceContext* context);
+    void DrawCropMode(ID2D1DeviceContext* context);
+    void DrawTrimMode(ID2D1DeviceContext* context);
+    void DrawExporting(ID2D1DeviceContext* context);
+    void DrawConfirmPopup(ID2D1DeviceContext* context);
+    void DrawCropFrame(ID2D1DeviceContext* context, const D2D1_RECT_F& video,
+                       const D2D1_RECT_F& frame);
+    void DrawGlassChip(ID2D1DeviceContext* context, const D2D1_RECT_F& rect,
+                       bool highlighted, bool strong);
+
+    void CreateVisuals();
+    void ShutdownVisuals();
+    void CreateTextFormats();
+    void RequestRender();
+    void SetStatus(std::wstring text, bool error);
+    void ResetSessionState();
+
+    HWND hwnd_ = nullptr;
+    MediaSession& session_;
+    RenderCallback requestRender_;
+    StatusCallback setStatus_;
+
+    VideoProbeInfo probe_;
+    bool probeReady_ = false;
+    uint64_t generation_ = 0;
+    std::wstring currentPath_;
+
+    std::shared_ptr<ProbeContext> probeContext_;
+    std::thread probeThread_;
+
+    VideoEditState state_;
+    bool dirty_ = false;
+    Mode mode_ = Mode::None;
+    Popup popup_ = Popup::None;
+    bool closeAfterExport_ = false;
+
+    VideoCropRect cropRect_{};
+    int cropPreset_ = 0;
+    CropTarget cropTarget_ = CropTarget::None;
+    D2D1_POINT_2F cropDragLast_{};
+    bool cropDragging_ = false;
+    bool hoverCropLength_ = false;
+
+    double trimIn_ = 0.0;
+    double trimOut_ = 0.0;
+    bool trimPanel_ = false;
+    TrimPart trimHover_ = TrimPart::None;
+    TrimPart trimPressed_ = TrimPart::None;
+    bool trimDragging_ = false;
+    bool trimInDragging_ = false;
+    bool resumePlaybackOnCancel_ = false;
+
+    bool exporting_ = false;
+    ExportPhase exportPhase_ = ExportPhase::None;
+    std::shared_ptr<ExportContext> exportContext_;
+    std::thread exportThread_;
+    int exportPercent_ = 0;
+    std::wstring pendingExportTarget_;
+    double exportResumePosition_ = 0.0;
+    bool exportResumePlaying_ = false;
+    bool freezeOverwrite_ = false;
+    std::wstring freezeTarget_;
+    std::optional<ExportResult> pendingExportResult_;
+    std::jthread resumeTimeoutThread_;
+
+    VideoDockAction hoverAction_ = VideoDockAction::None;
+    VideoDockAction pressedAction_ = VideoDockAction::None;
+    HoverHintGate hoverHint_;
+    int hoverCropRatio_ = -1;
+    int hoverCropButton_ = 0;
+    int pressedCropButton_ = 0;
+    bool hoverExportCancel_ = false;
+    ConfirmPart hoverConfirm_ = ConfirmPart::None;
+    ConfirmPart pressedConfirm_ = ConfirmPart::None;
+
+    float topBarHeight_ = 56.0f;
+    float dpiScale_ = 1.0f;
+
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> context_;
+    Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> textBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secondaryBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hairlineBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pressedBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> buttonHoverBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> surfaceBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trackBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassPanelBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassHoverBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassStrongBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassBorderBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassBorderStrongBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> inverseBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dimBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> gridBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> errorBrush_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> labelFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> valueFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> buttonFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> smallFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> detailFormat_;
+};
+
+}  // namespace mediapeek

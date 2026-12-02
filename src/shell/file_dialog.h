@@ -11,5 +11,6 @@ namespace mediapeek {
 std::optional<std::wstring> PromptOpenMediaFile(HWND owner);
 std::optional<std::wstring> PromptSaveImageFile(HWND owner, const std::wstring& defaultName,
                                                 const std::wstring& defaultExtension);
+std::optional<std::wstring> PromptSaveVideoFile(HWND owner, const std::wstring& defaultName);
 
 }  // namespace mediapeek

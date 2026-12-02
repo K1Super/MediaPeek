@@ -12,7 +12,6 @@ enum class EditAction {
     FlipHorizontal,
     FlipVertical,
     ToggleCrop,
-    TrimVideo,
     Reset,
     Save,
     SaveAs,
@@ -43,7 +42,6 @@ enum class EditPopup {
 };
 
 struct EditOverlayLayout {
-    bool videoMode = false;
     D2D1_RECT_F toolbar{};
     D2D1_RECT_F toolbarItems[5]{};
     D2D1_RECT_F saveBar{};
@@ -72,8 +70,7 @@ struct EditOverlayHit {
 };
 
 EditOverlayLayout ComputeEditOverlayLayout(float contentWidth, float contentHeight, float topBar,
-                                           float dpiScale, bool saving, bool cropping,
-                                           bool videoMode = false);
+                                           float dpiScale, bool saving, bool cropping);
 
 // 鼠标位置命中的工具条/弹层/裁剪条控件；inside* 用于判断是否应消费消息。
 EditOverlayHit HitTestEditOverlay(const EditOverlayLayout& layout, EditPopup popup,

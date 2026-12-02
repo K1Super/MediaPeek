@@ -103,4 +103,39 @@ std::optional<std::wstring> PromptSaveImageFile(HWND owner, const std::wstring& 
     return result;
 }
 
+std::optional<std::wstring> PromptSaveVideoFile(HWND owner, const std::wstring& defaultName) {
+    ComPtr<IFileSaveDialog> dialog;
+    HRESULT hr = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&dialog));
+    if (FAILED(hr)) {
+        return std::nullopt;
+    }
+    FILEOPENDIALOGOPTIONS options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT);
+    const COMDLG_FILTERSPEC filters[] = {
+        {L"MP4 视频", L"*.mp4"},
+    };
+    dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    dialog->SetFileTypeIndex(1);
+    dialog->SetDefaultExtension(L"mp4");
+    dialog->SetFileName(defaultName.c_str());
+    dialog->SetTitle(L"另存视频");
+    hr = dialog->Show(owner);
+    if (FAILED(hr)) {
+        return std::nullopt;
+    }
+    ComPtr<IShellItem> item;
+    if (FAILED(dialog->GetResult(&item))) {
+        return std::nullopt;
+    }
+    LPWSTR filePath = nullptr;
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &filePath)) || filePath == nullptr) {
+        return std::nullopt;
+    }
+    std::wstring result(filePath);
+    CoTaskMemFree(filePath);
+    return result;
+}
+
 }  // namespace mediapeek

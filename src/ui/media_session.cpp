@@ -6,6 +6,7 @@
 
 #include "app/app_messages.h"
 #include "diagnostics/perf_log.h"
+#include "diagnostics/video_switch_trace.h"
 #include "platform/path_utils.h"
 #include "platform/win32_error.h"
 
@@ -27,20 +28,44 @@ void MediaSession::Initialize(StatusCallback statusCallback, RenderCallback rend
         notifyWindow_, renderer_,
         [this](std::wstring text, bool error) { SetStatus(std::move(text), error); },
         [this] { RequestRender(); });
+    videoPresenter_->SetFrameCallback([this](int64_t delayUs) {
+        if (frameCallback_) {
+            frameCallback_(delayUs);
+        }
+    });
     folderIndex_ = std::make_unique<FolderIndex>(notifyWindow_, WM_APP_INDEX_READY);
     imageLoader_ = std::make_unique<ImageLoader>(notifyWindow_, WM_APP_IMAGE_READY);
     deleteService_ = std::make_unique<DeleteService>(notifyWindow_, WM_APP_DELETE_RESULT);
     initialized_ = true;
 }
 
+void MediaSession::PrepareVideoStandby() {
+    if (videoPresenter_) {
+        videoPresenter_->PrepareStandbyEngine();
+    }
+}
+
 void MediaSession::Shutdown() {
     initialized_ = false;
     imageLoader_.reset();
     folderIndex_.reset();
-    deleteService_.reset();
+    if (videoPresenter_) {
+        videoPresenter_->CancelPendingCallbacks();
+    }
+    // 先停删除服务，避免其等待引擎销毁票据时与本对象析构形成环。
+    if (deleteService_) {
+        deleteService_->Shutdown();
+        if (deleteService_->abandoned()) {
+            // shell 在途无法终止：泄漏服务对象到进程退出，确保 worker 不访问已析构 this。
+            deleteService_.release();
+        } else {
+            deleteService_.reset();
+        }
+    }
     videoPresenter_.reset();
     imageBitmap_.reset();
     currentPath_.clear();
+    currentVideoRequestId_ = kInvalidVideoRequestId;
     reloadSilently_ = false;
     sourceCapsStale_ = false;
 }
@@ -66,14 +91,35 @@ bool MediaSession::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         case WM_APP_VIDEO_FRAME:
             if (videoPresenter_) {
-                videoPresenter_->OnFrameMessage();
+                videoPresenter_->OnFrameMessage(static_cast<VideoRequestId>(wParam));
             }
             return true;
-        case WM_APP_VIDEO_EVENT:
+        case WM_APP_VIDEO_EVENT: {
+            std::unique_ptr<VideoEngineEvent> event(
+                reinterpret_cast<VideoEngineEvent*>(lParam));
+            if (videoPresenter_ && event) {
+                videoPresenter_->OnEventMessage(*event);
+            }
+            return true;
+        }
+        case WM_APP_VIDEO_RELEASE_TIMEOUT:
             if (videoPresenter_) {
-                videoPresenter_->OnEventMessage(static_cast<int>(wParam));
+                videoPresenter_->OnReleaseTimeout(static_cast<uint64_t>(wParam));
             }
             return true;
+        case WM_APP_VIDEO_ENGINE_RETIRED:
+            if (videoPresenter_) {
+                videoPresenter_->OnEngineRetired(static_cast<uint64_t>(wParam));
+            }
+            return true;
+        case WM_APP_VIDEO_PRELOAD_READY: {
+            std::unique_ptr<PreloadEngineReady> result(
+                reinterpret_cast<PreloadEngineReady*>(lParam));
+            if (videoPresenter_ && result) {
+                videoPresenter_->OnPreloadCoreReady(result.release());
+            }
+            return true;
+        }
         default:
             return false;
     }
@@ -104,15 +150,21 @@ void MediaSession::Open(const std::wstring& path, bool rescanDirectory) {
         folderIndex_->Open(normalized);
     }
     currentPath_ = normalized;
-    Emit(Event::Opened);
-
     reloadSilently_ = false;
     sourceCapsStale_ = false;
+    if (kind == MediaKind::Video) {
+        currentVideoRequestId_ = ++nextVideoRequestId_;
+    } else {
+        currentVideoRequestId_ = kInvalidVideoRequestId;
+    }
+    Emit(Event::Opened);
+
     if (kind == MediaKind::Video) {
         imageBitmap_.reset();
         sourceCaps_ = SourceCaps{};
         if (videoPresenter_) {
-            videoPresenter_->Open(normalized);
+            videoPresenter_->Open(normalized, currentVideoRequestId_);
+            RefreshVideoPreloads();
         } else {
             SetStatus(L"视频引擎不可用", true);
         }
@@ -122,6 +174,7 @@ void MediaSession::Open(const std::wstring& path, bool rescanDirectory) {
 
     if (videoPresenter_) {
         videoPresenter_->Stop();
+        ClearPreloadTargets();
     }
     imageBitmap_.reset();
     sourceCaps_ = SourceCaps{};
@@ -187,6 +240,9 @@ void MediaSession::OnIndexReady(std::unique_ptr<FolderIndex::ScanResult> result)
     if (!error.empty()) {
         SetStatus(error, true);
     }
+    if (CurrentIsVideo()) {
+        RefreshVideoPreloads();
+    }
     Emit(Event::IndexReady);
 }
 
@@ -194,6 +250,13 @@ void MediaSession::OnDeleteResult(std::unique_ptr<DeleteResult> result) {
     if (!result || !folderIndex_ || !deleteService_) {
         return;
     }
+    const auto metric = deleteStopwatches_.find(result->token);
+    if (metric != deleteStopwatches_.end()) {
+        PerfRecordSample("delete_intent_to_result_ms", metric->second.ElapsedMs());
+        deleteStopwatches_.erase(metric);
+    }
+    PerfLogInteger("delete_result_ok",
+                   FAILED(result->hr) || result->aborted || result->needsPermanentConfirm ? 0 : 1);
     if (result->needsPermanentConfirm) {
         const int answer = MessageBoxW(
             notifyWindow_, L"当前位置不支持回收站，是否永久删除该文件？\n此操作不可撤销。",
@@ -204,14 +267,24 @@ void MediaSession::OnDeleteResult(std::unique_ptr<DeleteResult> result) {
         } else {
             folderIndex_->RollbackDelete(result->token);
             RestoreCurrentAfterRollback();
+            RefreshVideoPreloads();
             SetStatus(L"已取消删除", false);
             Emit(Event::DeleteFinished);
         }
         return;
     }
+    if (result->identityChanged) {
+        folderIndex_->RollbackDelete(result->token);
+        RestoreCurrentAfterRollback();
+        RefreshVideoPreloads();
+        SetStatus(L"文件已被外部修改，删除已取消", true);
+        Emit(Event::DeleteFinished);
+        return;
+    }
     if (FAILED(result->hr) || result->aborted) {
         folderIndex_->RollbackDelete(result->token);
         RestoreCurrentAfterRollback();
+        RefreshVideoPreloads();
         SetStatus(result->aborted ? L"删除已取消"
                                   : L"删除失败：" + FormatHresult(result->hr),
                   true);
@@ -231,12 +304,15 @@ void MediaSession::OnDeleteResult(std::unique_ptr<DeleteResult> result) {
             imageBitmap_.reset();
             sourceCaps_ = SourceCaps{};
             currentPath_.clear();
+            currentVideoRequestId_ = kInvalidVideoRequestId;
+            ClearPreloadTargets();
             SetStatus(L"没有更多项目", false);
             cleared = true;
         }
     }
     if (!cleared) {
         // 重新扫描进行中时只更新状态，不能据 loading 期间的 VisibleCount=0 清空当前画面。
+        RefreshVideoPreloads();
         SetStatus(result->mode == DeleteMode::Recycle ? L"已移至回收站" : L"已永久删除", false);
     }
     Emit(cleared ? Event::ContentCleared : Event::DeleteFinished);
@@ -262,6 +338,7 @@ void MediaSession::GoNext() {
         SetStatus(L"没有更多项目", false);
         return;
     }
+    VideoSwitchTrace::BeginNavigation();
     Open(*path, false);
 }
 
@@ -285,6 +362,7 @@ void MediaSession::GoPrevious() {
         SetStatus(L"已是第一个项目", false);
         return;
     }
+    VideoSwitchTrace::BeginNavigation();
     Open(*path, false);
 }
 
@@ -317,36 +395,66 @@ void MediaSession::DeleteCurrent(bool permanent) {
         mode = DeleteMode::Permanent;
     }
 
-    if (videoPresenter_ && videoPresenter_->Active()) {
-        videoPresenter_->Stop();
-    }
-
+    const bool wasVideo = CurrentIsVideo();
+    const Stopwatch intentStopwatch;
     const std::optional<PendingDeleteInfo> pending = folderIndex_->MarkCurrentPendingDelete();
     if (!pending) {
         return;
+    }
+    const uint64_t token = pending->token;
+    const std::wstring path = pending->path;
+
+    const auto issueDelete = [this, token, path, mode, intentStopwatch]() {
+        const double elapsed = intentStopwatch.ElapsedMs();
+        PerfRecordSample("delete_intent_to_request_ms", elapsed);
+        deleteStopwatches_[token] = Stopwatch{};
+        SetStatus(mode == DeleteMode::Permanent
+                      ? L"正在永久删除…"
+                      : (mode == DeleteMode::Auto ? L"正在删除…" : L"正在移至回收站…"),
+                  false);
+        deleteService_->Delete(token, path, mode);
+    };
+
+    // 先乐观切换界面，再异步退役播放核心；删除只在核心销毁、句柄关闭后发起。
+    if (wasVideo && videoPresenter_) {
+        const bool accepted = videoPresenter_->RetireCurrentEngine(
+            [this, token, issueDelete](bool ok) {
+                if (!ok) {
+                    folderIndex_->RollbackDelete(token);
+                    RestoreCurrentAfterRollback();
+                    SetStatus(L"无法释放视频文件，删除已取消", true);
+                    Emit(Event::DeleteFinished);
+                    return;
+                }
+                issueDelete();
+            });
+        if (!accepted) {
+            folderIndex_->RollbackDelete(token);
+            SetStatus(L"视频正在释放，请稍候再删除", true);
+            Emit(Event::DeleteFinished);
+            return;
+        }
+    } else {
+        issueDelete();
     }
 
     if (pending->hasNext) {
         if (const MediaItem* next = folderIndex_->CurrentItem()) {
             Open(next->path, false);
-        } else {
-            imageBitmap_.reset();
-            currentPath_.clear();
-            Emit(Event::ContentCleared);
         }
     } else if (const std::optional<std::wstring> previous = folderIndex_->Previous()) {
         Open(*previous, false);
     } else {
+        if (videoPresenter_) {
+            videoPresenter_->Stop();
+            ClearPreloadTargets();
+        }
         imageBitmap_.reset();
         currentPath_.clear();
+        currentVideoRequestId_ = kInvalidVideoRequestId;
         Emit(Event::ContentCleared);
     }
-
-    SetStatus(mode == DeleteMode::Permanent
-                  ? L"正在永久删除…"
-                  : (mode == DeleteMode::Auto ? L"正在删除…" : L"正在移至回收站…"),
-              false);
-    deleteService_->Delete(pending->token, pending->path, mode);
+    PerfRecordSample("delete_intent_to_switch_ms", intentStopwatch.ElapsedMs());
 }
 
 void MediaSession::PrepareForDeviceReset() {
@@ -364,7 +472,17 @@ void MediaSession::ReloadAfterDeviceReset() {
         return;
     }
     if (reloadingVideo_ && videoPresenter_) {
-        videoPresenter_->ReopenAfterDeviceLost();
+        // 导出冻结期间由视频编辑控制器在导出结束后恢复，避免重新占用源文件。
+        if (!videoPresenter_->Frozen()) {
+            if (currentVideoRequestId_ == kInvalidVideoRequestId) {
+                currentVideoRequestId_ = ++nextVideoRequestId_;
+            }
+            videoPresenter_->ReopenAfterDeviceLost(currentVideoRequestId_);
+            RefreshVideoPreloads();
+        } else {
+            // 冻结期间只同步预载目标；恢复播放后由呈现层按目标重新装载。
+            RefreshVideoPreloads();
+        }
     } else if (imageLoader_) {
         currentGeneration_ = imageLoader_->Load(currentPath_);
     }
@@ -400,6 +518,44 @@ void MediaSession::ReloadCurrentSilently() {
 
 bool MediaSession::VideoActive() const {
     return videoPresenter_ != nullptr && videoPresenter_->Active();
+}
+
+bool MediaSession::CurrentIsVideo() const {
+    return ClassifyMediaExtension(currentPath_) == MediaKind::Video;
+}
+
+void MediaSession::RefreshVideoPreloads() {
+    if (!videoPresenter_) {
+        return;
+    }
+    if (!folderIndex_ || folderIndex_->IsLoading() || !CurrentIsVideo()) {
+        ClearPreloadTargets();
+        return;
+    }
+    const auto update = [this](const std::optional<std::wstring>& path,
+                               PreloadSlotState& slot) {
+        if (!path || ClassifyMediaExtension(*path) != MediaKind::Video) {
+            slot = PreloadSlotState{};
+            return;
+        }
+        if (slot.path != *path) {
+            slot.path = *path;
+            slot.requestId = ++nextVideoRequestId_;
+        }
+    };
+    update(folderIndex_->PeekPrevious(), preloadPrevious_);
+    update(folderIndex_->PeekNext(), preloadNext_);
+    videoPresenter_->SetPreloadTargets(preloadPrevious_.path, preloadPrevious_.requestId,
+                                       preloadNext_.path, preloadNext_.requestId);
+}
+
+void MediaSession::ClearPreloadTargets() {
+    preloadPrevious_ = PreloadSlotState{};
+    preloadNext_ = PreloadSlotState{};
+    if (videoPresenter_) {
+        videoPresenter_->SetPreloadTargets(std::wstring(), kInvalidVideoRequestId,
+                                           std::wstring(), kInvalidVideoRequestId);
+    }
 }
 
 void MediaSession::RestoreCurrentAfterRollback() {

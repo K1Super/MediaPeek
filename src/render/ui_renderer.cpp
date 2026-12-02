@@ -1,5 +1,6 @@
 #include "render/ui_renderer.h"
 
+#include <d2d1_1helper.h>
 #include <d2d1helper.h>
 #include <shlwapi.h>
 
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "app/resource_ids.h"
+#include "ui/edit_icons.h"
 #include "ui/video_layout.h"
 
 namespace mediapeek {
@@ -47,7 +49,7 @@ bool UiRenderer::Initialize(ID2D1DeviceContext* context, HINSTANCE instance) {
         return false;
     }
     CreateTextFormats();
-    if (!titleFormat_ || !brandFormat_ || !statusFormat_) {
+    if (!titleFormat_ || !brandFormat_) {
         Shutdown();
         return false;
     }
@@ -60,8 +62,9 @@ void UiRenderer::Shutdown() {
     playGeometry_.Reset();
     titleFormat_.Reset();
     brandFormat_.Reset();
-    statusFormat_.Reset();
     toastFormat_.Reset();
+    timeStartFormat_.Reset();
+    timeEndFormat_.Reset();
     ellipsisSign_.Reset();
     barBrush_.Reset();
     hairlineBrush_.Reset();
@@ -73,8 +76,7 @@ void UiRenderer::Shutdown() {
     dangerBrush_.Reset();
     closeHoverBrush_.Reset();
     videoBarBrush_.Reset();
-    trackBrush_.Reset();
-    inkAccentBrush_.Reset();
+    videoBarLayer_.Reset();
     borderBrush_.Reset();
     borderInactiveBrush_.Reset();
     toastSurfaceBrush_.Reset();
@@ -105,13 +107,14 @@ bool UiRenderer::CreateDeviceResources() {
     dangerBrush_.Attach(CreateBrush(context_.Get(), 0xB3261E));
     closeHoverBrush_.Attach(CreateBrush(context_.Get(), 0xC42B1C));
     videoBarBrush_.Attach(CreateBrush(context_.Get(), 0xFFFFFF));
-    trackBrush_.Attach(CreateBrush(context_.Get(), 0xD8D8D8));
-    inkAccentBrush_.Attach(CreateBrush(context_.Get(), 0x1A1A1A));
     borderBrush_.Attach(CreateBrush(context_.Get(), 0xD2D2D2));
     borderInactiveBrush_.Attach(CreateBrush(context_.Get(), 0xE4E4E4));
     toastSurfaceBrush_.Attach(CreateBrush(context_.Get(), 0xFFFFFF));
     toastBorderBrush_.Attach(CreateBrush(context_.Get(), 0x000000));
     toastTextBrush_.Attach(CreateBrush(context_.Get(), 0x1A1A1A));
+    if (!videoBarLayer_) {
+        context_->CreateLayer(nullptr, &videoBarLayer_);
+    }
 
     Microsoft::WRL::ComPtr<ID2D1Factory> factory;
     context_->GetFactory(&factory);
@@ -130,16 +133,16 @@ bool UiRenderer::CreateDeviceResources() {
     }
     return barBrush_ && hairlineBrush_ && textBrush_ && secondaryBrush_ && mutedBrush_ &&
            hoverBrush_ && pressedBrush_ && dangerBrush_ && closeHoverBrush_ &&
-           videoBarBrush_ && trackBrush_ && inkAccentBrush_ && borderBrush_ &&
-           borderInactiveBrush_ && toastSurfaceBrush_ && toastBorderBrush_ &&
-           toastTextBrush_ && playGeometry_;
+           videoBarBrush_ && borderBrush_ && borderInactiveBrush_ && toastSurfaceBrush_ &&
+           toastBorderBrush_ && toastTextBrush_ && playGeometry_;
 }
 
 void UiRenderer::CreateTextFormats() {
     titleFormat_.Reset();
     brandFormat_.Reset();
-    statusFormat_.Reset();
     toastFormat_.Reset();
+    timeStartFormat_.Reset();
+    timeEndFormat_.Reset();
     ellipsisSign_.Reset();
     if (!dwriteFactory_) {
         return;
@@ -153,10 +156,13 @@ void UiRenderer::CreateTextFormats() {
                                      14.5f * scale, L"zh-CN", &brandFormat_);
     dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                     12.0f * scale, L"zh-CN", &statusFormat_);
+                                     12.0f * scale, L"zh-CN", &toastFormat_);
     dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                     12.0f * scale, L"zh-CN", &toastFormat_);
+                                     12.0f * scale, L"zh-CN", &timeStartFormat_);
+    dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     12.0f * scale, L"zh-CN", &timeEndFormat_);
 
     const auto configure = [](IDWriteTextFormat* format, DWRITE_TEXT_ALIGNMENT alignment) {
         if (format != nullptr) {
@@ -167,8 +173,9 @@ void UiRenderer::CreateTextFormats() {
     };
     configure(titleFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
     configure(brandFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
-    configure(statusFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
     configure(toastFormat_.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    configure(timeStartFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+    configure(timeEndFormat_.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
 
     if (titleFormat_) {
         ComPtr<IDWriteInlineObject> sign;
@@ -280,7 +287,7 @@ void UiRenderer::DrawChrome(const ChromePaintState& state) {
         }
     }
 
-    if (state.videoActive) {
+    if (state.videoActive && state.videoBarOpacity > 0.001f) {
         DrawVideoControls(state, scale);
     }
 
@@ -466,83 +473,296 @@ void UiRenderer::DrawCaptionGlyph(ChromeButton button, const D2D1_RECT_F& rect,
     }
 }
 
+// 视频控制栏：浮动玻璃面板，不遮挡整条画面；所有图标为矢量自绘。
 void UiRenderer::DrawVideoControls(const ChromePaintState& state, float scale) {
-    const float barHeight = kVideoBarHeightDip * scale;
-    const float barTop = state.height - barHeight;
-    const float centerY = barTop + barHeight * 0.5f;
-    context_->FillRectangle(D2D1::RectF(0.0f, barTop, state.width, state.height),
-                            videoBarBrush_.Get());
-    context_->FillRectangle(D2D1::RectF(0.0f, barTop, state.width, barTop + 1.0f),
-                            hairlineBrush_.Get());
+    VideoBarLayout layout =
+        ComputeVideoBarLayout(state.width, state.height, scale, state.volumePopup);
+    if (layout.panel.right <= layout.panel.left ||
+        layout.panel.bottom <= layout.panel.top) {
+        return;
+    }
+    const float opacity = std::clamp(state.videoBarOpacity, 0.0f, 1.0f);
+    // 收起时整条控制栏向下收纳，展开时自下向上展开，并叠加透明度过渡。
+    TranslateVideoBarLayout(layout, VideoBarSlideOffset(opacity, scale));
+    context_->SetTransform(D2D1::Matrix3x2F::Identity());
+    bool layered = false;
+    if (opacity < 0.999f && videoBarLayer_) {
+        const D2D1_LAYER_PARAMETERS1 params = D2D1::LayerParameters1(
+            D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            D2D1::IdentityMatrix(), opacity, nullptr, D2D1_LAYER_OPTIONS1_NONE);
+        context_->PushLayer(params, videoBarLayer_.Get());
+        layered = true;
+    }
+    const float panelRadius = kGlassPanelRadiusDip * scale;
+    const float chipRadius = kGlassChipRadiusDip * scale;
 
-    const float playCenterX = (kVideoPlayLeftDip + kVideoPlayRightDip) * 0.5f * scale;
-    if (state.paused) {
-        if (playGeometry_) {
-            const float iconHeight = 18.0f * scale;
-            const float iconWidth = iconHeight * 0.82f;
-            const D2D1_MATRIX_3X2_F transform =
-                D2D1::Matrix3x2F::Scale(iconWidth, iconHeight) *
-                D2D1::Matrix3x2F::Translation(playCenterX - iconWidth * 0.5f,
-                                              centerY - iconHeight * 0.5f);
-            context_->SetTransform(transform);
-            context_->FillGeometry(playGeometry_.Get(), inkAccentBrush_.Get());
-            context_->SetTransform(D2D1::Matrix3x2F::Identity());
+    videoBarBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassSurfaceAlpha));
+    toastBorderBrush_->SetColor(D2D1::ColorF(0x000000, kGlassBorderAlpha));
+    context_->FillRoundedRectangle(D2D1::RoundedRect(layout.panel, panelRadius, panelRadius),
+                                   videoBarBrush_.Get());
+    context_->DrawRoundedRectangle(D2D1::RoundedRect(layout.panel, panelRadius, panelRadius),
+                                   toastBorderBrush_.Get(), 1.0f);
+
+    const auto chipFill = [&](const D2D1_RECT_F& rect, VideoBarHit hit) {
+        const bool hovered = state.videoHover == hit;
+        const bool pressed = state.videoPressed == hit;
+        if (!hovered && !pressed) {
+            return;
         }
-    } else {
-        const float barWidth = 4.0f * scale;
-        const float barHeightPause = 15.0f * scale;
-        const float gap = 5.0f * scale;
+        // 按压与悬浮共用同一档玻璃色，避免出现更深的常驻观感。
+        videoBarBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassHoverAlpha));
+        context_->FillRoundedRectangle(D2D1::RoundedRect(rect, chipRadius, chipRadius),
+                                       videoBarBrush_.Get());
+    };
+    const auto triangle = [&](float centerX, float centerY, float width, float height,
+                              bool pointLeft, ID2D1Brush* brush) {
+        if (!playGeometry_) {
+            return;
+        }
+        const float span = width * 0.82f;
+        const float offsetX = pointLeft ? span * 0.5f : -span * 0.5f;
+        const D2D1_MATRIX_3X2_F transform =
+            D2D1::Matrix3x2F::Scale(pointLeft ? -width : width, height) *
+            D2D1::Matrix3x2F::Translation(centerX + offsetX, centerY - height * 0.5f);
+        context_->SetTransform(transform);
+        context_->FillGeometry(playGeometry_.Get(), brush);
+        context_->SetTransform(D2D1::Matrix3x2F::Identity());
+    };
+    const auto drawPlayPause = [&](const D2D1_RECT_F& rect, ID2D1Brush* brush) {
+        const float centerX = (rect.left + rect.right) * 0.5f;
+        const float centerYPlay = (rect.top + rect.bottom) * 0.5f;
+        if (state.paused) {
+            triangle(centerX, centerYPlay, 15.0f * scale, 17.0f * scale, false, brush);
+            return;
+        }
+        const float barWidth = 4.4f * scale;
+        const float barHeight = 16.0f * scale;
+        const float gap = 5.2f * scale;
         context_->FillRoundedRectangle(
             D2D1::RoundedRect(
-                D2D1::RectF(playCenterX - gap * 0.5f - barWidth,
-                            centerY - barHeightPause * 0.5f, playCenterX - gap * 0.5f,
-                            centerY + barHeightPause * 0.5f),
-                2.0f * scale, 2.0f * scale),
-            inkAccentBrush_.Get());
+                D2D1::RectF(centerX - gap * 0.5f - barWidth, centerYPlay - barHeight * 0.5f,
+                            centerX - gap * 0.5f, centerYPlay + barHeight * 0.5f),
+                1.6f * scale, 1.6f * scale),
+            brush);
         context_->FillRoundedRectangle(
             D2D1::RoundedRect(
-                D2D1::RectF(playCenterX + gap * 0.5f, centerY - barHeightPause * 0.5f,
-                            playCenterX + gap * 0.5f + barWidth,
-                            centerY + barHeightPause * 0.5f),
-                2.0f * scale, 2.0f * scale),
-            inkAccentBrush_.Get());
-    }
-
-    if (!state.timeText.empty() && statusFormat_) {
-        context_->DrawText(state.timeText.c_str(), static_cast<UINT32>(state.timeText.size()),
-                           statusFormat_.Get(),
-                           D2D1::RectF(kVideoTimeLeftDip * scale, barTop,
-                                       kVideoTimeRightDip * scale, state.height),
-                           secondaryBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                           DWRITE_MEASURING_MODE_NATURAL);
-    }
-
-    const float seekLeft = kVideoSeekLeftDip * scale;
-    const float seekRight = state.width - kVideoSeekRightPaddingDip * scale;
-    if (seekRight > seekLeft) {
-        const float trackHeight = 2.0f * scale;
-        const D2D1_RECT_F trackRect =
-            D2D1::RectF(seekLeft, centerY - trackHeight * 0.5f, seekRight,
-                        centerY + trackHeight * 0.5f);
+                D2D1::RectF(centerX + gap * 0.5f, centerYPlay - barHeight * 0.5f,
+                            centerX + gap * 0.5f + barWidth, centerYPlay + barHeight * 0.5f),
+                1.6f * scale, 1.6f * scale),
+            brush);
+    };
+    const auto drawPrevious = [&](const D2D1_RECT_F& rect, ID2D1Brush* brush) {
+        const float centerX = (rect.left + rect.right) * 0.5f;
+        const float centerYGlyph = (rect.top + rect.bottom) * 0.5f;
         context_->FillRoundedRectangle(
-            D2D1::RoundedRect(trackRect, scale, scale), trackBrush_.Get());
+            D2D1::RoundedRect(
+                D2D1::RectF(centerX - 7.0f * scale, centerYGlyph - 6.5f * scale,
+                            centerX - 4.8f * scale, centerYGlyph + 6.5f * scale),
+                1.0f * scale, 1.0f * scale),
+            brush);
+        triangle(centerX + 1.6f * scale, centerYGlyph, 12.0f * scale, 14.0f * scale, true,
+                 brush);
+    };
+    const auto drawNext = [&](const D2D1_RECT_F& rect, ID2D1Brush* brush) {
+        const float centerX = (rect.left + rect.right) * 0.5f;
+        const float centerYGlyph = (rect.top + rect.bottom) * 0.5f;
+        triangle(centerX - 1.6f * scale, centerYGlyph, 12.0f * scale, 14.0f * scale, false,
+                 brush);
+        context_->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(centerX + 4.8f * scale, centerYGlyph - 6.5f * scale,
+                            centerX + 7.0f * scale, centerYGlyph + 6.5f * scale),
+                1.0f * scale, 1.0f * scale),
+            brush);
+    };
+    const auto drawRewind = [&](const D2D1_RECT_F& rect, ID2D1Brush* brush) {
+        const float centerX = (rect.left + rect.right) * 0.5f;
+        const float centerYGlyph = (rect.top + rect.bottom) * 0.5f;
+        triangle(centerX - 2.8f * scale, centerYGlyph, 9.0f * scale, 11.0f * scale, true,
+                 brush);
+        triangle(centerX + 4.2f * scale, centerYGlyph, 9.0f * scale, 11.0f * scale, true,
+                 brush);
+    };
+    const auto drawForward = [&](const D2D1_RECT_F& rect, ID2D1Brush* brush) {
+        const float centerX = (rect.left + rect.right) * 0.5f;
+        const float centerYGlyph = (rect.top + rect.bottom) * 0.5f;
+        triangle(centerX - 4.2f * scale, centerYGlyph, 9.0f * scale, 11.0f * scale, false,
+                 brush);
+        triangle(centerX + 2.8f * scale, centerYGlyph, 9.0f * scale, 11.0f * scale, false,
+                 brush);
+    };
+    const auto drawRepeat = [&](const D2D1_RECT_F& rect, ID2D1Brush* brush, bool active) {
+        const float centerX = (rect.left + rect.right) * 0.5f;
+        const float centerYGlyph = (rect.top + rect.bottom) * 0.5f;
+        const D2D1_RECT_F loop =
+            D2D1::RectF(centerX - 7.0f * scale, centerYGlyph - 5.2f * scale,
+                        centerX + 7.0f * scale, centerYGlyph + 5.2f * scale);
+        context_->DrawRoundedRectangle(D2D1::RoundedRect(loop, 4.2f * scale, 4.2f * scale),
+                                       brush, 1.4f * scale);
+        triangle(centerX + 4.6f * scale, centerYGlyph - 5.2f * scale, 5.2f * scale,
+                 6.4f * scale, false, brush);
+        triangle(centerX - 4.6f * scale, centerYGlyph + 5.2f * scale, 5.2f * scale,
+                 6.4f * scale, true, brush);
+        if (!active) {
+            // 关闭态在循环图形上加斜线，与开启态形成明确区分。
+            context_->DrawLine(
+                D2D1::Point2F(centerX - 7.2f * scale, centerYGlyph - 7.2f * scale),
+                D2D1::Point2F(centerX + 7.2f * scale, centerYGlyph + 7.2f * scale),
+                brush, 1.5f * scale);
+        }
+    };
 
+    ID2D1SolidColorBrush* ink = textBrush_.Get();
+    chipFill(layout.previous, VideoBarHit::Previous);
+    drawPrevious(layout.previous, ink);
+    chipFill(layout.rewind, VideoBarHit::Rewind);
+    drawRewind(layout.rewind, ink);
+    chipFill(layout.play, VideoBarHit::PlayButton);
+    drawPlayPause(layout.play, ink);
+    chipFill(layout.forward, VideoBarHit::Forward);
+    drawForward(layout.forward, ink);
+    chipFill(layout.next, VideoBarHit::Next);
+    drawNext(layout.next, ink);
+
+    if (!state.positionText.empty() && timeStartFormat_) {
+        context_->DrawText(state.positionText.c_str(),
+                           static_cast<UINT32>(state.positionText.size()),
+                           timeStartFormat_.Get(), layout.startTime, secondaryBrush_.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+    if (!state.durationText.empty() && !state.volumePopup && timeEndFormat_) {
+        context_->DrawText(state.durationText.c_str(),
+                           static_cast<UINT32>(state.durationText.size()),
+                           timeEndFormat_.Get(), layout.endTime, secondaryBrush_.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+
+    const bool seekActive = state.videoHover == VideoBarHit::SeekBar ||
+                            state.videoPressed == VideoBarHit::SeekBar;
+    const float trackHeight = (seekActive ? 4.0f : 3.0f) * scale;
+    const float seekCenterY = (layout.seek.top + layout.seek.bottom) * 0.5f;
+    const D2D1_RECT_F trackRect =
+        D2D1::RectF(layout.seek.left, seekCenterY - trackHeight * 0.5f, layout.seek.right,
+                    seekCenterY + trackHeight * 0.5f);
+    if (trackRect.right > trackRect.left) {
+        videoBarBrush_->SetColor(D2D1::ColorF(0x000000, 0.14f));
+        context_->FillRoundedRectangle(
+            D2D1::RoundedRect(trackRect, trackHeight * 0.5f, trackHeight * 0.5f),
+            videoBarBrush_.Get());
         double ratio = 0.0;
         if (state.duration > 0.0) {
             ratio = std::clamp(state.position / state.duration, 0.0, 1.0);
         }
-        const float knobX = seekLeft + (seekRight - seekLeft) * static_cast<float>(ratio);
-        if (knobX > seekLeft) {
+        const float knobX =
+            trackRect.left + (trackRect.right - trackRect.left) * static_cast<float>(ratio);
+        if (knobX > trackRect.left) {
             context_->FillRoundedRectangle(
                 D2D1::RoundedRect(
-                    D2D1::RectF(seekLeft, centerY - trackHeight * 0.5f, knobX,
-                                centerY + trackHeight * 0.5f),
-                    scale, scale),
-                textBrush_.Get());
+                    D2D1::RectF(trackRect.left, trackRect.top, knobX, trackRect.bottom),
+                    trackHeight * 0.5f, trackHeight * 0.5f),
+                ink);
         }
-        context_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, centerY), 4.0f * scale,
-                                            4.0f * scale),
-                              textBrush_.Get());
+        context_->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(knobX, seekCenterY),
+                          (seekActive ? 5.4f : 4.6f) * scale,
+                          (seekActive ? 5.4f : 4.6f) * scale),
+            ink);
+    }
+
+    chipFill(layout.volume, VideoBarHit::Volume);
+    edit_icons::DrawVolumeGlyph(context_.Get(), layout.volume, scale, ink,
+                                state.muted || state.volume <= 0.5);
+    chipFill(layout.repeat, VideoBarHit::Repeat);
+    drawRepeat(layout.repeat, ink, state.repeat);
+
+    if (state.volumePopup) {
+        videoBarBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassSurfaceAlpha));
+        toastBorderBrush_->SetColor(D2D1::ColorF(0x000000, kGlassBorderAlpha));
+        context_->FillRoundedRectangle(
+            D2D1::RoundedRect(layout.volumePopup, panelRadius, panelRadius),
+            videoBarBrush_.Get());
+        context_->DrawRoundedRectangle(
+            D2D1::RoundedRect(layout.volumePopup, panelRadius, panelRadius),
+            toastBorderBrush_.Get(), 1.0f);
+
+        // 竖直滑块自弹层底部向顶部增长，底端为 0、顶端为 100。
+        const float volumeRatio =
+            static_cast<float>(std::clamp(state.volume / 100.0, 0.0, 1.0));
+        const D2D1_RECT_F volumeTrack = layout.volumeTrack;
+        if (volumeTrack.bottom > volumeTrack.top) {
+            const float trackRadius = (volumeTrack.right - volumeTrack.left) * 0.5f;
+            videoBarBrush_->SetColor(D2D1::ColorF(0x000000, 0.14f));
+            context_->FillRoundedRectangle(
+                D2D1::RoundedRect(volumeTrack, trackRadius, trackRadius),
+                videoBarBrush_.Get());
+            const float fillTop =
+                volumeTrack.bottom - (volumeTrack.bottom - volumeTrack.top) * volumeRatio;
+            if (fillTop < volumeTrack.bottom) {
+                context_->FillRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(volumeTrack.left, fillTop, volumeTrack.right,
+                                    volumeTrack.bottom),
+                        trackRadius, trackRadius),
+                    ink);
+            }
+            context_->FillEllipse(
+                D2D1::Ellipse(
+                    D2D1::Point2F((volumeTrack.left + volumeTrack.right) * 0.5f, fillTop),
+                    4.2f * scale, 4.2f * scale),
+                ink);
+        }
+    }
+
+    // 底栏按钮悬停提示：统一浮于控制栏上沿，文案随播放与循环状态切换。
+    const D2D1_RECT_F* hoverAnchor = nullptr;
+    const wchar_t* hoverLabel = nullptr;
+    switch (state.videoHover) {
+        case VideoBarHit::Previous:
+            hoverAnchor = &layout.previous;
+            hoverLabel = L"上一个";
+            break;
+        case VideoBarHit::Rewind:
+            hoverAnchor = &layout.rewind;
+            hoverLabel = L"快退 5 秒";
+            break;
+        case VideoBarHit::PlayButton:
+            hoverAnchor = &layout.play;
+            hoverLabel = state.paused ? L"播放" : L"暂停";
+            break;
+        case VideoBarHit::Forward:
+            hoverAnchor = &layout.forward;
+            hoverLabel = L"快进 5 秒";
+            break;
+        case VideoBarHit::Next:
+            hoverAnchor = &layout.next;
+            hoverLabel = L"下一个";
+            break;
+        case VideoBarHit::Repeat:
+            hoverAnchor = &layout.repeat;
+            hoverLabel = state.repeat ? L"关闭循环播放" : L"循环播放";
+            break;
+        case VideoBarHit::Volume:
+            // 音量弹层展开时滑轨已表达用途，避免提示与胶囊重叠。
+            if (!state.volumePopup) {
+                hoverAnchor = &layout.volume;
+                hoverLabel = L"音量";
+            }
+            break;
+        default:
+            break;
+    }
+    if (hoverAnchor != nullptr && hoverLabel != nullptr && state.videoHintVisible) {
+        toastSurfaceBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassStrongAlpha));
+        toastBorderBrush_->SetColor(D2D1::ColorF(0x000000, kGlassBorderStrongAlpha));
+        toastTextBrush_->SetColor(D2D1::ColorF(0x1A1A1A));
+        edit_icons::DrawTooltip(
+            context_.Get(), D2D1::RectF(0.0f, 0.0f, state.width, state.height),
+            *hoverAnchor, hoverLabel, scale, toastSurfaceBrush_.Get(),
+            toastBorderBrush_.Get(), toastTextBrush_.Get(), toastFormat_.Get(),
+            edit_icons::TooltipPlacement::Above);
+    }
+    if (layered) {
+        context_->PopLayer();
     }
 }
 

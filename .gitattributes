@@ -1,5 +1,6 @@
 * text=auto
 
 third_party/mpv/*.dll filter=lfs diff=lfs merge=lfs -text
+third_party/ffmpeg/bin/*.dll filter=lfs diff=lfs merge=lfs -text
 *.png binary
 *.ico binary

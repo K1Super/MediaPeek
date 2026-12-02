@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "diagnostics/perf.h"
@@ -14,6 +15,7 @@
 #include "render/d3d_context.h"
 #include "shell/delete_service.h"
 #include "ui/video_presenter.h"
+#include "video/playback/video_request.h"
 
 namespace mediapeek {
 
@@ -32,6 +34,7 @@ public:
 
     using StatusCallback = std::function<void(std::wstring, bool)>;
     using RenderCallback = std::function<void()>;
+    using FrameCallback = std::function<void(int64_t delayUs)>;
     using EventCallback = std::function<void(Event)>;
     // 导航前置守卫：返回 false 时取消打开/切换/删除，用于未保存修改确认。
     using NavigationGuard = std::function<bool()>;
@@ -44,6 +47,8 @@ public:
 
     void Initialize(StatusCallback statusCallback, RenderCallback renderCallback,
                     EventCallback eventCallback);
+    void SetFrameCallback(FrameCallback callback) { frameCallback_ = std::move(callback); }
+    void PrepareVideoStandby();
     void SetNavigationGuard(NavigationGuard guard) { navigationGuard_ = std::move(guard); }
     void Shutdown();
 
@@ -67,6 +72,10 @@ public:
     void ReloadAfterDeviceReset();
 
     const std::wstring& current_path() const { return currentPath_; }
+    // 当前视频请求标识；照片或空闲时为 kInvalidVideoRequestId。
+    VideoRequestId current_video_request_id() const { return currentVideoRequestId_; }
+    // 当前路径是否为视频；不依赖播放器是否成功建立，用于编辑路由。
+    bool CurrentIsVideo() const;
     const ImageBitmap* image() const { return imageBitmap_.get(); }
     const SourceCaps& source_caps() const { return sourceCaps_; }
     VideoPresenter* video() { return videoPresenter_.get(); }
@@ -74,10 +83,18 @@ public:
     const FolderIndex* index() const { return folderIndex_.get(); }
 
 private:
+    struct PreloadSlotState {
+        std::wstring path;
+        VideoRequestId requestId = kInvalidVideoRequestId;
+    };
+
     void OnImageReady(std::unique_ptr<ImageLoadResult> result);
     void OnIndexReady(std::unique_ptr<FolderIndex::ScanResult> result);
     void OnDeleteResult(std::unique_ptr<DeleteResult> result);
     void RestoreCurrentAfterRollback();
+    // 按当前索引位置同步前后两个方向的预载目标；路径未变时复用请求标识。
+    void RefreshVideoPreloads();
+    void ClearPreloadTargets();
     void SetStatus(std::wstring text, bool error);
     void RequestRender();
     void Emit(Event event);
@@ -91,6 +108,10 @@ private:
     std::unique_ptr<ImageBitmap> imageBitmap_;
     SourceCaps sourceCaps_{};
     std::wstring currentPath_;
+    VideoRequestId nextVideoRequestId_ = 0;
+    VideoRequestId currentVideoRequestId_ = kInvalidVideoRequestId;
+    PreloadSlotState preloadPrevious_;
+    PreloadSlotState preloadNext_;
     uint64_t currentGeneration_ = 0;
     Stopwatch mediaOpenStopwatch_;
     bool initialized_ = false;
@@ -99,7 +120,9 @@ private:
     bool sourceCapsStale_ = false;
     StatusCallback statusCallback_;
     RenderCallback renderCallback_;
+    FrameCallback frameCallback_;
     EventCallback eventCallback_;
+    std::unordered_map<uint64_t, Stopwatch> deleteStopwatches_;
     NavigationGuard navigationGuard_;
 };
 

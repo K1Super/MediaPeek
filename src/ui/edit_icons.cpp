@@ -149,7 +149,7 @@ void DrawCropGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float s
                       IconPoint(rect, 6.65f, -7.15f, scale), brush, stroke);
 }
 
-// 调整长度：两端裁剪把手 + 双向箭头，表达在视频首尾之间调整范围。
+// 调整时长：两端裁剪把手 + 双向箭头，表达在视频首尾之间调整范围。
 void DrawTrimGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
                    ID2D1Brush* brush) {
     const float stroke = 1.35f * scale;
@@ -187,6 +187,11 @@ void DrawSaveAsGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float
 void DrawDeleteGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
                      ID2D1Brush* brush) {
     FillIconGeometry(context, rect, scale, brush, kDeleteIcon);
+}
+
+void DrawVolumeGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
+                     ID2D1Brush* brush, bool muted) {
+    FillIconGeometry(context, rect, scale, brush, muted ? kVolumeOffIcon : kVolumeOnIcon);
 }
 
 void DrawCloseGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
@@ -231,18 +236,30 @@ int ActionToIndex(EditAction action) {
 void DrawTooltip(ID2D1DeviceContext* context, const D2D1_RECT_F& content,
                  const D2D1_RECT_F& anchor, const wchar_t* text, float scale,
                  ID2D1Brush* surface, ID2D1Brush* border, ID2D1Brush* textBrush,
-                 IDWriteTextFormat* format) {
+                 IDWriteTextFormat* format, TooltipPlacement placement) {
     if (text == nullptr || *text == L'\0' || format == nullptr) {
         return;
     }
     const float width = (static_cast<float>(wcslen(text)) * 12.5f + 18.0f) * scale;
     const float height = 26.0f * scale;
-    float left = anchor.left - 8.0f * scale - width;
-    left = std::max(content.left + 8.0f * scale, left);
-    float top = (anchor.top + anchor.bottom) * 0.5f - height * 0.5f;
-    top = std::clamp(top, content.top + 8.0f * scale,
-                     std::max(content.top + 8.0f * scale,
-                              content.bottom - height - 8.0f * scale));
+    float left = 0.0f;
+    float top = 0.0f;
+    if (placement == TooltipPlacement::Above) {
+        // 底栏按钮上方：水平居中于按钮，纵向浮在控件区域上沿之外。
+        left = (anchor.left + anchor.right) * 0.5f - width * 0.5f;
+        left = std::clamp(left, content.left + 8.0f * scale,
+                          std::max(content.left + 8.0f * scale,
+                                   content.right - width - 8.0f * scale));
+        top = std::max(content.top + 8.0f * scale,
+                       anchor.top - height - 8.0f * scale);
+    } else {
+        left = anchor.left - 8.0f * scale - width;
+        left = std::max(content.left + 8.0f * scale, left);
+        top = (anchor.top + anchor.bottom) * 0.5f - height * 0.5f;
+        top = std::clamp(top, content.top + 8.0f * scale,
+                         std::max(content.top + 8.0f * scale,
+                                  content.bottom - height - 8.0f * scale));
+    }
     const D2D1_RECT_F rect = D2D1::RectF(left, top, left + width, top + height);
     context->FillRoundedRectangle(D2D1::RoundedRect(rect, 7.0f * scale, 7.0f * scale),
                                   surface);

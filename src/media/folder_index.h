@@ -47,6 +47,8 @@ public:
 
     std::optional<std::wstring> Next() { return list_.Next(); }
     std::optional<std::wstring> Previous() { return list_.Previous(); }
+    std::optional<std::wstring> PeekNext() const { return list_.PeekNext(); }
+    std::optional<std::wstring> PeekPrevious() const { return list_.PeekPrevious(); }
     std::optional<PendingDeleteInfo> MarkCurrentPendingDelete() {
         return list_.MarkCurrentPendingDelete();
     }

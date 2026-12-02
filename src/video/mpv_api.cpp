@@ -59,10 +59,9 @@ bool MpvApi::Load(std::wstring& error) {
     resolve("mpv_initialize", initialize, L"mpv_initialize");
     resolve("mpv_terminate_destroy", terminate_destroy, L"mpv_terminate_destroy");
     resolve("mpv_set_option_string", set_option_string, L"mpv_set_option_string");
-    resolve("mpv_set_property", set_property, L"mpv_set_property");
-    resolve("mpv_set_property_string", set_property_string, L"mpv_set_property_string");
+    resolve("mpv_command_async", command_async, L"mpv_command_async");
     resolve("mpv_get_property", get_property, L"mpv_get_property");
-    resolve("mpv_command", command, L"mpv_command");
+    resolve("mpv_observe_property", observe_property, L"mpv_observe_property");
     resolve("mpv_wait_event", wait_event, L"mpv_wait_event");
     resolve("mpv_wakeup", wakeup, L"mpv_wakeup");
     resolve("mpv_free", free, L"mpv_free");
@@ -106,10 +105,9 @@ void MpvApi::Unload() {
     initialize = nullptr;
     terminate_destroy = nullptr;
     set_option_string = nullptr;
-    set_property = nullptr;
-    set_property_string = nullptr;
+    command_async = nullptr;
     get_property = nullptr;
-    command = nullptr;
+    observe_property = nullptr;
     wait_event = nullptr;
     wakeup = nullptr;
     free = nullptr;

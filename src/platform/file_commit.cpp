@@ -143,6 +143,44 @@ bool RestoreBackup(const std::wstring& sourcePath, const std::wstring& backupPat
     return true;
 }
 
+bool IsRetryableCommitError(DWORD error) {
+    return error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED ||
+           error == ERROR_LOCK_VIOLATION;
+}
+
+// 播放器、索引或安全软件可能短暂占用目标文件；提交做有界退避重试。
+bool ReplaceFileWithRetry(const std::wstring& target, const std::wstring& temp,
+                          const std::wstring& backup) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (ReplaceFileW(target.c_str(), temp.c_str(), backup.c_str(), 0, nullptr,
+                         nullptr)) {
+            return true;
+        }
+        const DWORD error = GetLastError();
+        if (!IsRetryableCommitError(error)) {
+            SetLastError(error);
+            return false;
+        }
+        Sleep(50u * static_cast<DWORD>(attempt + 1));
+    }
+    return false;
+}
+
+bool MoveFileWithRetry(const std::wstring& from, const std::wstring& to, DWORD flags) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), flags)) {
+            return true;
+        }
+        const DWORD error = GetLastError();
+        if (!IsRetryableCommitError(error)) {
+            SetLastError(error);
+            return false;
+        }
+        Sleep(50u * static_cast<DWORD>(attempt + 1));
+    }
+    return false;
+}
+
 }  // namespace
 
 SourceLock::~SourceLock() { Close(); }
@@ -308,8 +346,7 @@ bool CommitOverwrite(SourceLock& sourceLock, const std::wstring& tempPath,
     std::wstring journalError;
     TempJournal::Record(backup, journalError);
 
-    if (ReplaceFileW(sourcePath.c_str(), tempPath.c_str(), backup.c_str(), 0, nullptr,
-                     nullptr)) {
+    if (ReplaceFileWithRetry(sourcePath, tempPath, backup)) {
         if (!BackupStillMatches(backup, sourceLock.fingerprint(), error)) {
             RestoreBackup(sourcePath, backup, error);
             DeleteFileW(tempPath.c_str());
@@ -341,7 +378,7 @@ bool CommitOverwrite(SourceLock& sourceLock, const std::wstring& tempPath,
         DeleteFileW(tempPath.c_str());
         error = L"覆盖保存失败（" + FormatWin32Error(replaceError) + L"）";
     } else if (GetFileAttributesW(tempPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        if (MoveFileExW(tempPath.c_str(), sourcePath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (MoveFileWithRetry(tempPath, sourcePath, MOVEFILE_REPLACE_EXISTING)) {
             error = L"覆盖过程异常，已用新文件恢复原路径，请检查文件";
         } else {
             error = L"覆盖失败且无法恢复原路径，临时文件已保留";
@@ -355,8 +392,8 @@ bool CommitOverwrite(SourceLock& sourceLock, const std::wstring& tempPath,
 
 bool CommitNewFile(const std::wstring& tempPath, const std::wstring& targetPath,
                    std::wstring& error) {
-    if (!MoveFileExW(tempPath.c_str(), targetPath.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileWithRetry(tempPath, targetPath,
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         error = L"无法写入目标文件（" + FormatWin32Error(GetLastError()) + L"）";
         return false;
     }

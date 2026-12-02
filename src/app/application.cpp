@@ -4,6 +4,7 @@
 
 #include <utility>
 
+#include "diagnostics/perf_log.h"
 #include "shell/association.h"
 
 namespace mediapeek {
@@ -42,6 +43,7 @@ int Application::Run(HINSTANCE instance, const std::vector<std::wstring>& argume
         DispatchMessageW(&message);
     }
     window_.reset();
+    PerfFlushMetrics();
     return static_cast<int>(message.wParam);
 }
 

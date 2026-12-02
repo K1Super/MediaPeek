@@ -22,8 +22,19 @@ bool EditController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         HandleSaveFinished(reinterpret_cast<SaveResult*>(lParam));
         return true;
     }
-    if (session_.VideoActive()) {
-        return HandleVideoDockMessage(message, wParam, lParam);
+    if (message == WM_TIMER && hoverHint_.OnTimer(wParam)) {
+        return true;
+    }
+    if (message == WM_MOUSELEAVE) {
+        // 指针离开窗口后立即撤销悬停与提示计时，避免延迟后弹出幽灵提示。
+        hoverAction_ = EditAction::None;
+        hoverSaveCancel_ = false;
+        hoverCropTransform_ = -1;
+        hoverCropRatio_ = -1;
+        hoverCropButton_ = 0;
+        hoverHint_.SetTarget(-1);
+        RequestRender();
+        return false;
     }
     if (!hasSource_) {
         return false;
@@ -32,85 +43,6 @@ bool EditController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return HandleCropMessage(message, wParam, lParam);
     }
     return HandleToolbarMessage(message, wParam, lParam);
-}
-
-bool EditController::HandleVideoDockMessage(UINT message, WPARAM, LPARAM lParam) {
-    const EditOverlayLayout layout = Layout();
-    switch (message) {
-        case WM_MOUSEMOVE: {
-            const float x = static_cast<float>(GET_X_LPARAM(lParam));
-            const float y = static_cast<float>(GET_Y_LPARAM(lParam));
-            const EditOverlayHit hit =
-                HitTestEditOverlay(layout, EditPopup::None, false, x, y);
-            const EditAction next = hit.insideToolbar ? hit.action : EditAction::None;
-            if (next != hoverAction_) {
-                hoverAction_ = next;
-                RequestRender();
-            }
-            return hit.insideToolbar;
-        }
-        case WM_LBUTTONDOWN: {
-            const float x = static_cast<float>(GET_X_LPARAM(lParam));
-            const float y = static_cast<float>(GET_Y_LPARAM(lParam));
-            const EditOverlayHit hit =
-                HitTestEditOverlay(layout, EditPopup::None, false, x, y);
-            if (hit.insideToolbar) {
-                if (hit.action != EditAction::None) {
-                    pressedAction_ = hit.action;
-                    ApplyAction(hit.action);
-                    RequestRender();
-                }
-                return true;
-            }
-            return false;
-        }
-        case WM_LBUTTONUP: {
-            pressedAction_ = EditAction::None;
-            const float x = static_cast<float>(GET_X_LPARAM(lParam));
-            const float y = static_cast<float>(GET_Y_LPARAM(lParam));
-            const EditOverlayHit hit =
-                HitTestEditOverlay(layout, EditPopup::None, false, x, y);
-            return hit.insideToolbar;
-        }
-        case WM_LBUTTONDBLCLK: {
-            const float x = static_cast<float>(GET_X_LPARAM(lParam));
-            const float y = static_cast<float>(GET_Y_LPARAM(lParam));
-            const EditOverlayHit hit =
-                HitTestEditOverlay(layout, EditPopup::None, false, x, y);
-            return hit.insideToolbar;
-        }
-        case WM_MOUSEWHEEL: {
-            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            ScreenToClient(hwnd_, &point);
-            const EditOverlayHit hit =
-                HitTestEditOverlay(layout, EditPopup::None, false,
-                                   static_cast<float>(point.x),
-                                   static_cast<float>(point.y));
-            return hit.insideToolbar;
-        }
-        case WM_SETCURSOR: {
-            if (LOWORD(lParam) != HTCLIENT) {
-                return false;
-            }
-            POINT point{};
-            GetCursorPos(&point);
-            ScreenToClient(hwnd_, &point);
-            const EditOverlayHit hit =
-                HitTestEditOverlay(layout, EditPopup::None, false,
-                                   static_cast<float>(point.x),
-                                   static_cast<float>(point.y));
-            if (hit.insideToolbar) {
-                SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                return true;
-            }
-            return false;
-        }
-        case WM_CAPTURECHANGED:
-            pressedAction_ = EditAction::None;
-            return false;
-        default:
-            return false;
-    }
 }
 
 bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lParam) {
@@ -290,6 +222,9 @@ bool EditController::HandleCropMessage(UINT message, WPARAM wParam, LPARAM lPara
                     changed = true;
                 }
             }
+            hoverHint_.SetTarget(popup_ == EditPopup::None && hoverCropTransform_ >= 0
+                                     ? 100 + hoverCropTransform_
+                                     : -1);
             if (changed) {
                 RequestRender();
             }

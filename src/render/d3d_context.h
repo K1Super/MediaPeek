@@ -22,6 +22,14 @@ struct ImageBitmap {
     uint32_t height = 0;
 };
 
+enum class PresentResult {
+    Presented,
+    StillDrawing,
+    Occluded,
+    DeviceLost,
+    Failed,
+};
+
 // 单窗口单设备渲染器。图像与 UI 共用同一个 flip-model swapchain，避免子窗口合成问题。
 // 所有方法必须在创建窗口的 UI 线程调用。
 class D3DContext {
@@ -31,10 +39,18 @@ public:
 
     bool Resize(uint32_t width, uint32_t height);
     bool BeginFrame();
+    // 照片/编辑路径：按 vsync 提交，单次绘制不构成连续帧压力。
     bool EndFrame();
+    // 视频路径：调用方必须先确认 frame latency waitable 已信号，再调用此函数。
+    PresentResult EndFrameNoWait();
+    HANDLE frame_latency_waitable() const { return frameLatencyWaitable_; }
 
     void DrawImage(const ImageBitmap& image, const D2D1_MATRIX_3X2_F& transform,
                    D2D1_INTERPOLATION_MODE interpolation = D2D1_INTERPOLATION_MODE_LINEAR);
+    // 把源子矩形等比缩放到目标矩形，用于裁剪后的视频预览。
+    void DrawImageRegion(const ImageBitmap& image, const D2D1_RECT_F& destination,
+                         const D2D1_RECT_F& source,
+                         D2D1_INTERPOLATION_MODE interpolation);
 
     std::unique_ptr<ImageBitmap> CreateImageBitmap(const ImageData& data, std::wstring& error);
     std::unique_ptr<ImageBitmap> CreateRenderTargetBitmap(uint32_t width, uint32_t height,
@@ -51,6 +67,8 @@ private:
     bool CreateD2DResources();
     bool CreateTargetBitmap();
     void ReleaseTargetBitmap();
+    void AcquireFrameLatencyWaitable();
+    void ReleaseFrameLatencyWaitable();
     void DiscardDevice();
 
     HWND hwnd_ = nullptr;
@@ -65,6 +83,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Device> d2dDevice_;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> d2dContext_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> targetBitmap_;
+    HANDLE frameLatencyWaitable_ = nullptr;
 };
 
 }  // namespace mediapeek

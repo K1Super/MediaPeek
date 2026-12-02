@@ -21,8 +21,52 @@ constexpr wchar_t kWorkerClass[] = L"MediaPeek.DeleteWorker";
 constexpr UINT WM_APP_DELETE_TASK = WM_APP + 10;
 constexpr UINT WM_APP_STOP = WM_APP + 11;
 
-HRESULT DeleteWithShell(const std::wstring& path, DeleteMode mode, HWND ownerWindow,
-                        bool& aborted) {
+FileIdentity CaptureFileIdentity(const std::wstring& path) {
+    FileIdentity identity;
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        identity.size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) |
+                        static_cast<uint64_t>(data.nFileSizeLow);
+        identity.lastWrite = data.ftLastWriteTime;
+        identity.valid = true;
+    }
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (GetFileInformationByHandle(file, &info)) {
+            identity.volumeSerial = info.dwVolumeSerialNumber;
+            identity.fileIndex = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) |
+                                 static_cast<uint64_t>(info.nFileIndexLow);
+            identity.size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) |
+                            static_cast<uint64_t>(info.nFileSizeLow);
+            identity.lastWrite = info.ftLastWriteTime;
+            identity.valid = true;
+        }
+        CloseHandle(file);
+    }
+    return identity;
+}
+
+bool IdentityMatches(const FileIdentity& expected, const FileIdentity& actual) {
+    if (!expected.valid || !actual.valid) {
+        // 无法建立完整身份时不阻断删除；至少保留 shell 的失败结果。
+        return true;
+    }
+    if (expected.volumeSerial != 0 && actual.volumeSerial != 0 &&
+        expected.volumeSerial != actual.volumeSerial) {
+        return false;
+    }
+    if (expected.fileIndex != 0 && actual.fileIndex != 0 &&
+        expected.fileIndex != actual.fileIndex) {
+        return false;
+    }
+    return expected.size == actual.size &&
+           CompareFileTime(&expected.lastWrite, &actual.lastWrite) == 0;
+}
+
+HRESULT DeleteWithShell(const std::wstring& path, DeleteMode mode, bool& aborted) {
     aborted = false;
     ComPtr<IFileOperation> operation;
     HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL,
@@ -30,7 +74,8 @@ HRESULT DeleteWithShell(const std::wstring& path, DeleteMode mode, HWND ownerWin
     if (FAILED(hr)) {
         return hr;
     }
-    operation->SetOwnerWindow(ownerWindow);
+    // 删除是静默后台操作；不绑定 owner 窗口，避免窗口销毁时 SendMessage 互锁。
+    operation->SetOwnerWindow(nullptr);
 
     DWORD flags = kCommonFlags;
     if (mode == DeleteMode::Recycle) {
@@ -73,7 +118,8 @@ HRESULT DeleteWithShell(const std::wstring& path, DeleteMode mode, HWND ownerWin
 DeleteService::DeleteService(HWND notifyWindow, UINT resultMessage)
     : notifyWindow_(notifyWindow), resultMessage_(resultMessage) {
     stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (stopEvent_ == nullptr) {
+    workerExitedEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (stopEvent_ == nullptr || workerExitedEvent_ == nullptr) {
         return;
     }
     worker_ = std::jthread([this](std::stop_token stopToken) { WorkerLoop(stopToken); });
@@ -81,7 +127,7 @@ DeleteService::DeleteService(HWND notifyWindow, UINT resultMessage)
 
 DeleteService::~DeleteService() {
     Shutdown();
-    if (stopEvent_ != nullptr) {
+    if (!abandoned_ && stopEvent_ != nullptr) {
         CloseHandle(stopEvent_);
         stopEvent_ = nullptr;
     }
@@ -96,12 +142,17 @@ bool DeleteService::CanRecycle(const std::wstring& path) {
 }
 
 void DeleteService::Delete(uint64_t token, std::wstring path, DeleteMode mode) {
+    Request request;
+    request.token = token;
+    request.mode = mode;
+    request.identity = CaptureFileIdentity(path);
+    request.path = std::move(path);
     {
         std::lock_guard lock(mutex_);
         if (shuttingDown_.load()) {
             return;
         }
-        queue_.push_back(Request{token, std::move(path), mode});
+        queue_.push_back(std::move(request));
     }
     if (HWND window = workerWindow_.load()) {
         PostMessageW(window, WM_APP_DELETE_TASK, 0, 0);
@@ -119,8 +170,22 @@ void DeleteService::Shutdown() {
         PostMessageW(window, WM_APP_STOP, 0, 0);
     }
     worker_.request_stop();
+    if (workerExitedEvent_ != nullptr) {
+        const DWORD wait = WaitForSingleObject(workerExitedEvent_, 2000);
+        if (wait == WAIT_OBJECT_0) {
+            if (worker_.joinable()) {
+                worker_.join();
+            }
+            CloseHandle(workerExitedEvent_);
+            workerExitedEvent_ = nullptr;
+            return;
+        }
+    }
+    // shell 在途时无法强制终止线程；放弃所有权并泄漏对象，避免 UAF/挂起。
+    abandoned_ = true;
+    notifyWindow_ = nullptr;
     if (worker_.joinable()) {
-        worker_.join();
+        worker_.detach();
     }
 }
 
@@ -149,6 +214,9 @@ LRESULT CALLBACK DeleteService::WorkerWndProc(HWND hwnd, UINT message, WPARAM wP
 void DeleteService::WorkerLoop(std::stop_token stopToken) {
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(comResult)) {
+        if (workerExitedEvent_ != nullptr) {
+            SetEvent(workerExitedEvent_);
+        }
         return;
     }
 
@@ -164,6 +232,9 @@ void DeleteService::WorkerLoop(std::stop_token stopToken) {
     workerWindow_ = window;
     if (window == nullptr) {
         CoUninitialize();
+        if (workerExitedEvent_ != nullptr) {
+            SetEvent(workerExitedEvent_);
+        }
         return;
     }
 
@@ -192,6 +263,9 @@ void DeleteService::WorkerLoop(std::stop_token stopToken) {
     workerWindow_ = nullptr;
     DestroyWindow(window);
     CoUninitialize();
+    if (workerExitedEvent_ != nullptr) {
+        SetEvent(workerExitedEvent_);
+    }
 }
 
 void DeleteService::DrainTasks() {
@@ -215,43 +289,72 @@ void DeleteService::PerformDelete(const Request& request) {
     result->path = request.path;
     result->mode = request.mode;
 
+    const auto postResult = [&]() {
+        const HWND window = notifyWindow_.load();
+        if (window != nullptr &&
+            PostMessageW(window, resultMessage_, 0, reinterpret_cast<LPARAM>(result.get()))) {
+            result.release();
+        }
+    };
+
     DeleteMode effectiveMode = request.mode;
     if (effectiveMode == DeleteMode::Auto) {
         if (!CanRecycle(request.path)) {
             result->needsPermanentConfirm = true;
-            if (PostMessageW(notifyWindow_, resultMessage_, 0,
-                             reinterpret_cast<LPARAM>(result.get()))) {
-                result.release();
-            }
+            postResult();
             return;
         }
         effectiveMode = DeleteMode::Recycle;
     }
 
-    // 播放器停止是异步的；共享冲突时短暂重试，避免把“句柄尚未释放”误判为删除失败。
+    FileIdentity baseline = request.identity;
+    if (!baseline.valid) {
+        baseline = CaptureFileIdentity(request.path);
+    }
+
+    // 引擎销毁票据已保证本进程句柄关闭；共享冲突只做短退避，绝不阻塞后续删除。
+    constexpr int kDeleteAttempts = 3;
     bool aborted = false;
     HRESULT deleteResult = E_FAIL;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < kDeleteAttempts; ++attempt) {
+        const FileIdentity current = CaptureFileIdentity(request.path);
+        if (baseline.valid && !IdentityMatches(baseline, current)) {
+            result->identityChanged = true;
+            result->hr = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+            break;
+        }
         aborted = false;
-        deleteResult = DeleteWithShell(request.path, effectiveMode, notifyWindow_, aborted);
+        deleteResult = DeleteWithShell(request.path, effectiveMode, aborted);
         if (SUCCEEDED(deleteResult) && !aborted) {
+            const DWORD attributes = GetFileAttributesW(request.path.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES) {
+                break;
+            }
+            const FileIdentity after = CaptureFileIdentity(request.path);
+            if (baseline.valid && after.valid && !IdentityMatches(baseline, after)) {
+                result->identityChanged = true;
+                result->hr = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+                break;
+            }
+            // shell 报告成功但原文件仍在：按失败处理，不伪造成功。
+            deleteResult = E_FAIL;
             break;
         }
         const bool sharingViolation =
             deleteResult == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) ||
             deleteResult == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION);
-        if (!sharingViolation || attempt == 2) {
+        if (!sharingViolation || attempt + 1 >= kDeleteAttempts) {
             break;
         }
-        Sleep(150 * (attempt + 1));
+        const DWORD delay = 20u << attempt;  // 20/40/80ms
+        if (WaitForSingleObject(stopEvent_, delay) == WAIT_OBJECT_0) {
+            break;
+        }
     }
     result->hr = deleteResult;
     result->aborted = aborted;
     result->mode = effectiveMode;
-    if (PostMessageW(notifyWindow_, resultMessage_, 0,
-                     reinterpret_cast<LPARAM>(result.get()))) {
-        result.release();
-    }
+    postResult();
 }
 
 }  // namespace mediapeek

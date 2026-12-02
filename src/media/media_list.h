@@ -37,6 +37,9 @@ public:
 
     std::optional<std::wstring> Next();
     std::optional<std::wstring> Previous();
+    // 只读取相邻可见项，不移动当前位置，用于预载。
+    std::optional<std::wstring> PeekNext() const;
+    std::optional<std::wstring> PeekPrevious() const;
     std::optional<PendingDeleteInfo> MarkCurrentPendingDelete();
     void CommitDelete(uint64_t token);
     size_t RollbackDelete(uint64_t token);

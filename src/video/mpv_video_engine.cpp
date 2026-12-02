@@ -7,10 +7,21 @@
 #include <utility>
 #include <vector>
 
+#include "diagnostics/perf_log.h"
 #include "platform/win32_error.h"
+#include "video/playback/video_command_timeout.h"
 
 namespace mediapeek {
 namespace {
+
+enum PropertyId : uint64_t {
+    kPropTimePos = 1,
+    kPropDuration,
+    kPropEofReached,
+    kPropWidth,
+    kPropHeight,
+    kPropRotate,
+};
 
 std::string WideToUtf8(const std::wstring& text) {
     if (text.empty()) {
@@ -40,6 +51,16 @@ std::wstring Utf8ToWide(const char* text) {
     MultiByteToWideChar(CP_UTF8, 0, text, -1, buffer.data(), size);
     buffer.resize(static_cast<size_t>(size - 1));
     return buffer;
+}
+
+uint64_t NowMs() {
+    LARGE_INTEGER frequency{};
+    LARGE_INTEGER counter{};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&counter);
+    return static_cast<uint64_t>(
+        static_cast<double>(counter.QuadPart) * 1000.0 /
+        static_cast<double>(frequency.QuadPart));
 }
 
 std::wstring FormatSeconds(double seconds) {
@@ -84,12 +105,15 @@ MpvVideoEngine::~MpvVideoEngine() {
 }
 
 bool MpvVideoEngine::Initialize(ID3D11Device* device, std::wstring& error) {
+    if (!InitializeCore(error)) {
+        return false;
+    }
+    return AttachRenderContext(device, error);
+}
+
+bool MpvVideoEngine::InitializeCore(std::wstring& error) {
     if (mpv_ != nullptr) {
         return true;
-    }
-    if (device == nullptr) {
-        error = L"图形设备不可用";
-        return false;
     }
     if (!api_.Load(error)) {
         return false;
@@ -122,6 +146,13 @@ bool MpvVideoEngine::Initialize(ID3D11Device* device, std::wstring& error) {
     setOption("force-window", "no");
     setOption("terminal", "no");
     setOption("audio-client-name", "MediaPeek");
+    // 几何契约：等比 contain、禁止平移裁切、锁定黑边颜色。
+    // video-rotate=0 表示在容器元数据旋转上不附加额外旋转；禁止使用 no，
+    // 否则会关闭元数据旋转，导致裁剪坐标与预览错位。
+    setOption("keepaspect", "yes");
+    setOption("panscan", "0");
+    setOption("background-color", "#000000");
+    setOption("video-rotate", "0");
 
     const int initResult = api_.initialize(mpv_);
     if (initResult < 0) {
@@ -129,6 +160,42 @@ bool MpvVideoEngine::Initialize(ID3D11Device* device, std::wstring& error) {
         api_.terminate_destroy(mpv_);
         mpv_ = nullptr;
         api_.Unload();
+        return false;
+    }
+
+    // 属性观察替代同步 get_property：渲染与交互线程只读缓存，不等待播放核心。
+    const auto observe = [this](uint64_t id, const char* name, mpv_format format) {
+        return api_.observe_property(mpv_, id, name, format);
+    };
+    // pause/volume/mute 只由本应用修改，保持本地权威，避免属性事件回写覆盖乐观状态。
+    if (observe(kPropTimePos, "time-pos", MPV_FORMAT_DOUBLE) < 0 ||
+        observe(kPropDuration, "duration", MPV_FORMAT_DOUBLE) < 0 ||
+        observe(kPropEofReached, "eof-reached", MPV_FORMAT_FLAG) < 0 ||
+        observe(kPropWidth, "width", MPV_FORMAT_INT64) < 0 ||
+        observe(kPropHeight, "height", MPV_FORMAT_INT64) < 0 ||
+        observe(kPropRotate, "video-params/rotate", MPV_FORMAT_INT64) < 0) {
+        error = L"mpv 属性观察初始化失败";
+        api_.terminate_destroy(mpv_);
+        mpv_ = nullptr;
+        api_.Unload();
+        return false;
+    }
+
+    eventThread_ = std::jthread(
+        [this](std::stop_token stopToken) { EventLoop(stopToken); });
+    return true;
+}
+
+bool MpvVideoEngine::AttachRenderContext(ID3D11Device* device, std::wstring& error) {
+    if (renderContext_ != nullptr) {
+        return true;
+    }
+    if (mpv_ == nullptr) {
+        error = L"视频引擎尚未初始化";
+        return false;
+    }
+    if (device == nullptr) {
+        error = L"图形设备不可用";
         return false;
     }
 
@@ -144,50 +211,69 @@ bool MpvVideoEngine::Initialize(ID3D11Device* device, std::wstring& error) {
     if (renderResult < 0) {
         error = L"mpv D3D11 渲染上下文创建失败：" +
                 Utf8ToWide(api_.error_string(renderResult));
-        api_.terminate_destroy(mpv_);
-        mpv_ = nullptr;
-        api_.Unload();
         return false;
     }
 
     api_.render_context_set_update_callback(renderContext_, &MpvVideoEngine::RenderUpdateCallback,
                                             this);
-    eventThread_ = std::jthread(
-        [this](std::stop_token stopToken) { EventLoop(stopToken); });
     return true;
 }
 
-bool MpvVideoEngine::Open(const std::wstring& path, std::wstring& error) {
+bool MpvVideoEngine::Open(const std::wstring& path, VideoRequestId requestId,
+                          std::wstring& error, bool startPaused) {
     if (mpv_ == nullptr || renderContext_ == nullptr) {
         error = L"视频引擎尚未初始化";
         return false;
     }
-    Stop();
+    if (faulted_) {
+        error = L"视频播放核心无响应";
+        return false;
+    }
     lastError_.clear();
     const std::string utf8Path = WideToUtf8(path);
     if (utf8Path.empty()) {
         error = L"视频路径无效";
         return false;
     }
-    SetFlagProperty("pause", false);
-    const char* command[] = {"loadfile", utf8Path.c_str(), "replace", nullptr};
-    const int result = api_.command(mpv_, command);
-    if (result < 0) {
-        active_ = false;
-        paused_ = true;
-        error = L"视频加载失败：" + Utf8ToWide(api_.error_string(result));
-        return false;
-    }
     active_ = true;
-    paused_ = false;
     ended_ = false;
+    eofReached_ = false;
     eofNotified_ = false;
-    // 丢弃 loadfile 前遗留的渲染更新，避免旧帧被误判为新视频首帧。
-    if (renderContext_ != nullptr) {
-        api_.render_context_update(renderContext_);
-    }
+    fileStarted_ = false;
     renderedFrame_ = false;
     framePending_ = false;
+    loadFailed_ = false;
+    loadErrorCode_ = 0;
+    position_ = 0.0;
+    duration_ = 0.0;
+    videoWidth_ = 0;
+    videoHeight_ = 0;
+    videoRotation_ = 0;
+    requestId_ = requestId;
+    bool issueLoad = false;
+    {
+        std::lock_guard<std::mutex> lock(loadMutex_);
+        desiredPath_ = utf8Path;
+        desiredRequestId_ = requestId;
+        desiredStartPaused_ = startPaused;
+        // 已有加载等待启动时只记录最新请求，等 START_FILE 后统一发起，避免加载交错。
+        if (!loadAwaitingStart_) {
+            issuedPath_ = desiredPath_;
+            issuedRequestId_ = desiredRequestId_;
+            issuedStartPaused_ = desiredStartPaused_;
+            loadAwaitingStart_ = true;
+            loadCancelled_ = false;
+            issueLoad = true;
+        }
+    }
+    if (issueLoad) {
+        // 加载与控制命令直接下发；mpv 自身按提交顺序执行，不经过应用层等待队列。
+        loadDeadlineMs_ = NowMs() + 2000;
+        loadWatchdogRequestId_ = requestId;
+        SendLoadCommands(utf8Path, requestId, startPaused);
+    }
+    // 丢弃 loadfile 前遗留的渲染更新，避免旧帧被误判为新视频首帧。
+    api_.render_context_update(renderContext_);
     return true;
 }
 
@@ -195,17 +281,104 @@ void MpvVideoEngine::Stop() {
     if (mpv_ == nullptr) {
         return;
     }
-    const char* command[] = {"stop", nullptr};
-    api_.command(mpv_, command);
-    active_ = false;
-    paused_ = true;
+    const bool wasActive = active_.exchange(false);
     ended_ = false;
+    eofReached_ = false;
     eofNotified_ = false;
+    fileStarted_ = false;
     renderedFrame_ = false;
     framePending_ = true;
-    currentEntryId_ = -1;
     loadFailed_ = false;
     loadErrorCode_ = 0;
+    position_ = 0.0;
+    duration_ = 0.0;
+    loadDeadlineMs_ = 0;
+    loadWatchdogRequestId_ = kInvalidVideoRequestId;
+    {
+        std::lock_guard<std::mutex> seekLock(seekMutex_);
+        ClearSeekStateLocked();
+    }
+    requestId_ = kInvalidVideoRequestId;
+    {
+        std::lock_guard<std::mutex> lock(loadMutex_);
+        // 目标清空后，仍在途的加载即使启动也不会被当作当前文件；
+        // 后续再打开同一路径时必须重新发起加载，不能复用已被停止命令覆盖的那次。
+        desiredPath_.clear();
+        desiredRequestId_ = kInvalidVideoRequestId;
+        startedRequestId_ = kInvalidVideoRequestId;
+        if (loadAwaitingStart_) {
+            loadCancelled_ = true;
+        }
+    }
+    if (wasActive && !faulted_) {
+        SendCommand({"stop"});
+    }
+}
+
+void MpvVideoEngine::StopAndRelease(uint64_t releaseToken) {
+    if (releaseToken == 0) {
+        return;
+    }
+    if (mpv_ == nullptr || faulted_) {
+        PostEvent(kVideoReleasedEvent, kInvalidVideoRequestId, releaseToken, 1);
+        return;
+    }
+    active_ = false;
+    ended_ = false;
+    eofReached_ = false;
+    eofNotified_ = false;
+    fileStarted_ = false;
+    renderedFrame_ = false;
+    framePending_ = true;
+    requestId_ = kInvalidVideoRequestId;
+    loadDeadlineMs_ = 0;
+    loadWatchdogRequestId_ = kInvalidVideoRequestId;
+    {
+        std::lock_guard<std::mutex> seekLock(seekMutex_);
+        ClearSeekStateLocked();
+    }
+    bool hadFile = false;
+    {
+        std::lock_guard<std::mutex> lock(loadMutex_);
+        hadFile = !startedPath_.empty();
+        desiredPath_.clear();
+        desiredRequestId_ = kInvalidVideoRequestId;
+        startedRequestId_ = kInvalidVideoRequestId;
+        if (loadAwaitingStart_) {
+            loadCancelled_ = true;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(releaseMutex_);
+        releaseToken_ = releaseToken;
+    }
+    if (!hadFile) {
+        std::lock_guard<std::mutex> lock(releaseMutex_);
+        const uint64_t token = releaseToken_;
+        releaseToken_ = 0;
+        PostEvent(kVideoReleasedEvent, kInvalidVideoRequestId, token, 0);
+        return;
+    }
+    SendCommand({"stop"});
+}
+
+void MpvVideoEngine::DetachRenderContext() {
+    active_ = false;
+    fileStarted_ = false;
+    renderedFrame_ = false;
+    framePending_ = false;
+    if (renderContext_ != nullptr) {
+        api_.render_context_set_update_callback(renderContext_, nullptr, nullptr);
+        api_.render_context_free(renderContext_);
+        renderContext_ = nullptr;
+    }
+}
+
+void MpvVideoEngine::RetagRequest(VideoRequestId requestId) {
+    requestId_ = requestId;
+    if (framePending_.exchange(false, std::memory_order_acq_rel)) {
+        PostMessageW(notifyWindow_, frameMessage_, static_cast<WPARAM>(requestId), 0);
+    }
 }
 
 void MpvVideoEngine::RenderFrame(ID3D11Texture2D* texture, bool force) {
@@ -216,10 +389,18 @@ void MpvVideoEngine::RenderFrame(ID3D11Texture2D* texture, bool force) {
     if ((updateFlags & MPV_RENDER_UPDATE_FRAME) == 0 && !force) {
         return;
     }
+    // 新文件尚未 START_FILE 时保留渲染更新，避免旧帧抢占首帧；
+    // 不等待 FILE_LOADED，否则会阻塞 mpv 的渲染推进并放大切换延迟。
+    if (!fileStarted_) {
+        return;
+    }
     mpv_d3d11_fbo fbo{};
     fbo.tex = texture;
+    // 渲染线程不等待目标显示时刻；播放节奏由 Present 与 mpv 的 swap 汇报维持。
+    int blockForTargetTime = 0;
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_D3D11_FBO, &fbo},
+        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &blockForTargetTime},
         {MPV_RENDER_PARAM_INVALID, nullptr},
     };
     const int renderResult = api_.render_context_render(renderContext_, params);
@@ -238,9 +419,40 @@ void MpvVideoEngine::ConsumeFrameNotification() {
     framePending_ = false;
 }
 
-bool MpvVideoEngine::IsEofReached() const {
-    bool eof = false;
-    return GetFlagProperty("eof-reached", eof) && eof;
+bool MpvVideoEngine::IsEofReached() const { return eofReached_.load() || ended_.load(); }
+
+void MpvVideoEngine::MarkFaulted() {
+    faulted_ = true;
+    active_ = false;
+    fileStarted_ = false;
+    renderedFrame_ = false;
+    requestId_ = kInvalidVideoRequestId;
+    loadDeadlineMs_ = 0;
+    loadWatchdogRequestId_ = kInvalidVideoRequestId;
+    {
+        std::lock_guard<std::mutex> seekLock(seekMutex_);
+        ClearSeekStateLocked();
+    }
+    {
+        std::lock_guard<std::mutex> loadLock(loadMutex_);
+        desiredPath_.clear();
+        desiredRequestId_ = kInvalidVideoRequestId;
+        startedRequestId_ = kInvalidVideoRequestId;
+        loadAwaitingStart_ = false;
+        loadCancelled_ = false;
+    }
+}
+
+bool MpvVideoEngine::GetDisplaySize(int& width, int& height) const {
+    int codedWidth = videoWidth_.load();
+    int codedHeight = videoHeight_.load();
+    if (codedWidth <= 0 || codedHeight <= 0) {
+        return false;
+    }
+    const int rotation = videoRotation_.load();
+    width = (rotation == 90 || rotation == 270) ? codedHeight : codedWidth;
+    height = (rotation == 90 || rotation == 270) ? codedWidth : codedHeight;
+    return true;
 }
 
 bool MpvVideoEngine::ConsumeLoadError(std::wstring& error) {
@@ -254,90 +466,99 @@ bool MpvVideoEngine::ConsumeLoadError(std::wstring& error) {
     return true;
 }
 
-void MpvVideoEngine::TogglePause() {
-    if (!active_) {
+void MpvVideoEngine::SetPaused(bool paused) {
+    if (mpv_ == nullptr || !active_ || faulted_) {
         return;
     }
-    if (ended_ || IsEofReached()) {
-        SeekAbsolute(0.0, true);
-        SetFlagProperty("pause", false);
-        paused_ = false;
+    SendCommand({"set", "pause", paused ? "yes" : "no"});
+    if (!paused) {
         ended_ = false;
-        return;
+        eofReached_ = false;
     }
-    bool paused = false;
-    if (!GetFlagProperty("pause", paused)) {
-        return;
-    }
-    SetFlagProperty("pause", !paused);
-    paused_ = !paused;
+    PostMessageW(notifyWindow_, frameMessage_,
+                 static_cast<WPARAM>(requestId_.load()), 0);
 }
 
 void MpvVideoEngine::SeekRelative(double seconds) {
-    if (mpv_ == nullptr || !active_) {
+    if (mpv_ == nullptr || !active_ || faulted_) {
         return;
     }
-    char value[32]{};
-    snprintf(value, sizeof(value), "%.3f", seconds);
-    const char* command[] = {"seek", value, "relative", "exact", nullptr};
-    api_.command(mpv_, command);
-    ended_ = false;
-    framePending_ = true;
-    PostMessageW(notifyWindow_, frameMessage_, 0, 0);
+    SeekAbsolute(position_.load() + seconds, false);
 }
 
 void MpvVideoEngine::SeekAbsolute(double seconds, bool exact) {
-    if (mpv_ == nullptr || !active_) {
+    if (mpv_ == nullptr || !active_ || faulted_) {
         return;
     }
-    char value[32]{};
-    snprintf(value, sizeof(value), "%.3f", seconds);
-    const char* command[] = {"seek", value,
-                             exact ? "absolute+exact" : "absolute+keyframes", nullptr};
-    api_.command(mpv_, command);
+    const double target = std::max(0.0, seconds);
+    {
+        std::lock_guard<std::mutex> lock(seekMutex_);
+        pendingSeekTarget_ = target;
+        pendingSeekExact_ = exact;
+        seekPending_ = true;
+        if (!seekInFlight_) {
+            DispatchSeekLocked();
+        }
+    }
     ended_ = false;
+    eofReached_ = false;
     framePending_ = true;
-    PostMessageW(notifyWindow_, frameMessage_, 0, 0);
+    PostMessageW(notifyWindow_, frameMessage_,
+                 static_cast<WPARAM>(requestId_.load()), 0);
 }
 
 void MpvVideoEngine::ChangeVolume(double delta) {
     if (mpv_ == nullptr) {
         return;
     }
-    double volume = 100.0;
-    if (!GetDoubleProperty("volume", volume)) {
-        return;
-    }
-    volume = std::clamp(volume + delta, 0.0, 100.0);
-    api_.set_property(mpv_, "volume", MPV_FORMAT_DOUBLE, &volume);
+    SetVolume(volume_.load() + delta);
 }
 
 void MpvVideoEngine::ToggleMute() {
     if (mpv_ == nullptr) {
         return;
     }
-    bool muted = false;
-    if (!GetFlagProperty("mute", muted)) {
+    SetMuted(!muted_.load());
+}
+
+void MpvVideoEngine::SetVolume(double volume) {
+    if (mpv_ == nullptr || faulted_) {
         return;
     }
-    SetFlagProperty("mute", !muted);
+    const double value = std::clamp(volume, 0.0, 100.0);
+    volume_ = value;
+    char text[32]{};
+    snprintf(text, sizeof(text), "%.2f", value);
+    SendCommand({"set", "volume", text});
 }
 
-double MpvVideoEngine::PositionSeconds() const {
-    double value = 0.0;
-    return GetDoubleProperty("time-pos", value) ? value : 0.0;
+double MpvVideoEngine::Volume() const {
+    return std::clamp(volume_.load(), 0.0, 100.0);
 }
 
-double MpvVideoEngine::DurationSeconds() const {
-    double value = 0.0;
-    return GetDoubleProperty("duration", value) ? value : 0.0;
+bool MpvVideoEngine::Muted() const { return muted_.load(); }
+
+void MpvVideoEngine::SetMuted(bool muted) {
+    if (mpv_ == nullptr || faulted_) {
+        return;
+    }
+    muted_ = muted;
+    SendCommand({"set", "mute", muted ? "yes" : "no"});
 }
+
+double MpvVideoEngine::PositionSeconds() const { return position_.load(); }
+
+double MpvVideoEngine::DurationSeconds() const { return duration_.load(); }
 
 std::wstring MpvVideoEngine::StatusText() const {
     if (mpv_ == nullptr || !active_) {
         return {};
     }
     return FormatTimeText(PositionSeconds(), DurationSeconds());
+}
+
+std::wstring MpvVideoEngine::FormatSecondsText(double seconds) {
+    return FormatSeconds(seconds);
 }
 
 std::wstring MpvVideoEngine::FormatTimeText(double position, double duration) {
@@ -354,13 +575,15 @@ void MpvVideoEngine::RenderUpdateCallback(void* context) {
     }
     bool expected = false;
     if (engine->framePending_.compare_exchange_strong(expected, true)) {
-        PostMessageW(engine->notifyWindow_, engine->frameMessage_, 0, 0);
+        PostMessageW(engine->notifyWindow_, engine->frameMessage_,
+                     static_cast<WPARAM>(engine->requestId_.load()), 0);
     }
 }
 
 void MpvVideoEngine::EventLoop(std::stop_token stopToken) {
     while (!stopToken.stop_requested()) {
-        mpv_event* event = api_.wait_event(mpv_, 0.2);
+        mpv_event* event = api_.wait_event(mpv_, 0.05);
+        CheckCommandTimeout();
         if (event == nullptr) {
             continue;
         }
@@ -369,96 +592,361 @@ void MpvVideoEngine::EventLoop(std::stop_token stopToken) {
                 break;
             case MPV_EVENT_SHUTDOWN:
                 return;
-            case MPV_EVENT_START_FILE: {
-                const auto* startFile = static_cast<const mpv_event_start_file*>(event->data);
-                if (startFile != nullptr) {
-                    currentEntryId_ = startFile->playlist_entry_id;
+            case MPV_EVENT_COMMAND_REPLY:
+                HandleCommandReply(event->reply_userdata, event->error);
+                break;
+            case MPV_EVENT_PROPERTY_CHANGE: {
+                const auto* property = static_cast<const mpv_event_property*>(event->data);
+                if (property != nullptr) {
+                    HandlePropertyChange(*property);
                 }
                 break;
             }
-            case MPV_EVENT_FILE_LOADED:
-                paused_ = false;
-                PostEvent(MPV_EVENT_FILE_LOADED);
+            case MPV_EVENT_START_FILE: {
+                const auto* startFile = static_cast<const mpv_event_start_file*>(event->data);
+                bool knownLoad = false;
+                bool isCurrent = false;
+                bool issueLoad = false;
+                bool issueStartPaused = false;
+                std::string issuePath;
+                VideoRequestId issueRequestId = kInvalidVideoRequestId;
+                {
+                    std::lock_guard<std::mutex> lock(loadMutex_);
+                    if (loadAwaitingStart_) {
+                        knownLoad = true;
+                        loadAwaitingStart_ = false;
+                        const bool cancelled = loadCancelled_;
+                        loadCancelled_ = false;
+                        startedPath_ = issuedPath_;
+                        startedRequestId_ = issuedRequestId_;
+                        if (startFile != nullptr) {
+                            // 记录最近启动的条目，迟到的 END_FILE 靠它识别归属。
+                            currentEntryId_ = startFile->playlist_entry_id;
+                        }
+                        if (active_ && !desiredPath_.empty()) {
+                            if (!cancelled && startedPath_ == desiredPath_) {
+                                isCurrent = true;
+                            } else {
+                                // 启动的是被取代或已取消的旧请求，立即发起最新请求。
+                                issuedPath_ = desiredPath_;
+                                issuedRequestId_ = desiredRequestId_;
+                                issuedStartPaused_ = desiredStartPaused_;
+                                loadAwaitingStart_ = true;
+                                loadCancelled_ = false;
+                                issuePath = issuedPath_;
+                                issueRequestId = issuedRequestId_;
+                                issueStartPaused = issuedStartPaused_;
+                                issueLoad = true;
+                            }
+                        }
+                    }
+                }
+                if (issueLoad) {
+                    fileStarted_ = false;
+                    loadDeadlineMs_ = NowMs() + 2000;
+                    loadWatchdogRequestId_ = issueRequestId;
+                    SendLoadCommands(issuePath, issueRequestId, issueStartPaused);
+                }
+                if (!knownLoad || !isCurrent) {
+                    break;
+                }
+                // 新文件尚未到达 EOF，清掉旧文件遗留的结束态。
+                fileStarted_ = true;
+                loadDeadlineMs_ = 0;
+                loadWatchdogRequestId_ = kInvalidVideoRequestId;
+                eofReached_ = false;
+                eofNotified_ = false;
+                ended_ = false;
                 break;
+            }
+            case MPV_EVENT_FILE_LOADED: {
+                bool isCurrent = false;
+                VideoRequestId loadedRequestId = kInvalidVideoRequestId;
+                {
+                    std::lock_guard<std::mutex> lock(loadMutex_);
+                    isCurrent = active_ && !desiredPath_.empty() &&
+                                !loadAwaitingStart_ && startedPath_ == desiredPath_;
+                    loadedRequestId = startedRequestId_;
+                }
+                if (!isCurrent) {
+                    break;
+                }
+                loadDeadlineMs_ = 0;
+                loadWatchdogRequestId_ = kInvalidVideoRequestId;
+                // pause 状态由本地命令维护，事件线程不做同步属性查询。
+                PostEvent(MPV_EVENT_FILE_LOADED, loadedRequestId);
+                break;
+            }
             case MPV_EVENT_END_FILE: {
                 const auto* endFile = static_cast<const mpv_event_end_file*>(event->data);
-                const int64_t currentEntry = currentEntryId_.load();
-                // 迟到的旧文件事件不能覆盖或终止刚切换的新文件。
-                if (endFile == nullptr || currentEntry < 0 ||
-                    endFile->playlist_entry_id != currentEntry) {
+                if (endFile == nullptr) {
                     break;
+                }
+                const int64_t entry = endFile->playlist_entry_id;
+                const int64_t currentEntry = currentEntryId_.load();
+                const bool isStartedFile = currentEntry >= 0 && entry == currentEntry;
+                bool process = false;
+                bool issueLoad = false;
+                bool issueStartPaused = false;
+                std::string issuePath;
+                VideoRequestId issueRequestId = kInvalidVideoRequestId;
+                VideoRequestId endedRequestId = kInvalidVideoRequestId;
+                {
+                    std::lock_guard<std::mutex> lock(loadMutex_);
+                    endedRequestId = startedRequestId_;
+                    if (isStartedFile) {
+                        // 只有最近启动且仍是最新目标的文件结束才上报界面。
+                        process = active_ && !desiredPath_.empty() &&
+                                  !loadAwaitingStart_ && startedPath_ == desiredPath_;
+                    } else if (loadAwaitingStart_) {
+                        // 尚未 START_FILE 的加载结束（失败或被替换）。
+                        loadAwaitingStart_ = false;
+                        const bool cancelled = loadCancelled_;
+                        loadCancelled_ = false;
+                        if (active_ && !desiredPath_.empty()) {
+                            if (!cancelled && desiredPath_ == issuedPath_) {
+                                process = true;
+                                endedRequestId = issuedRequestId_;
+                            } else {
+                                issuedPath_ = desiredPath_;
+                                issuedRequestId_ = desiredRequestId_;
+                                issuedStartPaused_ = desiredStartPaused_;
+                                loadAwaitingStart_ = true;
+                                loadCancelled_ = false;
+                                issuePath = issuedPath_;
+                                issueRequestId = issuedRequestId_;
+                                issueStartPaused = issuedStartPaused_;
+                                issueLoad = true;
+                            }
+                        }
+                    }
+                }
+                if (issueLoad) {
+                    fileStarted_ = false;
+                    loadDeadlineMs_ = NowMs() + 2000;
+                    loadWatchdogRequestId_ = issueRequestId;
+                    SendLoadCommands(issuePath, issueRequestId, issueStartPaused);
+                }
+                if (!process) {
+                    break;
+                }
+                // stop 的 END_FILE 才是播放核心真正卸载完成的信号；用它签发释放票据。
+                uint64_t releaseToken = 0;
+                {
+                    std::lock_guard<std::mutex> lock(releaseMutex_);
+                    if (releaseToken_ != 0) {
+                        releaseToken = releaseToken_;
+                        releaseToken_ = 0;
+                    }
+                }
+                if (releaseToken != 0) {
+                    PostEvent(kVideoReleasedEvent, kInvalidVideoRequestId, releaseToken, 0);
                 }
                 if (endFile->reason == MPV_END_FILE_REASON_ERROR) {
                     loadErrorCode_ = endFile->error;
                     loadFailed_ = true;
-                    paused_ = true;
                     ended_ = false;
-                    PostEvent(kVideoLoadErrorEvent);
+                    PostEvent(kVideoLoadErrorEvent, endedRequestId);
                     break;
                 }
                 const bool eof = endFile->reason == MPV_END_FILE_REASON_EOF;
-                paused_ = true;
                 ended_ = eof;
                 // stop/loadfile 也会产生 END_FILE，不能把它们误报成播放结束。
                 if (eof && !eofNotified_.exchange(true)) {
-                    PostEvent(MPV_EVENT_END_FILE);
+                    PostEvent(MPV_EVENT_END_FILE, endedRequestId);
                 }
                 break;
             }
             case MPV_EVENT_VIDEO_RECONFIG:
-            case MPV_EVENT_PLAYBACK_RESTART:
-                PostEvent(event->event_id);
+            case MPV_EVENT_PLAYBACK_RESTART: {
+                VideoRequestId requestId = kInvalidVideoRequestId;
+                {
+                    std::lock_guard<std::mutex> lock(loadMutex_);
+                    requestId = startedRequestId_;
+                }
+                PostEvent(event->event_id, requestId);
                 break;
+            }
             default:
                 break;
         }
-
-        // keep-open 下部分文件不会产生 END_FILE，用 eof-reached 属性补齐一次性通知。
-        bool eofNow = false;
-        if (active_ && GetFlagProperty("eof-reached", eofNow)) {
-            if (eofNow) {
-                if (!eofNotified_.exchange(true)) {
-                    paused_ = true;
-                    ended_ = true;
-                    PostEvent(MPV_EVENT_END_FILE);
-                }
-            } else {
-                eofNotified_ = false;
-                ended_ = false;
-            }
-        }
     }
 }
 
-void MpvVideoEngine::PostEvent(int eventId) const {
-    PostMessageW(notifyWindow_, eventMessage_, static_cast<WPARAM>(eventId), 0);
+void MpvVideoEngine::PostEvent(int eventId, VideoRequestId requestId,
+                               uint64_t releaseToken, int errorCode) const {
+    auto* packet = new VideoEngineEvent{requestId, eventId, errorCode, releaseToken};
+    if (PostMessageW(notifyWindow_, eventMessage_, 0,
+                     reinterpret_cast<LPARAM>(packet)) == FALSE) {
+        delete packet;
+    }
 }
 
-bool MpvVideoEngine::GetDoubleProperty(const char* name, double& value) const {
-    if (mpv_ == nullptr) {
-        return false;
-    }
-    return api_.get_property(mpv_, name, MPV_FORMAT_DOUBLE, &value) >= 0;
-}
-
-bool MpvVideoEngine::GetFlagProperty(const char* name, bool& value) const {
-    if (mpv_ == nullptr) {
-        return false;
-    }
-    int flag = 0;
-    if (api_.get_property(mpv_, name, MPV_FORMAT_FLAG, &flag) < 0) {
-        return false;
-    }
-    value = flag != 0;
-    return true;
-}
-
-void MpvVideoEngine::SetFlagProperty(const char* name, bool value) {
+void MpvVideoEngine::SendCommand(std::vector<std::string> args) {
     if (mpv_ == nullptr) {
         return;
     }
-    int flag = value ? 1 : 0;
-    api_.set_property(mpv_, name, MPV_FORMAT_FLAG, &flag);
+    std::vector<const char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string& arg : args) {
+        argv.push_back(arg.c_str());
+    }
+    argv.push_back(nullptr);
+    const uint64_t token = nextCommandId_.fetch_add(1, std::memory_order_relaxed);
+    api_.command_async(mpv_, token, argv.data());
+}
+
+void MpvVideoEngine::SendLoadCommands(const std::string& path, VideoRequestId requestId,
+                                      bool startPaused) {
+    (void)requestId;
+    SendCommand({"loadfile", path, "replace"});
+    // 不等待 FILE_LOADED 再设置暂停；两条命令按提交顺序由 mpv 核心执行。
+    SendCommand({"set", "pause", startPaused ? "yes" : "no"});
+}
+
+void MpvVideoEngine::DispatchSeekLocked() {
+    if (!seekPending_ || mpv_ == nullptr || faulted_) {
+        return;
+    }
+    char value[32]{};
+    snprintf(value, sizeof(value), "%.3f", pendingSeekTarget_);
+    const char* argv[] = {
+        "seek", value,
+        pendingSeekExact_ ? "absolute+exact" : "absolute+keyframes",
+        nullptr,
+    };
+    seekCommandId_ = nextCommandId_.fetch_add(1, std::memory_order_relaxed);
+    if (api_.command_async(mpv_, seekCommandId_, argv) >= 0) {
+        seekInFlight_ = true;
+        seekPending_ = false;
+        seekDeadlineMs_ = NowMs() + 5000;
+    } else {
+        seekInFlight_ = false;
+        seekPending_ = false;
+        seekDeadlineMs_ = 0;
+    }
+}
+
+void MpvVideoEngine::ClearSeekStateLocked() {
+    seekInFlight_ = false;
+    seekPending_ = false;
+    seekCommandId_ = 0;
+    seekDeadlineMs_ = 0;
+}
+
+void MpvVideoEngine::HandleCommandReply(uint64_t replyUserdata, int errorCode) {
+    (void)errorCode;
+    std::lock_guard<std::mutex> lock(seekMutex_);
+    if (!seekInFlight_ || replyUserdata != seekCommandId_) {
+        return;
+    }
+    seekInFlight_ = false;
+    seekCommandId_ = 0;
+    seekDeadlineMs_ = 0;
+    DispatchSeekLocked();
+}
+
+void MpvVideoEngine::CheckCommandTimeout() {
+    bool seekTimedOut = false;
+    {
+        std::lock_guard<std::mutex> lock(seekMutex_);
+        if (seekInFlight_ && seekDeadlineMs_ != 0 && NowMs() >= seekDeadlineMs_) {
+            // seek 超时只丢弃该次命令，播放核心可能仍在处理；不得终止当前播放。
+            seekInFlight_ = false;
+            seekCommandId_ = 0;
+            seekDeadlineMs_ = 0;
+            DispatchSeekLocked();
+            seekTimedOut = true;
+        }
+    }
+    if (seekTimedOut) {
+        PerfLogEvent("command_timeout_nonfatal", 1.0);
+    }
+
+    const uint64_t loadDeadline = loadDeadlineMs_.load(std::memory_order_relaxed);
+    if (loadDeadline == 0 || NowMs() < loadDeadline) {
+        return;
+    }
+    loadDeadlineMs_ = 0;
+    const VideoRequestId timedOutRequestId =
+        loadWatchdogRequestId_.exchange(kInvalidVideoRequestId, std::memory_order_relaxed);
+    faulted_ = true;
+    active_ = false;
+    fileStarted_ = false;
+    renderedFrame_ = false;
+    {
+        std::lock_guard<std::mutex> seekLock(seekMutex_);
+        ClearSeekStateLocked();
+    }
+    {
+        std::lock_guard<std::mutex> loadLock(loadMutex_);
+        desiredPath_.clear();
+        desiredRequestId_ = kInvalidVideoRequestId;
+        startedRequestId_ = kInvalidVideoRequestId;
+        loadAwaitingStart_ = false;
+        loadCancelled_ = false;
+    }
+    PostEvent(kVideoCommandTimeoutEvent, timedOutRequestId);
+    uint64_t releaseToken = 0;
+    {
+        std::lock_guard<std::mutex> lock(releaseMutex_);
+        releaseToken = releaseToken_;
+        releaseToken_ = 0;
+    }
+    if (releaseToken != 0) {
+        PostEvent(kVideoReleasedEvent, kInvalidVideoRequestId, releaseToken, 1);
+    }
+}
+
+void MpvVideoEngine::HandlePropertyChange(const mpv_event_property& property) {
+    if (property.name == nullptr || property.data == nullptr) {
+        return;
+    }
+    const std::string name = property.name;
+    if (name == "time-pos") {
+        if (property.format == MPV_FORMAT_DOUBLE) {
+            position_ = *static_cast<const double*>(property.data);
+        }
+    } else if (name == "duration") {
+        if (property.format == MPV_FORMAT_DOUBLE) {
+            duration_ = *static_cast<const double*>(property.data);
+        }
+    } else if (name == "width") {
+        if (property.format == MPV_FORMAT_INT64) {
+            videoWidth_ = static_cast<int>(*static_cast<const int64_t*>(property.data));
+        }
+    } else if (name == "height") {
+        if (property.format == MPV_FORMAT_INT64) {
+            videoHeight_ = static_cast<int>(*static_cast<const int64_t*>(property.data));
+        }
+    } else if (name == "video-params/rotate") {
+        if (property.format == MPV_FORMAT_INT64) {
+            videoRotation_ = static_cast<int>(*static_cast<const int64_t*>(property.data));
+        }
+    } else if (name == "eof-reached") {
+        if (property.format == MPV_FORMAT_FLAG) {
+            const bool eof = *static_cast<const int*>(property.data) != 0;
+            eofReached_ = eof;
+            if (!eof) {
+                eofNotified_ = false;
+                ended_ = false;
+                return;
+            }
+            bool isCurrent = false;
+            VideoRequestId eofRequestId = kInvalidVideoRequestId;
+            {
+                std::lock_guard<std::mutex> lock(loadMutex_);
+                isCurrent = active_ && !desiredPath_.empty() &&
+                            !loadAwaitingStart_ && startedPath_ == desiredPath_;
+                eofRequestId = startedRequestId_;
+            }
+            // 与 END_FILE 共用去重标记，keep-open 场景只补发一次通知。
+            if (isCurrent && currentEntryId_ >= 0 && !eofNotified_.exchange(true)) {
+                ended_ = true;
+                PostEvent(MPV_EVENT_END_FILE, eofRequestId);
+            }
+        }
+    }
 }
 
 }  // namespace mediapeek

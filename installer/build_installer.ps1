@@ -12,7 +12,11 @@ if (-not $OutputDir) {
 }
 
 $required = @('MediaPeek.exe', 'libmpv-2.dll', 'libmpv-NOTICE.txt',
-              'libmpv-LICENSE-LGPL-2.1.txt', 'jpeg-turbo-LICENSE.md', 'jpeg-turbo-README.ijg')
+              'libmpv-LICENSE-LGPL-2.1.txt', 'jpeg-turbo-LICENSE.md', 'jpeg-turbo-README.ijg',
+              'avcodec-63.dll', 'avfilter-12.dll', 'avformat-63.dll', 'avutil-61.dll',
+              'libwinpthread-1.dll', 'swresample-7.dll', 'swscale-10.dll',
+              'ffmpeg-LICENSE-LGPL-2.1.txt', 'ffmpeg-NOTICE.txt',
+              'ffmpeg-LICENSE-zlib.txt', 'ffmpeg-LICENSE-winpthreads.txt')
 foreach ($name in $required) {
     $path = Join-Path $sourceDir $name
     if (-not (Test-Path $path)) {

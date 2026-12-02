@@ -2,15 +2,12 @@
 
 #include <algorithm>
 
+#include "ui/ui_theme.h"
+
 namespace mediapeek {
 namespace {
 
-constexpr float kDockWidth = 48.0f;
-constexpr float kDockGap = 8.0f;
-constexpr float kButtonSize = 36.0f;
-constexpr float kButtonGap = 4.0f;
-constexpr float kDockPadding = 6.0f;
-constexpr float kDockRightMargin = 8.0f;
+constexpr float kConfirmGap = 8.0f;
 
 const float kRatioWidths[6] = {40.0f, 44.0f, 36.0f, 40.0f, 40.0f, 48.0f};
 constexpr float kRatioGap = 4.0f;
@@ -26,8 +23,8 @@ D2D1_RECT_F MakeRect(float left, float top, float right, float bottom) {
 
 float DockHeight(int itemCount) {
     const int gapCount = itemCount > 1 ? itemCount - 1 : 0;
-    return kDockPadding * 2.0f + kButtonSize * static_cast<float>(itemCount) +
-           kButtonGap * static_cast<float>(gapCount);
+    return kDockPaddingDip * 2.0f + kDockButtonSizeDip * static_cast<float>(itemCount) +
+           kDockButtonGapDip * static_cast<float>(gapCount);
 }
 
 }  // namespace
@@ -37,16 +34,14 @@ bool PointInRect(const D2D1_RECT_F& rect, float x, float y) {
 }
 
 EditOverlayLayout ComputeEditOverlayLayout(float contentWidth, float contentHeight, float topBar,
-                                           float dpiScale, bool saving, bool cropping,
-                                           bool videoMode) {
+                                           float dpiScale, bool saving, bool cropping) {
     EditOverlayLayout layout;
-    layout.videoMode = videoMode;
     (void)cropping;
     const float scale = std::max(1.0f, dpiScale);
     layout.content = MakeRect(0.0f, topBar, std::max(0.0f, contentWidth),
                               std::max(0.0f, contentHeight));
-    const float dockLeft = std::max(0.0f, contentWidth - kDockWidth * scale -
-                                               kDockRightMargin * scale);
+    const float dockLeft = std::max(
+        0.0f, contentWidth - kDockWidthDip * scale - kDockRightMarginDip * scale);
     const float areaTop = topBar;
     const float areaHeight = std::max(0.0f, contentHeight - topBar);
 
@@ -54,7 +49,7 @@ EditOverlayLayout ComputeEditOverlayLayout(float contentWidth, float contentHeig
         const float height = 116.0f * scale;
         const float top = areaTop + std::max(12.0f * scale, (areaHeight - height) * 0.5f);
         layout.saveBar =
-            MakeRect(dockLeft, top, dockLeft + kDockWidth * scale, top + height);
+            MakeRect(dockLeft, top, dockLeft + kDockWidthDip * scale, top + height);
         layout.saveCancel = MakeRect(layout.saveBar.left + 6.0f * scale,
                                      layout.saveBar.bottom - 42.0f * scale,
                                      layout.saveBar.right - 6.0f * scale,
@@ -65,18 +60,19 @@ EditOverlayLayout ComputeEditOverlayLayout(float contentWidth, float contentHeig
     const int itemCount = 5;
     const float totalHeight = DockHeight(itemCount) * scale;
     const float dockTop =
-        areaTop + std::max(12.0f * scale, (areaHeight - totalHeight) * 0.5f);
-    layout.toolbar = MakeRect(dockLeft, dockTop, dockLeft + kDockWidth * scale,
+        areaTop + std::max(kDockMinTopDip * scale, (areaHeight - totalHeight) * 0.5f);
+    layout.toolbar = MakeRect(dockLeft, dockTop, dockLeft + kDockWidthDip * scale,
                               dockTop + totalHeight);
-    float cursor = layout.toolbar.top + kDockPadding * scale;
+    float cursor = layout.toolbar.top + kDockPaddingDip * scale;
     for (int index = 0; index < itemCount; ++index) {
         layout.toolbarItems[index] =
-            MakeRect(layout.toolbar.left + kDockPadding * scale, cursor,
-                     layout.toolbar.left + kDockPadding * scale + kButtonSize * scale,
-                     cursor + kButtonSize * scale);
-        cursor += kButtonSize * scale;
+            MakeRect(layout.toolbar.left + kDockPaddingDip * scale, cursor,
+                     layout.toolbar.left + kDockPaddingDip * scale +
+                         kDockButtonSizeDip * scale,
+                     cursor + kDockButtonSizeDip * scale);
+        cursor += kDockButtonSizeDip * scale;
         if (index < itemCount - 1) {
-            cursor += kButtonGap * scale;
+            cursor += kDockButtonGapDip * scale;
         }
     }
 
@@ -148,7 +144,7 @@ EditOverlayLayout ComputeEditOverlayLayout(float contentWidth, float contentHeig
     const float confirmWidth = 304.0f * scale;
     const float confirmHeight = 118.0f * scale;
     const D2D1_RECT_F& save = layout.toolbarItems[2];
-    float confirmLeft = layout.toolbar.left - kDockGap * scale - confirmWidth;
+    float confirmLeft = layout.toolbar.left - kConfirmGap * scale - confirmWidth;
     confirmLeft = std::max(8.0f * scale, confirmLeft);
     const float confirmTop = std::clamp(
         (save.top + save.bottom) * 0.5f - confirmHeight * 0.5f,
@@ -179,23 +175,6 @@ EditOverlayHit HitTestEditOverlay(const EditOverlayLayout& layout, EditPopup pop
             hit.insideToolbar = true;
             if (PointInRect(layout.saveCancel, x, y)) {
                 hit.action = EditAction::CancelSave;
-            }
-        }
-        return hit;
-    }
-
-    if (layout.videoMode) {
-        if (PointInRect(layout.toolbar, x, y)) {
-            hit.insideToolbar = true;
-            const EditAction actions[5] = {
-                EditAction::ToggleCrop, EditAction::TrimVideo, EditAction::Save,
-                EditAction::SaveAs,     EditAction::Delete,
-            };
-            for (int index = 0; index < 5; ++index) {
-                if (PointInRect(layout.toolbarItems[index], x, y)) {
-                    hit.action = actions[index];
-                    return hit;
-                }
             }
         }
         return hit;

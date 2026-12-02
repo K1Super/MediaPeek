@@ -1,6 +1,7 @@
 #include "render/d3d_context.h"
 
 #include <d2d1helper.h>
+#include <dxgi1_3.h>
 
 #include <algorithm>
 #include <cmath>
@@ -86,11 +87,12 @@ bool D3DContext::CreateDeviceAndSwapChain(HWND hwnd, uint32_t width, uint32_t he
     description.Stereo = FALSE;
     description.SampleDesc.Count = 1;
     description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    description.BufferCount = 2;
+    // 三缓冲 + 可等待对象：UI 线程不再用 Present(1) 阻塞输入。
+    description.BufferCount = 3;
     description.Scaling = DXGI_SCALING_STRETCH;
     description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    description.Flags = 0;
+    description.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
     hr = factory->CreateSwapChainForHwnd(device_.Get(), hwnd, &description, nullptr, nullptr,
                                          &swapChain_);
@@ -98,7 +100,27 @@ bool D3DContext::CreateDeviceAndSwapChain(HWND hwnd, uint32_t width, uint32_t he
         return false;
     }
     factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    Microsoft::WRL::ComPtr<IDXGISwapChain2> swapChain2;
+    if (SUCCEEDED(swapChain_.As(&swapChain2))) {
+        swapChain2->SetMaximumFrameLatency(1);
+    }
+    AcquireFrameLatencyWaitable();
     return true;
+}
+
+void D3DContext::AcquireFrameLatencyWaitable() {
+    ReleaseFrameLatencyWaitable();
+    Microsoft::WRL::ComPtr<IDXGISwapChain2> swapChain2;
+    if (swapChain_ && SUCCEEDED(swapChain_.As(&swapChain2))) {
+        frameLatencyWaitable_ = swapChain2->GetFrameLatencyWaitableObject();
+    }
+}
+
+void D3DContext::ReleaseFrameLatencyWaitable() {
+    if (frameLatencyWaitable_ != nullptr) {
+        CloseHandle(frameLatencyWaitable_);
+        frameLatencyWaitable_ = nullptr;
+    }
 }
 
 bool D3DContext::CreateD2DResources() {
@@ -160,14 +182,20 @@ bool D3DContext::Resize(uint32_t width, uint32_t height) {
         return true;
     }
     ReleaseTargetBitmap();
-    HRESULT hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    ReleaseFrameLatencyWaitable();
+    HRESULT hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN,
+                                           DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
     if (FAILED(hr)) {
         deviceLost_ = true;
         return false;
     }
     width_ = width;
     height_ = height;
-    return CreateTargetBitmap();
+    if (!CreateTargetBitmap()) {
+        return false;
+    }
+    AcquireFrameLatencyWaitable();
+    return true;
 }
 
 bool D3DContext::BeginFrame() {
@@ -204,6 +232,33 @@ bool D3DContext::EndFrame() {
     return SUCCEEDED(presentResult);
 }
 
+PresentResult D3DContext::EndFrameNoWait() {
+    if (!d2dContext_ || !swapChain_) {
+        return PresentResult::Failed;
+    }
+    const HRESULT drawResult = d2dContext_->EndDraw();
+    if (drawResult == D2DERR_RECREATE_TARGET) {
+        ReleaseTargetBitmap();
+    } else if (FAILED(drawResult)) {
+        deviceLost_ = true;
+        return PresentResult::DeviceLost;
+    }
+
+    // 调用方已等待 frame latency waitable；此处不再让 UI 线程等待 vsync。
+    const HRESULT presentResult = swapChain_->Present(0, 0);
+    if (presentResult == DXGI_STATUS_OCCLUDED) {
+        return PresentResult::Occluded;
+    }
+    if (presentResult == DXGI_ERROR_WAS_STILL_DRAWING) {
+        return PresentResult::StillDrawing;
+    }
+    if (presentResult == DXGI_ERROR_DEVICE_REMOVED || presentResult == DXGI_ERROR_DEVICE_RESET) {
+        deviceLost_ = true;
+        return PresentResult::DeviceLost;
+    }
+    return SUCCEEDED(presentResult) ? PresentResult::Presented : PresentResult::Failed;
+}
+
 void D3DContext::DrawImage(const ImageBitmap& image, const D2D1_MATRIX_3X2_F& transform,
                            D2D1_INTERPOLATION_MODE interpolation) {
     if (!d2dContext_ || !image.bitmap) {
@@ -216,6 +271,43 @@ void D3DContext::DrawImage(const ImageBitmap& image, const D2D1_MATRIX_3X2_F& tr
                     static_cast<float>(image.height)),
         interpolation, D2D1_COMPOSITE_MODE_SOURCE_OVER);
     d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+void D3DContext::DrawImageRegion(const ImageBitmap& image, const D2D1_RECT_F& destination,
+                                 const D2D1_RECT_F& source,
+                                 D2D1_INTERPOLATION_MODE interpolation) {
+    if (!d2dContext_ || !image.bitmap) {
+        return;
+    }
+    const float sourceWidth = source.right - source.left;
+    const float sourceHeight = source.bottom - source.top;
+    const float destinationWidth = destination.right - destination.left;
+    const float destinationHeight = destination.bottom - destination.top;
+    if (sourceWidth <= 0.0f || sourceHeight <= 0.0f || destinationWidth <= 0.0f ||
+        destinationHeight <= 0.0f) {
+        return;
+    }
+    const float scale =
+        std::min(destinationWidth / sourceWidth, destinationHeight / sourceHeight);
+    const float centerX = (destination.left + destination.right) * 0.5f;
+    const float centerY = (destination.top + destination.bottom) * 0.5f;
+    const float sourceCenterX = (source.left + source.right) * 0.5f;
+    const float sourceCenterY = (source.top + source.bottom) * 0.5f;
+    const D2D1_MATRIX_3X2_F transform =
+        D2D1::Matrix3x2F::Scale(scale, scale) *
+        D2D1::Matrix3x2F::Translation(centerX - sourceCenterX * scale,
+                                      centerY - sourceCenterY * scale);
+    // 先按目标矩形裁剪，再绘制整幅图像并施加缩放/平移。
+    // 不使用 DrawImage 的 imageRectangle：其裁剪与变换的组合在不同 D2D 版本上
+    // 可能出现偏移，导致裁剪预览整体左移。
+    d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
+    d2dContext_->PushAxisAlignedClip(destination, D2D1_ANTIALIAS_MODE_ALIASED);
+    d2dContext_->SetTransform(transform);
+    const D2D1_POINT_2F targetOffset = D2D1::Point2F(0.0f, 0.0f);
+    d2dContext_->DrawImage(image.bitmap.Get(), &targetOffset, nullptr, interpolation,
+                           D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
+    d2dContext_->PopAxisAlignedClip();
 }
 
 std::unique_ptr<ImageBitmap> D3DContext::CreateImageBitmap(const ImageData& data,
@@ -332,6 +424,7 @@ void D3DContext::ResetContextState() {
 }
 
 void D3DContext::DiscardDevice() {
+    ReleaseFrameLatencyWaitable();
     ReleaseTargetBitmap();
     d2dContext_.Reset();
     d2dDevice_.Reset();

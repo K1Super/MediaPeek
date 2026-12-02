@@ -1,0 +1,7 @@
+component=FFmpeg
+version=9.1
+license=LGPL-2.1-or-later
+source=https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+build=Windows x64 shared libraries built with MSYS2 MinGW-w64 GCC 16.2.0
+configuration=--disable-everything --enable-shared --disable-static --disable-programs --disable-doc --disable-avdevice --disable-network --disable-debug --disable-autodetect --enable-small --enable-w32threads --enable-mediafoundation --enable-demuxer=mov,matroska --enable-muxer=mp4 --enable-decoder=h264,aac,mp3,opus,vorbis,ac3,pcm_s16le --enable-encoder=h264_mf,aac --enable-parser=h264,aac,mpegaudio,opus,vorbis,ac3 --enable-bsf=aac_adtstoasc --enable-filter=crop,transpose,format,scale,aresample,hflip,vflip --enable-protocol=file --enable-zlib --disable-gpl --disable-nonfree
+notes=The application loads these libraries dynamically from its own directory. No GPL components are included. zlib 1.4 is linked statically into libavformat and is covered by LICENSE-zlib.txt. libwinpthread-1.dll is distributed from the MSYS2 MinGW-w64 runtime and is covered by LICENSE-winpthreads.txt. Exact DLL hashes are recorded in MANIFEST.txt.

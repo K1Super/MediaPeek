@@ -7,6 +7,7 @@
 #include "render/ui_renderer.h"
 #include "ui/video_presenter.h"
 #include "ui/window_text.h"
+#include "video/playback/presentation_clock.h"
 
 namespace mediapeek {
 namespace {
@@ -24,6 +25,7 @@ void MainWindow::Render() {
     if (!servicesReady_ || hwnd_ == nullptr) {
         return;
     }
+    UpdateVideoBarAnimation();
     uint32_t width = 0;
     uint32_t height = 0;
     ClientSize(hwnd_, width, height);
@@ -33,8 +35,12 @@ void MainWindow::Render() {
 
     VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
     const bool videoActive = video != nullptr && video->Active();
+    const bool videoSession = mediaSession_ && mediaSession_->CurrentIsVideo();
+    const float videoBottomInset =
+        videoEditController_ ? videoEditController_->CropReservedPixels() : 0.0f;
     if (videoActive) {
-        video->PrepareFrame(width, height, static_cast<uint32_t>(TopBarHeight()));
+        video->PrepareFrame(width, height, static_cast<uint32_t>(TopBarHeight()),
+                            static_cast<uint32_t>(videoBottomInset));
     }
 
     if (!renderer_.BeginFrame()) {
@@ -44,8 +50,9 @@ void MainWindow::Render() {
 
     const bool preview = editController_ && editController_->HasPreview();
     if (videoActive) {
-        video->Draw(renderer_, TopBarHeight());
-    } else {
+        video->Draw(renderer_, TopBarHeight(), videoBottomInset,
+                    videoEditController_ ? videoEditController_->PreviewCrop() : nullptr);
+    } else if (!videoSession) {
         viewState_.SetViewport(
             std::max(1.0f, static_cast<float>(width)),
             std::max(1.0f, static_cast<float>(height) - ViewportBottomInset()),
@@ -60,7 +67,13 @@ void MainWindow::Render() {
                                         : D2D1_INTERPOLATION_MODE_LINEAR);
         }
     }
-    if (editController_) {
+    if (videoSession) {
+        if (videoEditController_) {
+            videoEditController_->DrawOverlay(renderer_.d2d_context(),
+                                              static_cast<float>(width),
+                                              static_cast<float>(height), TopBarHeight());
+        }
+    } else if (editController_) {
         editController_->DrawOverlay(renderer_.d2d_context(), static_cast<float>(width),
                                      static_cast<float>(height), TopBarHeight());
     }
@@ -73,7 +86,23 @@ void MainWindow::Render() {
     chrome.maximized = IsZoomed(hwnd_) != FALSE;
     chrome.fullscreen = fullscreen_;
     chrome.hasMedia = mediaSession_ && !mediaSession_->current_path().empty();
-    chrome.videoActive = videoActive;
+    const bool suppressBar =
+        videoEditController_ && videoEditController_->SuppressStandardBar();
+    chrome.videoActive = videoActive && !suppressBar;
+    if (suppressBar) {
+        // 编辑底栏接管底部区域时清空标准栏交互状态，避免退出编辑后残留。
+        volumePopup_ = false;
+        volumeDragging_ = false;
+        videoHover_ = VideoBarHit::None;
+        videoPressed_ = VideoBarHit::None;
+        videoHint_.SetTarget(-1);
+        if (videoBarShown_ || videoBarOpacity_ > 0.0f) {
+            videoBarShown_ = false;
+            videoBarAnimating_ = false;
+            videoBarOpacity_ = 0.0f;
+            KillTimer(hwnd_, kVideoBarIdleTimerId);
+        }
+    }
     chrome.title = chrome.hasMedia ? GetFileName(mediaSession_->current_path()) : L"MediaPeek";
     const bool editOverlayBusy =
         editController_ && (editController_->cropping() || editController_->saving());
@@ -86,18 +115,65 @@ void MainWindow::Render() {
     chrome.bottomInset = VideoBarHeight();
     chrome.hovered = chrome_.hovered();
     chrome.pressed = chrome_.pressed();
+    chrome.videoHover = videoHover_;
+    chrome.videoPressed = videoPressed_;
+    chrome.volumePopup = volumePopup_;
+    chrome.videoBarOpacity = videoBarOpacity_;
+    chrome.videoHintVisible = videoHint_.Visible();
     if (videoActive) {
         const VideoPresenter::PlaybackState playback = video->GetPlaybackState();
         chrome.paused = playback.paused;
         chrome.position = playback.position;
         chrome.duration = playback.duration;
-        chrome.timeText = playback.timeText;
+        chrome.positionText = playback.positionText;
+        chrome.durationText = playback.durationText;
+        chrome.volume = video->Volume();
+        chrome.muted = video->Muted();
+        chrome.repeat = video->RepeatEnabled();
     }
     uiRenderer_.DrawChrome(chrome);
 
-    if (!renderer_.EndFrame()) {
+    const bool useVideoPresent =
+        videoActive && presentationClock_ && presentationClock_->running();
+    if (useVideoPresent) {
+        const PresentResult result = renderer_.EndFrameNoWait();
+        if (result == PresentResult::Presented) {
+            if (pausePresentPending_) {
+                PerfRecordSample("pause_input_to_present_ms", pausePresentStopwatch_.ElapsedMs());
+                pausePresentPending_ = false;
+            }
+            if (seekPresentPending_) {
+                PerfRecordSample("seek_input_to_present_ms", seekPresentStopwatch_.ElapsedMs());
+                seekPresentPending_ = false;
+            }
+            if (!firstPresentLogged_) {
+                firstPresentLogged_ = true;
+                PerfLogEvent("first_present", lifecycleStopwatch_.ElapsedMs());
+            }
+            if (videoActive) {
+                video->ReportSwap();
+            }
+        } else if (result == PresentResult::StillDrawing) {
+            presentationClock_->RequestPresent(1000);
+        } else if (result == PresentResult::Occluded) {
+            // 窗口被遮挡时停止时钟；激活/恢复可见后再重新武装。
+            presentationClock_->Stop();
+        } else if (result == PresentResult::DeviceLost) {
+            HandleDeviceLost();
+        } else {
+            SetStatus(L"画面呈现失败", true);
+        }
+    } else if (!renderer_.EndFrame()) {
         HandleDeviceLost();
     } else {
+        if (pausePresentPending_) {
+            PerfRecordSample("pause_input_to_present_ms", pausePresentStopwatch_.ElapsedMs());
+            pausePresentPending_ = false;
+        }
+        if (seekPresentPending_) {
+            PerfRecordSample("seek_input_to_present_ms", seekPresentStopwatch_.ElapsedMs());
+            seekPresentPending_ = false;
+        }
         if (!firstPresentLogged_) {
             firstPresentLogged_ = true;
             PerfLogEvent("first_present", lifecycleStopwatch_.ElapsedMs());
@@ -106,6 +182,8 @@ void MainWindow::Render() {
             video->ReportSwap();
         }
     }
+    // 动画未结束时链接下一帧，形成与呈现节拍同步的连续动画。
+    RequestVideoBarAnimationFrame();
 }
 
 std::wstring MainWindow::IndexText() const {
@@ -126,6 +204,9 @@ void MainWindow::HandleDeviceLost() {
         return;
     }
     SetStatus(L"图形设备已重置，正在恢复", true);
+    if (presentationClock_) {
+        presentationClock_->Stop();
+    }
     uint32_t width = 0;
     uint32_t height = 0;
     ClientSize(hwnd_, width, height);
@@ -146,8 +227,17 @@ void MainWindow::HandleDeviceLost() {
     if (editController_) {
         editController_->Reinitialize(renderer_.d2d_context());
     }
+    if (videoEditController_) {
+        videoEditController_->Reinitialize(renderer_.d2d_context());
+    }
     if (mediaSession_) {
         mediaSession_->ReloadAfterDeviceReset();
+    }
+    if (videoEditController_) {
+        videoEditController_->OnVideoRestored();
+    }
+    if (presentationClock_ && mediaSession_ && mediaSession_->VideoActive()) {
+        presentationClock_->Start(renderer_.frame_latency_waitable());
     }
     RequestRender();
 }

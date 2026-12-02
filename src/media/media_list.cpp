@@ -126,6 +126,28 @@ std::optional<std::wstring> MediaList::Previous() {
     return items_[index].path;
 }
 
+std::optional<std::wstring> MediaList::PeekNext() const {
+    if (loading_ || items_.empty() || current_ >= items_.size()) {
+        return std::nullopt;
+    }
+    const size_t index = FindNextVisible(current_ + 1);
+    if (index >= items_.size()) {
+        return std::nullopt;
+    }
+    return items_[index].path;
+}
+
+std::optional<std::wstring> MediaList::PeekPrevious() const {
+    if (loading_ || items_.empty()) {
+        return std::nullopt;
+    }
+    const size_t index = FindPreviousVisible(current_);
+    if (index >= items_.size()) {
+        return std::nullopt;
+    }
+    return items_[index].path;
+}
+
 std::optional<PendingDeleteInfo> MediaList::MarkCurrentPendingDelete() {
     const MediaItem* current = CurrentItem();
     if (current == nullptr) {

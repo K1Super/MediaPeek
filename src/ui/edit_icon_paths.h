@@ -36,6 +36,8 @@ extern const IconPathData kRotateCwIcon;
 extern const IconPathData kRotateFreeIcon;
 extern const IconPathData kFlipHorizontalIcon;
 extern const IconPathData kFlipVerticalIcon;
+extern const IconPathData kVolumeOnIcon;
+extern const IconPathData kVolumeOffIcon;
 
 }  // namespace edit_icons
 }  // namespace mediapeek

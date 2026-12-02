@@ -32,16 +32,20 @@ void DrawSaveAsGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float
                      ID2D1Brush* brush);
 void DrawDeleteGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
                      ID2D1Brush* brush);
+void DrawVolumeGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
+                     ID2D1Brush* brush, bool muted);
 void DrawCloseGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
                     ID2D1Brush* brush);
 
 const wchar_t* ToolbarLabel(int index);
 const wchar_t* CropToolLabel(int index);
 int ActionToIndex(EditAction action);
+enum class TooltipPlacement { Leading, Above };
 void DrawTooltip(ID2D1DeviceContext* context, const D2D1_RECT_F& content,
                  const D2D1_RECT_F& anchor, const wchar_t* text, float scale,
                  ID2D1Brush* surface, ID2D1Brush* border, ID2D1Brush* textBrush,
-                 IDWriteTextFormat* format);
+                 IDWriteTextFormat* format,
+                 TooltipPlacement placement = TooltipPlacement::Leading);
 
 }  // namespace edit_icons
 }  // namespace mediapeek

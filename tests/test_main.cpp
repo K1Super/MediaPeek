@@ -22,11 +22,17 @@
 #include "platform/file_commit.h"
 #include "platform/path_utils.h"
 #include "ui/edit_overlay_layout.h"
+#include "ui/video_edit/video_edit_layout.h"
 #include "ui/ui_theme.h"
+#include "ui/view_state.h"
 #include "ui/video_input.h"
 #include "ui/video_layout.h"
-#include "ui/view_state.h"
 #include "ui/window_text.h"
+#include "video/edit/video_edit_state.h"
+#include "video/export/video_export_plan.h"
+#include "video/playback/playback_render_gate.h"
+#include "video/playback/video_command_timeout.h"
+#include "video/playback/video_switch_gate.h"
 
 namespace {
 
@@ -478,45 +484,168 @@ void TestMediaListPendingAcrossRescan() {
 }
 
 void TestVideoSeekRatio() {
+    using mediapeek::ComputeVideoBarLayout;
     using mediapeek::ComputeVideoSeekRatio;
-    const uint32_t width = 1000;
+    using mediapeek::ComputeVideoVolumeRatio;
+    const float width = 1000.0f;
+    const float height = 800.0f;
     const float dpi = 1.0f;
-    const float left = mediapeek::kVideoSeekLeftDip;
-    const float right = static_cast<float>(width) - mediapeek::kVideoSeekRightPaddingDip;
-    Expect(std::abs(ComputeVideoSeekRatio(left, width, dpi) - 0.0) < 0.0001,
+    const mediapeek::VideoBarLayout layout =
+        ComputeVideoBarLayout(width, height, dpi, true);
+    Expect(layout.seek.right > layout.seek.left, "video seek rect valid");
+    Expect(layout.startTime.left < layout.seek.left, "video start time left of seek");
+    Expect(layout.endTime.right > layout.seek.right, "video end time right of seek");
+    const float left = layout.seek.left;
+    const float right = layout.seek.right;
+    Expect(std::abs(ComputeVideoSeekRatio(layout, left) - 0.0) < 0.0001,
            "video seek ratio left");
-    Expect(std::abs(ComputeVideoSeekRatio((left + right) * 0.5f, width, dpi) - 0.5) < 0.001,
+    Expect(std::abs(ComputeVideoSeekRatio(layout, (left + right) * 0.5f) - 0.5) < 0.001,
            "video seek ratio middle");
-    Expect(std::abs(ComputeVideoSeekRatio(right, width, dpi) - 1.0) < 0.0001,
+    Expect(std::abs(ComputeVideoSeekRatio(layout, right) - 1.0) < 0.0001,
            "video seek ratio right");
-    Expect(std::abs(ComputeVideoSeekRatio(0.0f, width, dpi) - 0.0) < 0.0001,
+    Expect(std::abs(ComputeVideoSeekRatio(layout, 0.0f) - 0.0) < 0.0001,
            "video seek ratio clamped low");
-    Expect(std::abs(ComputeVideoSeekRatio(2000.0f, width, dpi) - 1.0) < 0.0001,
+    Expect(std::abs(ComputeVideoSeekRatio(layout, 2000.0f) - 1.0) < 0.0001,
            "video seek ratio clamped high");
-    Expect(std::abs(ComputeVideoSeekRatio(500.0f, 200, dpi)) < 0.0001,
+    const mediapeek::VideoBarLayout narrow = ComputeVideoBarLayout(300.0f, height, dpi, false);
+    Expect(narrow.seek.right > narrow.seek.left, "video seek rect narrow");
+    Expect(std::abs(ComputeVideoSeekRatio(narrow,
+                                          (narrow.seek.left + narrow.seek.right) * 0.5f) -
+                    0.5) < 0.001,
            "video seek ratio narrow width");
+    const float trackTop = layout.volumeTrack.top;
+    const float trackBottom = layout.volumeTrack.bottom;
+    Expect(trackBottom > trackTop, "video volume track valid");
+    Expect(layout.volumePopup.bottom < layout.volume.top &&
+               layout.volume.top - layout.volumePopup.bottom <= 8.5f,
+           "video volume popup anchors near volume icon");
+    Expect(std::abs(ComputeVideoVolumeRatio(layout, trackBottom) - 0.0) < 0.0001,
+           "video volume ratio bottom");
+    Expect(std::abs(ComputeVideoVolumeRatio(layout, (trackTop + trackBottom) * 0.5f) -
+                    0.5) < 0.001,
+           "video volume ratio middle");
+    Expect(std::abs(ComputeVideoVolumeRatio(layout, trackTop) - 1.0) < 0.0001,
+           "video volume ratio top");
+    const float slide = mediapeek::VideoBarSlideOffset(0.5f, 1.0f);
+    Expect(std::abs(slide - mediapeek::kVideoBarHeightDip * 0.5f) < 0.0001f,
+           "video bar slide offset half");
+    mediapeek::VideoBarLayout shifted = layout;
+    mediapeek::TranslateVideoBarLayout(shifted, slide);
+    Expect(std::abs((shifted.panel.top - layout.panel.top) - slide) < 0.0001f &&
+               std::abs((shifted.volume.top - layout.volume.top) - slide) < 0.0001f,
+           "video bar layout translated downward");
+}
+
+void TestVideoSwitchGate() {
+    using mediapeek::PlaybackRenderGate;
+    using mediapeek::VideoCommandTimeoutIsFatal;
+    using mediapeek::VideoCommandTimeoutMs;
+    using mediapeek::VideoSwitchGate;
+    VideoSwitchGate gate;
+    gate.BeginRequest(1, L"C:\\a.mp4");
+    Expect(gate.Switching(), "gate switching after request");
+    Expect(gate.Accepts(1), "gate accepts current request");
+    Expect(!gate.Accepts(2), "gate rejects stale request");
+    gate.ClearDisplayed();
+    Expect(gate.Switching(), "gate switching without displayed frame");
+    gate.MarkFirstFrame();
+    Expect(!gate.Switching(), "gate settles after first frame");
+    Expect(gate.displayed_path() == L"C:\\a.mp4", "gate displayed path");
+    gate.BeginRequest(2, L"C:\\b.mp4");
+    Expect(gate.Switching(), "gate switching to next path");
+    Expect(gate.displayed_path() == L"C:\\a.mp4", "gate keeps placeholder path");
+    gate.BeginResume(2, L"C:\\b.mp4");
+    Expect(gate.Switching(), "gate switching while resuming same path");
+    gate.MarkFirstFrame();
+    Expect(!gate.Switching(), "gate settles after resume first frame");
+    gate.Reset();
+    Expect(!gate.Switching(), "gate reset idle");
+    Expect(!gate.Accepts(2), "gate reset rejects old request");
+
+    Expect(VideoCommandTimeoutMs("loadfile") == 2000, "loadfile timeout");
+    Expect(VideoCommandTimeoutMs("stop") == 2000, "stop timeout");
+    Expect(VideoCommandTimeoutMs("set") == 500, "set timeout");
+    Expect(VideoCommandTimeoutMs("seek") == 5000, "seek timeout");
+    Expect(VideoCommandTimeoutMs("") == 500, "empty timeout");
+    Expect(VideoCommandTimeoutIsFatal("loadfile"), "loadfile timeout fatal");
+    Expect(VideoCommandTimeoutIsFatal("stop"), "stop timeout fatal");
+    Expect(!VideoCommandTimeoutIsFatal("seek"), "seek timeout nonfatal");
+    Expect(!VideoCommandTimeoutIsFatal("set"), "set timeout nonfatal");
+
+    PlaybackRenderGate renderGate;
+    Expect(renderGate.ShouldPullFrames(false), "playing pulls frames");
+    renderGate.SetIntentPaused(true);
+    Expect(!renderGate.ShouldPullFrames(false), "paused stops pulling frames");
+    Expect(renderGate.ShouldPullFrames(true), "paused still allows first frame");
+    renderGate.SetIntentPaused(false);
+    Expect(renderGate.ShouldPullFrames(false), "resume pulls frames");
+    renderGate.SetIntentPaused(true);
+    renderGate.Reset();
+    Expect(!renderGate.intent_paused(), "render gate reset");
 }
 
 void TestVideoBarHitTest() {
+    using mediapeek::ComputeVideoBarLayout;
     using mediapeek::HitTestVideoBar;
     using mediapeek::IsOverVideoContent;
     using mediapeek::VideoBarHit;
     constexpr uint32_t width = 1000;
     constexpr uint32_t height = 800;
     constexpr float dpi = 1.0f;
-    Expect(HitTestVideoBar(20, 780, width, height, dpi) == VideoBarHit::PlayButton,
+    const auto centerX = [](const D2D1_RECT_F& rect) {
+        return static_cast<int>((rect.left + rect.right) * 0.5f);
+    };
+    const auto centerY = [](const D2D1_RECT_F& rect) {
+        return static_cast<int>((rect.top + rect.bottom) * 0.5f);
+    };
+    const mediapeek::VideoBarLayout layout = ComputeVideoBarLayout(width, height, dpi, false);
+    Expect(HitTestVideoBar(centerX(layout.play), centerY(layout.play), width, height, dpi) ==
+               VideoBarHit::PlayButton,
            "video hit play button");
-    Expect(HitTestVideoBar(120, 780, width, height, dpi) == VideoBarHit::None,
-           "video hit time zone");
-    Expect(HitTestVideoBar(400, 780, width, height, dpi) == VideoBarHit::SeekBar,
+    Expect(HitTestVideoBar(centerX(layout.previous), centerY(layout.previous), width, height,
+                           dpi) == VideoBarHit::Previous,
+           "video hit previous button");
+    Expect(HitTestVideoBar(centerX(layout.next), centerY(layout.next), width, height, dpi) ==
+               VideoBarHit::Next,
+           "video hit next button");
+    Expect(HitTestVideoBar(centerX(layout.repeat), centerY(layout.repeat), width, height,
+                           dpi) == VideoBarHit::Repeat,
+           "video hit repeat button");
+    Expect(HitTestVideoBar(centerX(layout.volume), centerY(layout.volume), width, height,
+                           dpi) == VideoBarHit::Volume,
+           "video hit volume button");
+    Expect(HitTestVideoBar(centerX(layout.seek), centerY(layout.seek), width, height, dpi) ==
+               VideoBarHit::SeekBar,
            "video hit seek bar");
-    Expect(HitTestVideoBar(400, 700, width, height, dpi) == VideoBarHit::None,
+    Expect(HitTestVideoBar(centerX(layout.startTime), centerY(layout.startTime), width, height,
+                           dpi) == VideoBarHit::None,
+           "video hit start time zone");
+    Expect(HitTestVideoBar(centerX(layout.endTime), centerY(layout.endTime), width, height,
+                           dpi) == VideoBarHit::None,
+           "video hit end time zone");
+    Expect(HitTestVideoBar(static_cast<int>(layout.panel.left) - 4, centerY(layout.play),
+                           width, height, dpi) == VideoBarHit::None,
+           "video hit outside bar");
+    Expect(HitTestVideoBar(centerX(layout.volume),
+                           static_cast<int>(layout.panel.top) - 4, width, height, dpi) ==
+               VideoBarHit::None,
            "video hit content area");
-    Expect(HitTestVideoBar(990, 780, width, height, dpi) == VideoBarHit::None,
-           "video hit bar padding");
-    Expect(IsOverVideoContent(700, height, dpi), "video content area");
-    Expect(!IsOverVideoContent(780, height, dpi), "video bar area");
-    Expect(HitTestVideoBar(40, 780, width, height, 2.0f) == VideoBarHit::PlayButton,
+    const mediapeek::VideoBarLayout popupLayout = ComputeVideoBarLayout(width, height, dpi, true);
+    Expect(HitTestVideoBar(centerX(popupLayout.volumeTrack),
+                           centerY(popupLayout.volumeTrack), width, height, dpi, true) ==
+               VideoBarHit::VolumeSlider,
+           "video volume popup slider");
+    Expect(HitTestVideoBar(centerX(popupLayout.volumeTrack),
+                           centerY(popupLayout.volumeTrack), width, height, dpi, false) ==
+               VideoBarHit::None,
+           "video volume popup hidden");
+    Expect(IsOverVideoContent(static_cast<int>(layout.panel.top) - 10, height, dpi),
+           "video content area");
+    Expect(!IsOverVideoContent(static_cast<int>(layout.panel.bottom), height, dpi),
+           "video bar area");
+    const mediapeek::VideoBarLayout layout2x = ComputeVideoBarLayout(width, height, 2.0f, false);
+    Expect(HitTestVideoBar(centerX(layout2x.play), centerY(layout2x.play), width, height,
+                           2.0f) == VideoBarHit::PlayButton,
            "video hit play button at 2x dpi");
 }
 
@@ -607,6 +736,14 @@ void TestCropGeometry() {
     ExpectNear(degenerate.left, 10.0f, 0.001f, "crop scale degenerate");
 }
 
+void TestD2DMatrixOrder() {
+    const D2D1_MATRIX_3X2_F scaleThenTranslate =
+        D2D1::Matrix3x2F::Scale(2.0f, 2.0f) * D2D1::Matrix3x2F::Translation(10.0f, 0.0f);
+    const float x = 1.0f * scaleThenTranslate._11 + 0.0f * scaleThenTranslate._21 +
+                    scaleThenTranslate._31;
+    ExpectNear(x, 12.0f, 0.001f, "d2d matrix order");
+}
+
 void TestEditOverlayLayout() {
     using namespace mediapeek;
     const EditOverlayLayout layout =
@@ -645,27 +782,61 @@ void TestEditOverlayLayout() {
     Expect(angleHit.insidePopup, "angle track inside popup");
     Expect(angleHit.action == EditAction::None, "angle track has no click action");
 
-    const EditOverlayLayout video =
-        ComputeEditOverlayLayout(1280.0f, 720.0f, 56.0f, 1.0f, false, false, true);
-    Expect(video.videoMode, "video dock mode");
-    ExpectNear(video.toolbar.bottom - video.toolbar.top, 208.0f, 0.001f, "video dock height");
-    const D2D1_RECT_F& trimRect = video.toolbarItems[1];
-    const EditOverlayHit trimHit =
-        HitTestEditOverlay(video, EditPopup::None, false,
-                           (trimRect.left + trimRect.right) * 0.5f,
-                           (trimRect.top + trimRect.bottom) * 0.5f);
-    Expect(trimHit.insideToolbar && trimHit.action == EditAction::TrimVideo,
-           "video dock trim hit");
-    const D2D1_RECT_F& deleteRect = video.toolbarItems[4];
-    const EditOverlayHit videoHit =
-        HitTestEditOverlay(video, EditPopup::None, false,
-                           (deleteRect.left + deleteRect.right) * 0.5f,
-                           (deleteRect.top + deleteRect.bottom) * 0.5f);
-    Expect(videoHit.insideToolbar && videoHit.action == EditAction::Delete,
+    const VideoEditLayout video = ComputeVideoEditLayout(1280.0f, 720.0f, 56.0f, 1.0f);
+    ExpectNear(video.dock.bottom - video.dock.top, 208.0f, 0.001f, "video dock height");
+    const D2D1_RECT_F& editRect = video.dockItems[0];
+    Expect(HitTestVideoDock(video, (editRect.left + editRect.right) * 0.5f,
+                            (editRect.top + editRect.bottom) * 0.5f) ==
+               VideoDockAction::Edit,
+           "video dock edit hit");
+    const D2D1_RECT_F& resetRect = video.dockItems[1];
+    Expect(HitTestVideoDock(video, (resetRect.left + resetRect.right) * 0.5f,
+                            (resetRect.top + resetRect.bottom) * 0.5f) ==
+               VideoDockAction::Reset,
+           "video dock reset hit");
+    const D2D1_RECT_F& deleteRect = video.dockItems[4];
+    Expect(HitTestVideoDock(video, (deleteRect.left + deleteRect.right) * 0.5f,
+                            (deleteRect.top + deleteRect.bottom) * 0.5f) ==
+               VideoDockAction::Delete,
            "video dock delete hit");
-    const EditOverlayHit videoOutside =
-        HitTestEditOverlay(video, EditPopup::None, false, 100.0f, 100.0f);
-    Expect(!videoOutside.insideToolbar, "video dock outside ignored");
+    Expect(HitTestVideoDock(video, 100.0f, 100.0f) == VideoDockAction::None,
+           "video dock outside ignored");
+
+    const VideoCropLayout cropBar = ComputeVideoCropLayout(1280.0f, 720.0f, 1.0f);
+    ExpectNear(VideoCropReservedPixels(1.0f), 60.0f, 0.001f, "video crop reserved");
+    Expect(cropBar.bar.left >= 8.0f && cropBar.bar.right <= 1280.0f,
+           "video crop bar within window");
+    Expect(cropBar.ratios[5].right < cropBar.lengthChip.left,
+           "video crop ratios before length");
+    Expect(cropBar.lengthChip.right < cropBar.readout.left,
+           "video crop length before readout");
+    Expect(cropBar.ratios[5].right < cropBar.cancel.left, "video crop ratios before cancel");
+    Expect(cropBar.cancel.right < cropBar.apply.left, "video crop cancel before apply");
+    const VideoTrimLayout trimBar = ComputeVideoTrimLayout(1280.0f, 720.0f, 1.0f);
+    ExpectNear(trimBar.bar.bottom - trimBar.bar.top, 64.0f, 0.001f, "video trim bar height");
+    Expect(trimBar.track.left > trimBar.readout.right, "video trim track after readout");
+    Expect(trimBar.track.right < trimBar.cropTool.left, "video trim track before crop tool");
+    Expect(trimBar.cropTool.right < trimBar.cancel.left, "video trim crop tool before cancel");
+    Expect(trimBar.cancel.right < trimBar.apply.left, "video trim cancel before apply");
+
+    const D2D1_RECT_F landscape =
+        ComputeVideoContentRect(1000.0f, 600.0f, 56.0f, 0.0f, 1920, 1080);
+    ExpectNear(landscape.left, 16.4444f, 0.01f, "content rect landscape left");
+    ExpectNear(landscape.right - landscape.left, 967.1111f, 0.01f,
+               "content rect landscape width");
+    ExpectNear(landscape.bottom - landscape.top, 544.0f, 0.001f,
+               "content rect landscape height");
+    const D2D1_RECT_F portrait =
+        ComputeVideoContentRect(1000.0f, 600.0f, 0.0f, 0.0f, 1080, 1920);
+    ExpectNear(portrait.right - portrait.left, 337.5f, 0.001f,
+               "content rect portrait width");
+    ExpectNear(portrait.bottom - portrait.top, 600.0f, 0.001f,
+               "content rect portrait height");
+    const D2D1_RECT_F cropped =
+        ComputeVideoContentRect(1000.0f, 600.0f, 56.0f, 60.0f, 1920, 1080);
+    ExpectNear(cropped.bottom, 600.0f - 60.0f, 0.001f, "content rect bottom inset");
+    ExpectNear((cropped.left + cropped.right) * 0.5f, 500.0f, 0.001f,
+               "content rect centered");
 }
 
 void TestChromeLayout() {
@@ -1216,6 +1387,129 @@ void TestSaveAsOutputContainer() {
     DeleteFileW(outputPath.c_str());
 }
 
+void TestVideoEditStateGeometry() {
+    using namespace mediapeek;
+    const PixelCrop full =
+        SnapCropToEvenPixels(VideoCropRect{0.0f, 0.0f, 1.0f, 1.0f}, 1921, 1081);
+    Expect(full.x == 0 && full.y == 0 && full.width == 1920 && full.height == 1080,
+           "video full crop even");
+
+    const PixelCrop interior =
+        SnapCropToEvenPixels(VideoCropRect{0.1f, 0.1f, 0.5f, 0.5f}, 1000, 800);
+    Expect(interior.x == 100 && interior.y == 80, "video interior crop origin");
+    Expect(interior.width == 400 && interior.height == 320, "video interior crop size");
+
+    const PixelCrop tiny =
+        SnapCropToEvenPixels(VideoCropRect{0.9f, 0.9f, 0.91f, 0.91f}, 100, 100);
+    Expect(tiny.width >= 16 && tiny.height >= 16, "video crop minimum size");
+    Expect(tiny.x + tiny.width <= 100 && tiny.y + tiny.height <= 100,
+           "video crop stays inside");
+
+    VideoEditState state;
+    state.hasTrim = true;
+    state.trimIn = 1.0;
+    state.trimOut = 5.0;
+    const VideoEditGeometry geometry =
+        ComputeVideoEditGeometry(state, 1920, 1080, 10.0, 30.0);
+    Expect(geometry.outputWidth == 1920 && geometry.outputHeight == 1080,
+           "video trim output size");
+    ExpectNear(static_cast<float>(geometry.outputDuration), 4.0f, 0.001f,
+               "video trim output duration");
+
+    std::wstring error;
+    Expect(ValidateTrimRange(1.0, 5.0, 10.0, 30.0, error), "video trim range valid");
+    Expect(!ValidateTrimRange(5.0, 5.0, 10.0, 30.0, error), "video trim zero length");
+    Expect(!ValidateTrimRange(0.0, 0.05, 10.0, 30.0, error), "video trim too short");
+    Expect(!ValidateTrimRange(0.0, 11.0, 10.0, 30.0, error), "video trim beyond duration");
+    Expect(!ValidateTrimRange(-0.5, 5.0, 10.0, 30.0, error), "video trim negative in");
+
+    VideoEditState identity;
+    Expect(VideoEditStateIsIdentity(identity, 10.0), "video edit identity");
+    identity.hasTrim = true;
+    identity.trimIn = 0.0;
+    identity.trimOut = 10.0;
+    Expect(VideoEditStateIsIdentity(identity, 10.0), "video trim full identity");
+    identity.trimOut = 9.0;
+    Expect(!VideoEditStateIsIdentity(identity, 10.0), "video trim non identity");
+}
+
+void TestVideoExportPlan() {
+    using namespace mediapeek;
+    const std::wstring sourcePath = TestPath(L"video-plan-source.mp4");
+    const std::wstring targetPath = TestPath(L"video-plan-target.mp4");
+    const auto writeFixture = [](const std::wstring& path) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        const char data[4] = {0, 0, 0, 0};
+        DWORD written = 0;
+        const BOOL ok = WriteFile(file, data, sizeof(data), &written, nullptr);
+        CloseHandle(file);
+        return ok != FALSE && written == sizeof(data);
+    };
+    Expect(writeFixture(sourcePath) && writeFixture(targetPath),
+           "create video plan fixtures");
+
+    VideoProbeInfo probe;
+    probe.readable = true;
+    probe.editable = true;
+    probe.duration = 10.0;
+    probe.displayWidth = 1920;
+    probe.displayHeight = 1080;
+    probe.averageFrameRate = 30.0;
+    probe.videoStreams = 1;
+    probe.audioStreams = 1;
+    probe.audioChannels = 2;
+    probe.videoCodec = "h264";
+    probe.audioCodec = "aac";
+    probe.sourceVideoBitrate = 8'000'000;
+
+    VideoEditState state;
+    state.hasTrim = true;
+    state.trimIn = 1.0;
+    state.trimOut = 5.0;
+
+    bool same = false;
+    std::wstring error;
+    Expect(SameFileIdentity(sourcePath, sourcePath, same, error) && same,
+           "video same identity");
+    Expect(SameFileIdentity(sourcePath, targetPath, same, error) && !same,
+           "video different identity");
+    Expect(EnsureOverwriteSupported(sourcePath, error), "video overwrite supported");
+
+    SetFileAttributesW(sourcePath.c_str(), FILE_ATTRIBUTE_READONLY);
+    Expect(!EnsureOverwriteSupported(sourcePath, error), "video overwrite readonly rejected");
+    SetFileAttributesW(sourcePath.c_str(), FILE_ATTRIBUTE_NORMAL);
+
+    Expect(EnsureDiskSpace(g_testDirectory, 0, error), "video disk space zero");
+    Expect(!EnsureDiskSpace(g_testDirectory, 1ull << 60, error),
+           "video disk space insufficient");
+    Expect(EstimateVideoExportBytes(probe, state) > 0, "video export estimate positive");
+
+    VideoExportRequest request;
+    Expect(BuildVideoExportRequest(sourcePath, targetPath, probe, state, request, error),
+           "video build request");
+    Expect(!request.overwrite && request.sourcePath == sourcePath &&
+               request.targetPath == targetPath,
+           "video build request fields");
+    Expect(BuildVideoExportRequest(sourcePath, sourcePath, probe, state, request, error) &&
+               request.overwrite,
+           "video build overwrite request");
+
+    const VideoEditState identityState;
+    Expect(!BuildVideoExportRequest(sourcePath, targetPath, probe, identityState, request,
+                                    error),
+           "video reject identity");
+    probe.editable = false;
+    Expect(!BuildVideoExportRequest(sourcePath, targetPath, probe, state, request, error),
+           "video reject non editable");
+
+    DeleteFileW(sourcePath.c_str());
+    DeleteFileW(targetPath.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1233,6 +1527,7 @@ int main() {
     TestMediaListRollback();
     TestMediaListPendingAcrossRescan();
     TestVideoSeekRatio();
+    TestVideoSwitchGate();
     TestVideoBarHitTest();
     TestChromeLayout();
     TestWindowText();
@@ -1240,6 +1535,7 @@ int main() {
     TestViewStateZoomAnchor();
     TestViewStateRotation();
     TestCropGeometry();
+    TestD2DMatrixOrder();
     TestEditOverlayLayout();
     TestEditGeometry();
     TestDihedralComposition();
@@ -1252,6 +1548,8 @@ int main() {
     TestWicTransform();
     TestJpegReencodeColors();
     TestFileCommit();
+    TestVideoEditStateGeometry();
+    TestVideoExportPlan();
 
     if (SUCCEEDED(comResult)) {
         CoUninitialize();

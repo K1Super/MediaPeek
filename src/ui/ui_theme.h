@@ -24,6 +24,14 @@ constexpr float kGlassBorderStrongAlpha = 0.20f;
 constexpr float kGlassPanelRadiusDip = 12.0f;
 constexpr float kGlassChipRadiusDip = 8.0f;
 
+// 右侧竖向导航栏布局常量：照片编辑与视频编辑共用同一几何骨架。
+constexpr float kDockWidthDip = 48.0f;
+constexpr float kDockButtonSizeDip = 36.0f;
+constexpr float kDockButtonGapDip = 4.0f;
+constexpr float kDockPaddingDip = 6.0f;
+constexpr float kDockRightMarginDip = 8.0f;
+constexpr float kDockMinTopDip = 12.0f;
+
 enum class ChromeButton {
     None,
     Minimize,
