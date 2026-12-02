@@ -121,7 +121,6 @@ bool MainWindow::Create(HINSTANCE instance, const std::wstring& initialPath) {
 
     servicesReady_ = true;
     presentationClock_ = std::make_unique<PresentationClock>(hwnd_, WM_APP_PRESENT);
-    presentationClock_->Start(renderer_.frame_latency_waitable());
     mediaSession_->SetFrameCallback([this](int64_t delayUs) {
         if (presentationClock_) {
             presentationClock_->RequestPresent(delayUs);
@@ -131,13 +130,24 @@ bool MainWindow::Create(HINSTANCE instance, const std::wstring& initialPath) {
     mediaSession_->PrepareVideoStandby();
 
     DragAcceptFiles(hwnd_, TRUE);
+    initialPath_ = initialPath;
+    return true;
+}
+
+void MainWindow::Show() {
+    if (hwnd_ == nullptr) {
+        return;
+    }
     ShowWindow(hwnd_, SW_SHOW);
     UpdateWindow(hwnd_);
-    PerfLogEvent("window_visible", lifecycleStopwatch_.ElapsedMs());
-    if (!initialPath.empty()) {
-        OpenPath(initialPath);
+    // 呈现时钟在窗口可见后启动，避免隐藏阶段产生无效呈现请求。
+    if (presentationClock_) {
+        presentationClock_->Start(renderer_.frame_latency_waitable());
     }
-    return true;
+    PerfLogEvent("window_visible", lifecycleStopwatch_.ElapsedMs());
+    if (!initialPath_.empty()) {
+        OpenPath(initialPath_);
+    }
 }
 
 LRESULT CALLBACK MainWindow::WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {

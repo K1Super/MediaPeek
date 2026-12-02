@@ -4,11 +4,13 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
-#include <cwchar>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "platform/path_utils.h"
+#include "shell/association_registry_win32.h"
 
 namespace mediapeek {
 namespace {
@@ -28,65 +30,63 @@ std::wstring ExecutablePath() {
     }
 }
 
-void SetKeyValue(const std::wstring& subKey, const wchar_t* name, const wchar_t* value) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, subKey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr,
-                        &key, nullptr) != ERROR_SUCCESS) {
-        return;
+// 以长路径形式作为注册基准，避免短路径或大小写差异导致每次启动都判定为漂移。
+std::wstring CanonicalExecutablePath() {
+    const std::wstring raw = ExecutablePath();
+    if (raw.empty()) {
+        return raw;
     }
-    const DWORD bytes =
-        value == nullptr ? 0 : static_cast<DWORD>((wcslen(value) + 1) * sizeof(wchar_t));
-    RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value), bytes);
-    RegCloseKey(key);
+    std::vector<wchar_t> buffer(MAX_PATH);
+    for (;;) {
+        const DWORD length = GetLongPathNameW(raw.c_str(), buffer.data(),
+                                              static_cast<DWORD>(buffer.size()));
+        if (length == 0) {
+            return raw;
+        }
+        if (length < buffer.size()) {
+            return std::wstring(buffer.data(), length);
+        }
+        buffer.resize(static_cast<size_t>(length) + 1);
+    }
 }
 
-void RegisterSupportedTypes(const std::wstring& applicationsKey) {
-    const std::wstring supportedKey = applicationsKey + L"\\SupportedTypes";
-    for (const std::wstring_view extension : ImageExtensions()) {
-        const std::wstring name(extension.substr(1));
-        SetKeyValue(supportedKey, name.c_str(), L"");
+std::vector<std::wstring> ToVector(std::span<const std::wstring_view> values) {
+    std::vector<std::wstring> result;
+    result.reserve(values.size());
+    for (const std::wstring_view value : values) {
+        result.emplace_back(value);
     }
-    for (const std::wstring_view extension : VideoExtensions()) {
-        const std::wstring name(extension.substr(1));
-        SetKeyValue(supportedKey, name.c_str(), L"");
-    }
+    return result;
+}
+
+bool ExecutableExists(const std::wstring& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 }  // namespace
 
-void RefreshMediaAssociations() {
-    // 旧版本把应用图标注册为媒体文件类型图标，并写入默认应用能力；先清理这些遗留项。
-    // UserChoice 属于 Windows 默认应用设置，不在此处修改。
-    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\MediaPeek.Image");
-    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\MediaPeek.Video");
-    RegDeleteTreeW(HKEY_CURRENT_USER,
-                   L"Software\\Classes\\Applications\\MediaPeek.exe\\DefaultIcon");
-    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\MediaPeek");
-    RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\RegisteredApplications", L"MediaPeek");
-
-    for (const std::wstring_view extension : ImageExtensions()) {
-        const std::wstring key =
-            L"Software\\Classes\\" + std::wstring(extension) + L"\\OpenWithProgids";
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, key.c_str(), L"MediaPeek.Image");
-    }
-    for (const std::wstring_view extension : VideoExtensions()) {
-        const std::wstring key =
-            L"Software\\Classes\\" + std::wstring(extension) + L"\\OpenWithProgids";
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, key.c_str(), L"MediaPeek.Video");
-    }
-
-    // 仅注册 Applications 入口，让 MediaPeek 出现在“打开方式”中；
-    // 不写 DefaultIcon 与 Capabilities，因此不会覆盖文件自身缩略图。
-    const std::wstring executable = ExecutablePath();
+AssociationSyncResult EnsureMediaAssociations() {
+    AssociationSyncResult result;
+    const std::wstring executable = CanonicalExecutablePath();
     if (executable.empty()) {
-        return;
+        result.failures = 1;
+        return result;
     }
-    const std::wstring command = L"\"" + executable + L"\" \"%1\"";
-    const std::wstring applicationsKey = L"Software\\Classes\\Applications\\MediaPeek.exe";
-    SetKeyValue(applicationsKey, L"FriendlyAppName", L"MediaPeek");
-    SetKeyValue(applicationsKey + L"\\shell\\open\\command", nullptr, command.c_str());
-    RegisterSupportedTypes(applicationsKey);
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+
+    AssociationTarget target;
+    target.executablePath = executable;
+    target.applicationName = GetFileName(executable);
+    target.imageExtensions = ToVector(ImageExtensions());
+    target.videoExtensions = ToVector(VideoExtensions());
+
+    Win32AssociationRegistry registry;
+    result = SynchronizeAssociations(target, registry, &ExecutableExists);
+    if (result.notifyRequired) {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, nullptr, nullptr);
+    }
+    return result;
 }
 
 bool RevealInExplorer(const std::wstring& path, std::wstring& error) {

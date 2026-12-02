@@ -10,6 +10,8 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_library(mediapeek_core STATIC
     src/platform/path_utils.cpp
     src/media/media_list.cpp
+    src/shell/association_sync.cpp
+    src/shell/association_registry_win32.cpp
     src/video/playback/playback_render_gate.h
     src/video/playback/presentation_clock.cpp
     src/video/playback/video_switch_gate.cpp
@@ -31,7 +33,7 @@ target_compile_definitions(mediapeek_core PUBLIC
     WINVER=0x0A00
 )
 target_compile_options(mediapeek_core PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8 /EHsc)
-target_link_libraries(mediapeek_core PUBLIC d2d1)
+target_link_libraries(mediapeek_core PUBLIC d2d1 advapi32)
 
 # libjpeg-turbo 明确不允许 add_subdirectory；用 ExternalProject 单独构建静态库。
 include(ExternalProject)
@@ -260,6 +262,7 @@ enable_testing()
 
 add_executable(MediaPeekTests
     tests/test_main.cpp
+    tests/association_tests.cpp
     src/ui/edit_overlay_layout.cpp
 )
 target_include_directories(MediaPeekTests PRIVATE src)

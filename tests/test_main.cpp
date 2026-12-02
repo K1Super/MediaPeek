@@ -1677,6 +1677,8 @@ void TestVideoExportPlan() {
 
 }  // namespace
 
+int RunAssociationTests();
+
 int main() {
     wchar_t tempPath[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tempPath);
@@ -1718,6 +1720,7 @@ int main() {
     TestFileCommit();
     TestVideoEditStateGeometry();
     TestVideoExportPlan();
+    failures += RunAssociationTests();
 
     if (SUCCEEDED(comResult)) {
         CoUninitialize();

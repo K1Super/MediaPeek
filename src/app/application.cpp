@@ -2,12 +2,21 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <utility>
 
 #include "diagnostics/perf_log.h"
 #include "shell/association.h"
 
 namespace mediapeek {
+namespace {
+
+double ElapsedMs(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+        .count();
+}
+
+}  // namespace
 
 int Application::Run(HINSTANCE instance, const std::vector<std::wstring>& arguments) {
     std::wstring initialPath;
@@ -33,9 +42,16 @@ int Application::Run(HINSTANCE instance, const std::vector<std::wstring>& argume
     }
     singleInstance_.StartServer(window_->hwnd());
 
-    // 只有主实例可以改写“打开方式”注册，避免副实例启动时把命令路径改成自身副本。
-    // 放在 StartServer 之后，缩短副实例在本实例启动阶段的连接等待。
-    RefreshMediaAssociations();
+    // 关联维护在窗口可见前完成：即使需要刷新 Shell，也不会落在用户正在使用的画面上。
+    const auto associationStart = std::chrono::steady_clock::now();
+    const AssociationSyncResult association = EnsureMediaAssociations();
+    PerfLogEvent("association_ensure", ElapsedMs(associationStart));
+    PerfLogInteger("association_writes", association.writes);
+    PerfLogInteger("association_deletes", association.deletes);
+    PerfLogInteger("association_failures", association.failures);
+    PerfLogInteger("association_notify", association.notifyRequired ? 1 : 0);
+
+    window_->Show();
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

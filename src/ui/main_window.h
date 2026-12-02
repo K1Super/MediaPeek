@@ -36,6 +36,8 @@ public:
     MainWindow& operator=(const MainWindow&) = delete;
 
     bool Create(HINSTANCE instance, const std::wstring& initialPath);
+    // 创建与显示分离：关联注册等启动期工作在窗口可见前完成，副实例转发通道已先行启动。
+    void Show();
     HWND hwnd() const { return hwnd_; }
 
     void PromptOpenFile();
@@ -129,6 +131,7 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
     bool servicesReady_ = false;
+    std::wstring initialPath_;
 
     D3DContext renderer_;
     UiRenderer uiRenderer_;
