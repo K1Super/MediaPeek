@@ -43,6 +43,12 @@ MainWindow::~MainWindow() {
     if (presentationClock_) {
         presentationClock_->Stop();
     }
+    modalResultHandler_ = nullptr;
+    if (modalDialog_) {
+        modalDialog_->End();
+        modalDialog_->Shutdown();
+        modalDialog_.reset();
+    }
     ShutdownVideoEditController();
     ShutdownEditController();
     imageInput_.reset();
@@ -92,6 +98,10 @@ bool MainWindow::Create(HINSTANCE instance, const std::wstring& initialPath) {
     }
     uiRenderer_.SetDpiScale(dpiScale_);
 
+    modalDialog_ = std::make_unique<ModalDialog>();
+    modalDialogReady_ = modalDialog_->Initialize(renderer_.d2d_context());
+    modalDialog_->SetDpiScale(dpiScale_);
+
     status_.Attach(hwnd_, kStatusTimerId, kStatusDurationMs, [this] { RequestRender(); });
     counter_.Attach(hwnd_, kCounterTimerId, [this] { RequestRender(); });
     videoHint_.Attach(hwnd_, kVideoHintTimerId, [this] { RequestRender(); });
@@ -100,7 +110,10 @@ bool MainWindow::Create(HINSTANCE instance, const std::wstring& initialPath) {
     mediaSession_->Initialize(
         [this](std::wstring text, bool error) { SetStatus(std::move(text), error); },
         [this] { RequestRender(); },
-        [this](MediaSession::Event event) { OnSessionEvent(event); });
+        [this](MediaSession::Event event) { OnSessionEvent(event); },
+        [this](DialogRequest request, std::function<void(int)> onResult) {
+            return ShowModalDialog(std::move(request), std::move(onResult));
+        });
     imageInput_ = std::make_unique<ImageViewportInput>(
         hwnd_, *mediaSession_, viewState_, [this] { RequestRender(); });
     InitializeEditController();
@@ -154,6 +167,18 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (message == WM_SIZE || message == WM_MOUSEWHEEL || message == WM_LBUTTONDOWN ||
             message == WM_MOUSEMOVE || message == WM_LBUTTONUP || message == WM_KEYDOWN ||
             message == WM_SYSKEYDOWN || message == WM_APP_PRESENT) {
+            return 0;
+        }
+    }
+
+    // 模态卡片优先接管输入；产生结果后先消隐再回调，避免调用方在消息处理中被重入。
+    if (modalDialog_ && modalDialog_->active()) {
+        const bool consumed = modalDialog_->HandleMessage(message, wParam, lParam);
+        if (!modalDialog_->active()) {
+            DispatchModalResult();
+            return 0;
+        }
+        if (consumed || message == WM_APP_OPEN_PATH) {
             return 0;
         }
     }
@@ -290,6 +315,9 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             }
             if (videoEditController_) {
                 videoEditController_->SetDpiScale(dpiScale_);
+            }
+            if (modalDialog_) {
+                modalDialog_->SetDpiScale(dpiScale_);
             }
             const auto* suggested = reinterpret_cast<const RECT*>(lParam);
             if (presentationClock_) {
@@ -805,6 +833,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             return TRUE;
         case WM_ENDSESSION:
             if (wParam != FALSE) {
+                modalResultHandler_ = nullptr;
+                if (modalDialog_) {
+                    modalDialog_->End();
+                }
                 if (videoEditController_) {
                     videoEditController_->Shutdown();
                 }
@@ -838,6 +870,32 @@ void MainWindow::PerformChromeAction(ChromeButton button) {
             break;
         case ChromeButton::None:
             break;
+    }
+}
+
+bool MainWindow::ShowModalDialog(DialogRequest request, std::function<void(int)> onResult) {
+    if (!modalDialog_ || !modalDialogReady_ || modalDialog_->active()) {
+        return false;
+    }
+    CloseContextMenu();
+    ClosePropertyPanel();
+    modalDialog_->Begin(hwnd_, request, [this] { RequestRender(); });
+    modalResultHandler_ = std::move(onResult);
+    RequestRender();
+    return true;
+}
+
+void MainWindow::DispatchModalResult() {
+    if (!modalDialog_ || modalDialog_->active()) {
+        return;
+    }
+    const int result = modalDialog_->result();
+    modalDialog_->End();
+    std::function<void(int)> handler = std::move(modalResultHandler_);
+    modalResultHandler_ = nullptr;
+    RequestRender();
+    if (handler) {
+        handler(result);
     }
 }
 

@@ -14,6 +14,7 @@
 #include "media/folder_index.h"
 #include "render/d3d_context.h"
 #include "shell/delete_service.h"
+#include "ui/modal_dialog.h"
 #include "ui/video_presenter.h"
 #include "video/playback/video_request.h"
 
@@ -36,8 +37,9 @@ public:
     using RenderCallback = std::function<void()>;
     using FrameCallback = std::function<void(int64_t delayUs)>;
     using EventCallback = std::function<void(Event)>;
-    // 导航前置守卫：返回 false 时取消打开/切换/删除，用于未保存修改确认。
-    using NavigationGuard = std::function<bool()>;
+    // 导航前置守卫：拿到继续动作，返回 false 表示已阻止或延迟（确认后由接收方执行动作）。
+    using NavigationAction = std::function<void()>;
+    using NavigationGuard = std::function<bool(NavigationAction)>;
 
     MediaSession(HWND notifyWindow, D3DContext& renderer);
     ~MediaSession();
@@ -46,7 +48,7 @@ public:
     MediaSession& operator=(const MediaSession&) = delete;
 
     void Initialize(StatusCallback statusCallback, RenderCallback renderCallback,
-                    EventCallback eventCallback);
+                    EventCallback eventCallback, ShowDialogCallback showDialog);
     void SetFrameCallback(FrameCallback callback) { frameCallback_ = std::move(callback); }
     void PrepareVideoStandby();
     void SetNavigationGuard(NavigationGuard guard) { navigationGuard_ = std::move(guard); }
@@ -91,6 +93,13 @@ private:
     void OnImageReady(std::unique_ptr<ImageLoadResult> result);
     void OnIndexReady(std::unique_ptr<FolderIndex::ScanResult> result);
     void OnDeleteResult(std::unique_ptr<DeleteResult> result);
+    void OpenInternal(const std::wstring& path, bool rescanDirectory);
+    void GoNextInternal();
+    void GoPreviousInternal();
+    void DeleteCurrentInternal(bool permanent);
+    void StartDelete(DeleteMode mode);
+    void RequestPermanentDeleteConfirm();
+    void RollbackPermanentDelete(uint64_t token);
     void RestoreCurrentAfterRollback();
     // 按当前索引位置同步前后两个方向的预载目标；路径未变时复用请求标识。
     void RefreshVideoPreloads();
@@ -122,6 +131,7 @@ private:
     RenderCallback renderCallback_;
     FrameCallback frameCallback_;
     EventCallback eventCallback_;
+    ShowDialogCallback showDialog_;
     std::unordered_map<uint64_t, Stopwatch> deleteStopwatches_;
     NavigationGuard navigationGuard_;
 };

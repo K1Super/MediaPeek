@@ -188,6 +188,11 @@ void MainWindow::Render() {
         chrome.speed = video->Speed();
     }
     chromePainted_ = uiRenderer_.DrawChrome(chrome);
+    // 模态卡片绘制在标题栏与控制栏之上，保证遮罩覆盖整窗且按钮始终可见。
+    if (modalDialog_ && modalDialog_->active()) {
+        modalDialog_->Draw(renderer_.d2d_context(), static_cast<float>(width),
+                           static_cast<float>(height));
+    }
     // 命中测试以本帧界面是否真正绘制为准，避免出现不可见却可点击的按钮。
 
     const bool useVideoPresent =
@@ -326,6 +331,14 @@ void MainWindow::HandleDeviceLost() {
         FailAndCloseRenderer(L"界面渲染器恢复失败，窗口即将关闭");
         return;
     }
+    if (modalDialog_) {
+        modalDialogReady_ = modalDialog_->Reinitialize(renderer_.d2d_context());
+        if (!modalDialogReady_) {
+            // 弹层资源无法重建时按取消处理，避免留下不可见的输入拦截层。
+            modalDialog_->End();
+            modalResultHandler_ = nullptr;
+        }
+    }
     if (mediaSession_ && !suspendMediaReload) {
         mediaSession_->ReloadAfterDeviceReset();
     }
@@ -342,8 +355,13 @@ void MainWindow::HandleDeviceLost() {
 }
 
 void MainWindow::FailAndCloseRenderer(const wchar_t* text) {
+    // 渲染已失效，自绘弹层无法再显示，也不能让未决确认拦住退出。
+    modalResultHandler_ = nullptr;
+    if (modalDialog_) {
+        modalDialog_->End();
+    }
     MessageBoxW(hwnd_, text, L"MediaPeek", MB_ICONERROR | MB_OK);
-    PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    DestroyWindow(hwnd_);
 }
 
 }  // namespace mediapeek

@@ -19,6 +19,7 @@ void EditController::ResetState() {
     cropDragging_ = false;
     cropPreset_ = 0;
     closeAfterSave_ = false;
+    pendingLeaveAction_ = nullptr;
     hoverHint_.Reset();
 }
 
@@ -400,6 +401,7 @@ void EditController::ApplyAction(EditAction action) {
         case EditAction::CancelPopup:
             popup_ = EditPopup::None;
             closeAfterSave_ = false;
+            pendingLeaveAction_ = nullptr;
             RequestRender();
             break;
         case EditAction::ToggleSkip:
@@ -412,6 +414,9 @@ void EditController::ApplyAction(EditAction action) {
                 PromptSaveImageFile(hwnd_, DefaultSaveName(L".png"), L".png");
             if (path) {
                 StartSaveAs(*path, true);
+            } else {
+                pendingLeaveAction_ = nullptr;
+                closeAfterSave_ = false;
             }
             break;
         }

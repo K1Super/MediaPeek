@@ -61,6 +61,27 @@ std::wstring ContainerExtension(SourceContainer container) {
     }
 }
 
+// 未保存确认卡片的按钮顺序与结果索引一一对应。
+enum UnsavedDialogChoice {
+    kUnsavedSave = 0,
+    kUnsavedDiscard = 1,
+    kUnsavedBack = 2,
+};
+
+DialogRequest UnsavedDialogRequest() {
+    DialogRequest request;
+    request.message = L"当前照片有未保存的修改";
+    request.detail = L"未保存的修改将丢失";
+    request.buttons = {
+        {L"保存", DialogButtonStyle::Primary},
+        {L"放弃", DialogButtonStyle::Danger},
+        {L"返回", DialogButtonStyle::Secondary},
+    };
+    request.defaultButton = kUnsavedSave;
+    request.cancelButton = kUnsavedBack;
+    return request;
+}
+
 }  // namespace
 
 EditController::EditController(HWND hwnd, MediaSession& session, ViewState& viewState)
@@ -71,11 +92,13 @@ EditController::~EditController() { Shutdown(); }
 bool EditController::Initialize(HINSTANCE instance, ID2D1DeviceContext* context,
                                 std::function<void()> requestRender,
                                 std::function<void(std::wstring, bool)> setStatus,
+                                ShowDialogCallback showDialog,
                                 std::function<void()> onSaved) {
     instance_ = instance;
     TempJournal::CleanupStale();
     requestRender_ = std::move(requestRender);
     setStatus_ = std::move(setStatus);
+    showDialog_ = std::move(showDialog);
     onSaved_ = std::move(onSaved);
     hoverHint_.Attach(hwnd_, kEditHintTimerId, [this] { RequestRender(); });
     skipConfirmation_ = ReadSkipOverwriteConfirmation();
@@ -339,6 +362,10 @@ void EditController::RequestSaveAs() {
         PromptSaveImageFile(hwnd_, DefaultSaveName(extension), extension);
     if (path) {
         StartSaveAs(*path, true);
+    } else {
+        // 另存被取消时，任何等待保存后继续的切换或关窗都不应继续执行。
+        pendingLeaveAction_ = nullptr;
+        closeAfterSave_ = false;
     }
 }
 
@@ -367,7 +394,7 @@ void EditController::StartSaveAs(const std::wstring& targetPath, bool allowLossy
     BeginSave(source, temp, false, allowLossy, targetPath);
 }
 
-bool EditController::CanLeave() {
+bool EditController::CanLeave(std::function<void()> proceed) {
     if (saving_) {
         if (setStatus_) {
             setStatus_(L"正在保存，请稍候", false);
@@ -379,65 +406,107 @@ bool EditController::CanLeave() {
     }
     if (popup_ != EditPopup::None) {
         popup_ = EditPopup::None;
+        closeAfterSave_ = false;
+        pendingLeaveAction_ = nullptr;
         RequestRender();
     }
     if (!dirty_) {
         return true;
     }
-    const int answer = MessageBoxW(
-        hwnd_,
-        L"当前照片有未保存的修改。\n\n是：保存修改\n否：放弃修改\n取消：留在当前照片",
-        L"MediaPeek", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
-    if (answer == IDNO) {
-        ResetState();
-        SyncViewToState();
-        return true;
-    }
-    if (answer == IDYES) {
-        RequestSave();
+    if (!showDialog_ || !showDialog_(UnsavedDialogRequest(), [this, proceed](int index) {
+            OnLeaveDialogResult(index, proceed);
+        })) {
+        if (setStatus_) {
+            setStatus_(L"无法显示确认弹窗，请先保存或重置修改", true);
+        }
     }
     return false;
 }
 
+void EditController::OnLeaveDialogResult(int index, std::function<void()> proceed) {
+    if (index == kUnsavedSave) {
+        pendingLeaveAction_ = std::move(proceed);
+        RequestSave();
+        // 未真正进入保存流程（缺来源、重载中或内存不足）时不能留下悬挂的切换动作。
+        if (!saving_ && popup_ == EditPopup::None) {
+            pendingLeaveAction_ = nullptr;
+        }
+    } else if (index == kUnsavedDiscard) {
+        pendingLeaveAction_ = nullptr;
+        ResetState();
+        SyncViewToState();
+        if (proceed) {
+            proceed();
+        }
+    }
+}
+
 bool EditController::RequestClose() {
     if (saving_) {
-        const int answer = MessageBoxW(hwnd_, L"正在保存，是否取消并退出？", L"MediaPeek",
-                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-        if (answer != IDYES) {
-            return false;
+        DialogRequest request;
+        request.message = L"正在保存";
+        request.detail = L"退出将取消本次保存";
+        request.buttons = {
+            {L"取消并退出", DialogButtonStyle::Danger},
+            {L"返回", DialogButtonStyle::Secondary},
+        };
+        request.defaultButton = 1;
+        request.cancelButton = 1;
+        if (!showDialog_ || !showDialog_(std::move(request), [this](int index) {
+                if (index == 0) {
+                    CancelSaveAndClose();
+                }
+            })) {
+            if (setStatus_) {
+                setStatus_(L"正在保存，请稍候", false);
+            }
         }
-        saveCancel_.store(true);
-        if (saveThread_.joinable()) {
-            saveThread_.join();
-        }
-        DiscardPendingSaveResult();
-        saving_ = false;
-        return true;
+        return false;
     }
     if (cropping_) {
         ExitCrop(false);
     }
     if (popup_ != EditPopup::None) {
         popup_ = EditPopup::None;
+        closeAfterSave_ = false;
+        pendingLeaveAction_ = nullptr;
         RequestRender();
     }
     if (!dirty_) {
         return true;
     }
-    const int answer = MessageBoxW(
-        hwnd_,
-        L"当前照片有未保存的修改。\n\n是：保存修改\n否：放弃修改并退出\n取消：返回编辑",
-        L"MediaPeek", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
-    if (answer == IDNO) {
-        ResetState();
-        SyncViewToState();
-        return true;
-    }
-    if (answer == IDYES) {
-        closeAfterSave_ = true;
-        RequestSave();
+    if (!showDialog_ || !showDialog_(UnsavedDialogRequest(), [this](int index) {
+            if (index == kUnsavedSave) {
+                closeAfterSave_ = true;
+                RequestSave();
+                if (!saving_ && popup_ == EditPopup::None) {
+                    closeAfterSave_ = false;
+                }
+            } else if (index == kUnsavedDiscard) {
+                ResetState();
+                SyncViewToState();
+                PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+            }
+        })) {
+        if (setStatus_) {
+            setStatus_(L"无法显示确认弹窗，请先保存或重置修改", true);
+        }
     }
     return false;
+}
+
+void EditController::CancelSaveAndClose() {
+    saveCancel_.store(true);
+    if (saveThread_.joinable()) {
+        saveThread_.join();
+    }
+    DiscardPendingSaveResult();
+    saving_ = false;
+    pendingLeaveAction_ = nullptr;
+    ResetState();
+    SyncViewToState();
+    RequestRender();
+    PostMessageW(hwnd_, WM_CLOSE, 0, 0);
 }
 
 void EditController::PrepareForShutdown() { saveCancel_.store(true); }

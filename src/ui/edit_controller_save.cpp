@@ -176,15 +176,21 @@ void EditController::HandleSaveFinished(SaveResult* rawResult) {
         }
         const bool closeAfterSave = closeAfterSave_;
         closeAfterSave_ = false;
+        std::function<void()> leave = std::move(pendingLeaveAction_);
+        pendingLeaveAction_ = nullptr;
         if (onSaved_) {
             onSaved_();
         }
         RequestRender();
-        if (closeAfterSave) {
+        if (leave) {
+            leave();
+        } else if (closeAfterSave) {
             PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         }
         return;
     }
+    pendingLeaveAction_ = nullptr;
+    closeAfterSave_ = false;
     saveStatus_ = result->error;
     if (setStatus_) {
         setStatus_(result->error.empty() ? L"保存失败" : result->error, true);

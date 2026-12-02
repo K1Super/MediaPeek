@@ -82,6 +82,7 @@ bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lP
                 }
                 popup_ = EditPopup::None;
                 closeAfterSave_ = false;
+                pendingLeaveAction_ = nullptr;
                 RequestRender();
                 return true;
             }
@@ -155,6 +156,7 @@ bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lP
             if (wParam == VK_ESCAPE && popup_ != EditPopup::None) {
                 popup_ = EditPopup::None;
                 closeAfterSave_ = false;
+                pendingLeaveAction_ = nullptr;
                 RequestRender();
                 return true;
             }

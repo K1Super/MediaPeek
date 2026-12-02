@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "ui/hover_hint.h"
 #include "ui/image_viewport_input.h"
 #include "ui/media_session.h"
+#include "ui/modal_dialog.h"
 #include "ui/status_indicator.h"
 #include "ui/media_counter.h"
 #include "ui/video_edit/video_edit_controller.h"
@@ -87,6 +89,10 @@ private:
     void ClosePropertyPanel();
     bool HandlePropertyPanelMessage(UINT message, WPARAM wParam, LPARAM lParam);
 
+    // 应用级模态卡片：接管输入、压暗内容并在结果产生后回调调用方。
+    bool ShowModalDialog(DialogRequest request, std::function<void(int)> onResult);
+    void DispatchModalResult();
+
     // 视频底栏空闲自动收起：空闲计时、滑动淡入淡出与命中开关。
     void NoteVideoActivity();
     void ShowVideoBar();
@@ -130,6 +136,9 @@ private:
     std::unique_ptr<PresentationClock> presentationClock_;
     std::unique_ptr<EditController> editController_;
     std::unique_ptr<VideoEditController> videoEditController_;
+    std::unique_ptr<ModalDialog> modalDialog_;
+    bool modalDialogReady_ = false;
+    std::function<void(int)> modalResultHandler_;
     std::unique_ptr<ImageViewportInput> imageInput_;
     ViewState viewState_;
 

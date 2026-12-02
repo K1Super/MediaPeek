@@ -19,6 +19,7 @@
 #include "ui/edit_overlay_layout.h"
 #include "ui/hover_hint.h"
 #include "ui/media_session.h"
+#include "ui/modal_dialog.h"
 #include "ui/view_state.h"
 
 namespace mediapeek {
@@ -35,6 +36,7 @@ public:
     bool Initialize(HINSTANCE instance, ID2D1DeviceContext* context,
                     std::function<void()> requestRender,
                     std::function<void(std::wstring, bool)> setStatus,
+                    ShowDialogCallback showDialog,
                     std::function<void()> onSaved);
     void Shutdown();
     void SetDpiScale(float scale);
@@ -57,8 +59,8 @@ public:
     // 裁剪底栏占用的窗口底部高度，裁剪时画面视口需上移让出空间。
     float CropReservedPixels() const;
 
-    // 离开当前图像前确认未保存修改；返回 true 表示允许继续。
-    bool CanLeave();
+    // 离开当前图像前确认未保存修改；返回 true 表示允许立即继续。
+    bool CanLeave(std::function<void()> proceed);
     bool RequestClose();
     void PrepareForShutdown();
 
@@ -97,6 +99,8 @@ private:
                    bool overwrite, bool allowLossy, const std::wstring& finalTarget);
     void HandleSaveFinished(SaveResult* result);
     void DiscardPendingSaveResult();
+    void OnLeaveDialogResult(int index, std::function<void()> proceed);
+    void CancelSaveAndClose();
     bool SkipConfirmation() const;
     void PersistSkipConfirmation(bool value);
     bool RequiresJpegReencode() const;
@@ -130,6 +134,9 @@ private:
     std::function<void()> requestRender_;
     std::function<void(std::wstring, bool)> setStatus_;
     std::function<void()> onSaved_;
+    ShowDialogCallback showDialog_;
+    // 保存成功后要继续执行的媒体切换；取消保存或离开流程时清空。
+    std::function<void()> pendingLeaveAction_;
 
     SourceCaps caps_{};
     EditState state_{};

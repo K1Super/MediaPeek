@@ -20,10 +20,11 @@ MediaSession::~MediaSession() {
 }
 
 void MediaSession::Initialize(StatusCallback statusCallback, RenderCallback renderCallback,
-                              EventCallback eventCallback) {
+                              EventCallback eventCallback, ShowDialogCallback showDialog) {
     statusCallback_ = std::move(statusCallback);
     renderCallback_ = std::move(renderCallback);
     eventCallback_ = std::move(eventCallback);
+    showDialog_ = std::move(showDialog);
     videoPresenter_ = std::make_unique<VideoPresenter>(
         notifyWindow_, renderer_,
         [this](std::wstring text, bool error) { SetStatus(std::move(text), error); },
@@ -124,9 +125,19 @@ void MediaSession::Open(const std::wstring& path, bool rescanDirectory) {
     if (!initialized_ || !folderIndex_ || !imageLoader_) {
         return;
     }
-    if (navigationGuard_ && !navigationGuard_()) {
+    if (!navigationGuard_) {
+        OpenInternal(path, rescanDirectory);
         return;
     }
+    const NavigationAction action = [this, path, rescanDirectory] {
+        OpenInternal(path, rescanDirectory);
+    };
+    if (navigationGuard_(action)) {
+        action();
+    }
+}
+
+void MediaSession::OpenInternal(const std::wstring& path, bool rescanDirectory) {
     const std::wstring normalized = NormalizePath(path);
     if (normalized.empty()) {
         SetStatus(L"路径无效", true);
@@ -253,18 +264,30 @@ void MediaSession::OnDeleteResult(std::unique_ptr<DeleteResult> result) {
     PerfLogInteger("delete_result_ok",
                    FAILED(result->hr) || result->aborted || result->needsPermanentConfirm ? 0 : 1);
     if (result->needsPermanentConfirm) {
-        const int answer = MessageBoxW(
-            notifyWindow_, L"当前位置不支持回收站，是否永久删除该文件？\n此操作不可撤销。",
-            L"MediaPeek", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-        if (answer == IDYES) {
-            SetStatus(L"正在永久删除…", false);
-            deleteService_->Delete(result->token, result->path, DeleteMode::Permanent);
-        } else {
-            folderIndex_->RollbackDelete(result->token);
-            RestoreCurrentAfterRollback();
-            RefreshVideoPreloads();
-            SetStatus(L"已取消删除", false);
-            Emit(Event::DeleteFinished);
+        const uint64_t token = result->token;
+        const std::wstring path = result->path;
+        DialogRequest request;
+        request.message = L"永久删除该文件";
+        request.detail = L"当前位置不支持回收站，删除后不可恢复";
+        request.buttons = {
+            {L"永久删除", DialogButtonStyle::Danger},
+            {L"取消", DialogButtonStyle::Secondary},
+        };
+        request.defaultButton = 1;
+        request.cancelButton = 1;
+        const bool shown =
+            showDialog_ && showDialog_(std::move(request), [this, token, path](int index) {
+                if (index == 0) {
+                    SetStatus(L"正在永久删除…", false);
+                    deleteService_->Delete(token, path, DeleteMode::Permanent);
+                } else {
+                    RollbackPermanentDelete(token);
+                    SetStatus(L"已取消删除", false);
+                }
+            });
+        if (!shown) {
+            RollbackPermanentDelete(token);
+            SetStatus(L"已取消删除", true);
         }
         return;
     }
@@ -318,9 +341,17 @@ void MediaSession::GoNext() {
         SetStatus(L"正在更新预览，请稍候", false);
         return;
     }
-    if (navigationGuard_ && !navigationGuard_()) {
+    if (!navigationGuard_) {
+        GoNextInternal();
         return;
     }
+    const NavigationAction action = [this] { GoNextInternal(); };
+    if (navigationGuard_(action)) {
+        action();
+    }
+}
+
+void MediaSession::GoNextInternal() {
     if (!folderIndex_) {
         return;
     }
@@ -334,7 +365,7 @@ void MediaSession::GoNext() {
         return;
     }
     VideoSwitchTrace::BeginNavigation();
-    Open(*path, false);
+    OpenInternal(*path, false);
 }
 
 void MediaSession::GoPrevious() {
@@ -342,9 +373,17 @@ void MediaSession::GoPrevious() {
         SetStatus(L"正在更新预览，请稍候", false);
         return;
     }
-    if (navigationGuard_ && !navigationGuard_()) {
+    if (!navigationGuard_) {
+        GoPreviousInternal();
         return;
     }
+    const NavigationAction action = [this] { GoPreviousInternal(); };
+    if (navigationGuard_(action)) {
+        action();
+    }
+}
+
+void MediaSession::GoPreviousInternal() {
     if (!folderIndex_) {
         return;
     }
@@ -358,7 +397,7 @@ void MediaSession::GoPrevious() {
         return;
     }
     VideoSwitchTrace::BeginNavigation();
-    Open(*path, false);
+    OpenInternal(*path, false);
 }
 
 void MediaSession::DeleteCurrent(bool permanent) {
@@ -366,9 +405,19 @@ void MediaSession::DeleteCurrent(bool permanent) {
         SetStatus(L"正在更新预览，请稍候", true);
         return;
     }
-    if (navigationGuard_ && !navigationGuard_()) {
+    if (!navigationGuard_) {
+        DeleteCurrentInternal(permanent);
         return;
     }
+    const NavigationAction action = [this, permanent] {
+        DeleteCurrentInternal(permanent);
+    };
+    if (navigationGuard_(action)) {
+        action();
+    }
+}
+
+void MediaSession::DeleteCurrentInternal(bool permanent) {
     if (!initialized_ || !folderIndex_ || !deleteService_ || currentPath_.empty()) {
         return;
     }
@@ -379,17 +428,40 @@ void MediaSession::DeleteCurrent(bool permanent) {
                   true);
         return;
     }
-
-    DeleteMode mode = DeleteMode::Auto;
     if (permanent) {
-        const int answer = MessageBoxW(notifyWindow_, L"确定永久删除当前文件？此操作不可撤销。",
-                                       L"MediaPeek", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-        if (answer != IDYES) {
-            return;
-        }
-        mode = DeleteMode::Permanent;
+        RequestPermanentDeleteConfirm();
+        return;
     }
+    StartDelete(DeleteMode::Auto);
+}
 
+void MediaSession::RequestPermanentDeleteConfirm() {
+    DialogRequest request;
+    request.message = L"永久删除当前文件";
+    request.detail = L"此操作不可撤销";
+    request.buttons = {
+        {L"永久删除", DialogButtonStyle::Danger},
+        {L"取消", DialogButtonStyle::Secondary},
+    };
+    request.defaultButton = 1;
+    request.cancelButton = 1;
+    if (!showDialog_ || !showDialog_(std::move(request), [this](int index) {
+            if (index == 0) {
+                StartDelete(DeleteMode::Permanent);
+            }
+        })) {
+        SetStatus(L"无法显示确认弹窗，已取消删除", true);
+    }
+}
+
+void MediaSession::StartDelete(DeleteMode mode) {
+    if (reloadSilently_ || !folderIndex_ || !deleteService_) {
+        SetStatus(L"正在更新预览，请稍候", true);
+        return;
+    }
+    if (currentPath_.empty()) {
+        return;
+    }
     const bool wasVideo = CurrentIsVideo();
     const Stopwatch intentStopwatch;
     const std::optional<PendingDeleteInfo> pending = folderIndex_->MarkCurrentPendingDelete();
@@ -435,10 +507,10 @@ void MediaSession::DeleteCurrent(bool permanent) {
 
     if (pending->hasNext) {
         if (const MediaItem* next = folderIndex_->CurrentItem()) {
-            Open(next->path, false);
+            OpenInternal(next->path, false);
         }
     } else if (const std::optional<std::wstring> previous = folderIndex_->Previous()) {
-        Open(*previous, false);
+        OpenInternal(*previous, false);
     } else {
         if (videoPresenter_) {
             videoPresenter_->Stop();
@@ -450,6 +522,16 @@ void MediaSession::DeleteCurrent(bool permanent) {
         Emit(Event::ContentCleared);
     }
     PerfRecordSample("delete_intent_to_switch_ms", intentStopwatch.ElapsedMs());
+}
+
+void MediaSession::RollbackPermanentDelete(uint64_t token) {
+    if (!folderIndex_) {
+        return;
+    }
+    folderIndex_->RollbackDelete(token);
+    RestoreCurrentAfterRollback();
+    RefreshVideoPreloads();
+    Emit(Event::DeleteFinished);
 }
 
 void MediaSession::PrepareForDeviceReset() {
@@ -558,7 +640,7 @@ void MediaSession::RestoreCurrentAfterRollback() {
         return;
     }
     if (const MediaItem* item = folderIndex_->CurrentItem()) {
-        Open(item->path, false);
+        OpenInternal(item->path, false);
     }
 }
 

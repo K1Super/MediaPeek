@@ -153,6 +153,7 @@ add_executable(MediaPeek WIN32
     src/ui/main_window_actions.cpp
     src/ui/main_window_session.cpp
     src/ui/media_session.cpp
+    src/ui/modal_dialog.cpp
     src/ui/edit_controller.cpp
     src/ui/edit_controller_state.cpp
     src/ui/edit_controller_input.cpp

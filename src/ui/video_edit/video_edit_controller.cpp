@@ -40,6 +40,27 @@ std::wstring EnsureMp4Extension(const std::wstring& path) {
     return parent.empty() ? name : parent + L"\\" + name;
 }
 
+// 未导出确认卡片的按钮顺序与结果索引一一对应。
+enum UnsavedDialogChoice {
+    kUnsavedSave = 0,
+    kUnsavedDiscard = 1,
+    kUnsavedBack = 2,
+};
+
+DialogRequest UnsavedDialogRequest() {
+    DialogRequest request;
+    request.message = L"视频编辑尚未导出";
+    request.detail = L"未导出的编辑将丢失";
+    request.buttons = {
+        {L"另存", DialogButtonStyle::Primary},
+        {L"放弃", DialogButtonStyle::Danger},
+        {L"返回", DialogButtonStyle::Secondary},
+    };
+    request.defaultButton = kUnsavedSave;
+    request.cancelButton = kUnsavedBack;
+    return request;
+}
+
 }  // namespace
 
 VideoEditController::VideoEditController(HWND hwnd, MediaSession& session)
@@ -49,10 +70,12 @@ VideoEditController::~VideoEditController() { Shutdown(); }
 
 bool VideoEditController::Initialize(ID2D1DeviceContext* context,
                                      RenderCallback requestRender,
-                                     StatusCallback setStatus) {
+                                     StatusCallback setStatus,
+                                     ShowDialogCallback showDialog) {
     context_ = context;
     requestRender_ = std::move(requestRender);
     setStatus_ = std::move(setStatus);
+    showDialog_ = std::move(showDialog);
     hoverHint_.Attach(hwnd_, kVideoEditHintTimerId, [this] { RequestRender(); });
     dpiScale_ = static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f;
     if (dpiScale_ < 1.0f) {
@@ -163,7 +186,7 @@ void VideoEditController::ResetSessionState() {
     hoverConfirm_ = ConfirmPart::None;
     pressedConfirm_ = ConfirmPart::None;
     pendingExportTarget_.clear();
-    closeAfterExport_ = false;
+    afterExportAction_ = nullptr;
 }
 
 // 探针生命周期位于 video_edit_controller_probe.cpp。
@@ -238,7 +261,7 @@ void VideoEditController::ApplyDockAction(VideoDockAction action) {
             break;
         case VideoDockAction::SaveAs:
             if (CanSaveAs()) {
-                RequestSaveAsExport();
+                RequestSaveAsExport(nullptr);
             } else {
                 SetStatus(DisabledReason(action), true);
             }
@@ -454,7 +477,7 @@ void VideoEditController::RequestOverwriteExport() {
     RequestRender();
 }
 
-void VideoEditController::RequestSaveAsExport() {
+void VideoEditController::RequestSaveAsExport(std::function<void()> afterExport) {
     if (!CanSaveAs()) {
         SetStatus(DisabledReason(VideoDockAction::SaveAs), true);
         return;
@@ -467,11 +490,13 @@ void VideoEditController::RequestSaveAsExport() {
     }
     const std::wstring target = EnsureMp4Extension(*path);
     if (!DroppedContentSummary().empty()) {
+        afterExportAction_ = std::move(afterExport);
         pendingExportTarget_ = target;
         popup_ = Popup::DropItems;
         RequestRender();
         return;
     }
+    afterExportAction_ = std::move(afterExport);
     StartExport(false, target);
 }
 
@@ -506,11 +531,13 @@ std::wstring VideoEditController::DroppedContentSummary() const {
 
 void VideoEditController::StartExport(bool overwrite, const std::wstring& target) {
     if (exporting_ || !dirty_ || !probe_.editable || mode_ != Mode::None) {
+        afterExportAction_ = nullptr;
         return;
     }
     VideoPresenter* video = session_.video();
     if (video == nullptr || !video->Active() ||
         video->DisplayedPath() != video->CurrentPath()) {
+        afterExportAction_ = nullptr;
         SetStatus(L"视频尚未就绪", true);
         return;
     }
@@ -520,6 +547,7 @@ void VideoEditController::StartExport(bool overwrite, const std::wstring& target
     std::wstring encoderError;
     if (!HasH264MfEncoderForSize(geometry.outputWidth, geometry.outputHeight,
                                  encoderError)) {
+        afterExportAction_ = nullptr;
         SetStatus(encoderError.empty() ? L"系统缺少可用的 H.264 编码器" : encoderError,
                   true);
         return;
@@ -539,6 +567,7 @@ void VideoEditController::StartExport(bool overwrite, const std::wstring& target
         exporting_ = false;
         exportPhase_ = ExportPhase::None;
         mode_ = Mode::None;
+        afterExportAction_ = nullptr;
         SetStatus(L"无法冻结当前画面，导出已取消", true);
         RequestRender();
     }
@@ -552,18 +581,27 @@ void VideoEditController::CancelExportWithConfirm() {
         SetStatus(L"正在准备导出，请稍候", false);
         return;
     }
-    const int answer = MessageBoxW(hwnd_, L"正在导出视频，是否取消导出？", L"MediaPeek",
-                                   MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-    if (answer != IDYES) {
+    if (!showDialog_) {
         return;
     }
-    if (exportContext_) {
-        exportContext_->cancel.store(true);
-    }
-    RequestRender();
+    DialogRequest request;
+    request.message = L"取消导出";
+    request.detail = L"本次导出将被中断";
+    request.buttons = {
+        {L"取消导出", DialogButtonStyle::Danger},
+        {L"继续", DialogButtonStyle::Secondary},
+    };
+    request.defaultButton = 1;
+    request.cancelButton = 1;
+    showDialog_(std::move(request), [this](int index) {
+        if (index == 0 && exportContext_) {
+            exportContext_->cancel.store(true);
+            RequestRender();
+        }
+    });
 }
 
-bool VideoEditController::CanLeave() {
+bool VideoEditController::CanLeave(std::function<void()> proceed) {
     if (exporting_) {
         SetStatus(L"正在导出视频，请稍候", false);
         return false;
@@ -574,15 +612,13 @@ bool VideoEditController::CanLeave() {
     if (!dirty_) {
         return true;
     }
-    const int answer = MessageBoxW(
-        hwnd_, L"当前视频有未导出的编辑。是否放弃编辑并继续？", L"MediaPeek",
-        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-    if (answer != IDYES) {
-        return false;
+    if (!showDialog_ || !showDialog_(UnsavedDialogRequest(),
+                                     [this, proceed](int index) {
+                                         OnUnsavedLeaveResult(index, proceed);
+                                     })) {
+        SetStatus(L"无法显示确认弹窗，请先保存或重置编辑", true);
     }
-    ResetSessionState();
-    ApplyTrimRangeToPresenter();
-    return true;
+    return false;
 }
 
 bool VideoEditController::RequestClose() {
@@ -591,23 +627,27 @@ bool VideoEditController::RequestClose() {
         return false;
     }
     if (exporting_) {
-        const int answer = MessageBoxW(hwnd_, L"正在导出视频，是否取消导出并退出？",
-                                       L"MediaPeek", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-        if (answer != IDYES) {
-            return false;
+        DialogRequest request;
+        request.message = L"正在导出视频";
+        request.detail = L"退出将取消本次导出";
+        request.buttons = {
+            {L"退出", DialogButtonStyle::Danger},
+            {L"返回", DialogButtonStyle::Secondary},
+        };
+        request.defaultButton = 1;
+        request.cancelButton = 1;
+        if (!showDialog_ || !showDialog_(std::move(request), [this](int index) {
+                if (index == 0) {
+                    CancelExportAndClose();
+                }
+            })) {
+            SetStatus(L"正在导出视频，请稍候", true);
         }
-        if (exportContext_) {
-            exportContext_->cancel.store(true);
-            WaitForThread(exportThread_, exportContext_->done, 3000);
-            exportContext_.reset();
-        }
-        exporting_ = false;
-        mode_ = Mode::None;
-        return true;
+        return false;
     }
     if (popup_ != Popup::None) {
         popup_ = Popup::None;
-        closeAfterExport_ = false;
+        afterExportAction_ = nullptr;
         RequestRender();
         return false;
     }
@@ -617,37 +657,51 @@ bool VideoEditController::RequestClose() {
     if (!dirty_) {
         return true;
     }
-    const int answer = MessageBoxW(
-        hwnd_,
-        L"视频编辑尚未导出。\n\n是：另存为视频\n否：放弃编辑并退出\n取消：返回编辑",
-        L"MediaPeek", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
-    if (answer == IDYES) {
-        if (!CanSaveAs()) {
-            SetStatus(DisabledReason(VideoDockAction::SaveAs), true);
-            return false;
-        }
-        const std::optional<std::wstring> path =
-            PromptSaveVideoFile(hwnd_, StemOf(currentPath_) + L"-edited.mp4");
-        if (!path) {
-            return false;
-        }
-        const std::wstring target = EnsureMp4Extension(*path);
-        closeAfterExport_ = true;
-        if (!DroppedContentSummary().empty()) {
-            pendingExportTarget_ = target;
-            popup_ = Popup::DropItems;
-            RequestRender();
-            return false;
-        }
-        StartExport(false, target);
-        return false;
-    }
-    if (answer == IDNO) {
-        ResetSessionState();
-        ApplyTrimRangeToPresenter();
-        return true;
+    if (!showDialog_ || !showDialog_(UnsavedDialogRequest(), [this](int index) {
+            OnUnsavedCloseResult(index);
+        })) {
+        SetStatus(L"无法显示确认弹窗，请先保存或重置编辑", true);
     }
     return false;
+}
+
+void VideoEditController::OnUnsavedCloseResult(int index) {
+    if (index == kUnsavedSave) {
+        RequestSaveAsExport([this] { PostMessageW(hwnd_, WM_CLOSE, 0, 0); });
+    } else if (index == kUnsavedDiscard) {
+        DiscardEditsAndClose();
+    }
+}
+
+void VideoEditController::OnUnsavedLeaveResult(int index, std::function<void()> proceed) {
+    if (index == kUnsavedSave) {
+        RequestSaveAsExport(std::move(proceed));
+    } else if (index == kUnsavedDiscard) {
+        ResetSessionState();
+        ApplyTrimRangeToPresenter();
+        RequestRender();
+        if (proceed) {
+            proceed();
+        }
+    }
+}
+
+void VideoEditController::CancelExportAndClose() {
+    if (exportContext_) {
+        exportContext_->cancel.store(true);
+        WaitForThread(exportThread_, exportContext_->done, 3000);
+        exportContext_.reset();
+    }
+    exporting_ = false;
+    mode_ = Mode::None;
+    DiscardEditsAndClose();
+}
+
+void VideoEditController::DiscardEditsAndClose() {
+    ResetSessionState();
+    ApplyTrimRangeToPresenter();
+    RequestRender();
+    PostMessageW(hwnd_, WM_CLOSE, 0, 0);
 }
 
 void VideoEditController::PrepareForShutdown() {
@@ -666,6 +720,7 @@ void VideoEditController::PrepareForShutdown() {
     exporting_ = false;
     exportPhase_ = ExportPhase::None;
     pendingExportResult_.reset();
+    afterExportAction_ = nullptr;
     mode_ = Mode::None;
     RequestRender();
 }

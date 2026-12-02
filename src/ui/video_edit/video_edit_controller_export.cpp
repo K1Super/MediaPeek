@@ -22,6 +22,7 @@ void VideoEditController::HandleFreezeDone(bool ok) {
         exporting_ = false;
         exportPhase_ = ExportPhase::None;
         mode_ = Mode::None;
+        afterExportAction_ = nullptr;
         SetStatus(L"无法释放源文件，导出已取消", true);
         RequestRender();
         return;
@@ -102,7 +103,7 @@ void VideoEditController::HandleResumeDone(bool ok) {
     VideoPresenter* video = session_.video();
     if (result.ok) {
         if (!ok) {
-            closeAfterExport_ = false;
+            afterExportAction_ = nullptr;
             SetStatus(L"已导出，但视频恢复失败", true);
             RequestRender();
             return;
@@ -121,12 +122,13 @@ void VideoEditController::HandleResumeDone(bool ok) {
             video->ClearPlaybackRange();
         }
         SetStatus(L"已导出", false);
-        if (closeAfterExport_) {
-            closeAfterExport_ = false;
-            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        std::function<void()> afterExport = std::move(afterExportAction_);
+        afterExportAction_ = nullptr;
+        if (afterExport) {
+            afterExport();
         }
     } else {
-        closeAfterExport_ = false;
+        afterExportAction_ = nullptr;
         if (video != nullptr) {
             video->ClearPlaybackRange();
             ApplyTrimRangeToPresenter();

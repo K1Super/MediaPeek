@@ -686,7 +686,7 @@ bool VideoEditController::HandlePopupMessage(UINT message, WPARAM wParam, LPARAM
             }
             if (!InRect(layout.popup, x, y)) {
                 popup_ = Popup::None;
-                closeAfterExport_ = false;
+                afterExportAction_ = nullptr;
                 RequestRender();
                 return true;
             }
@@ -717,7 +717,7 @@ bool VideoEditController::HandlePopupMessage(UINT message, WPARAM wParam, LPARAM
                 }
             } else if (pressed == ConfirmPart::Cancel && InRect(layout.cancel, x, y)) {
                 popup_ = Popup::None;
-                closeAfterExport_ = false;
+                afterExportAction_ = nullptr;
             }
             RequestRender();
             return true;
@@ -725,7 +725,7 @@ bool VideoEditController::HandlePopupMessage(UINT message, WPARAM wParam, LPARAM
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) {
                 popup_ = Popup::None;
-                closeAfterExport_ = false;
+                afterExportAction_ = nullptr;
                 RequestRender();
                 return true;
             }

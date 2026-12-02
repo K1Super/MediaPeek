@@ -234,7 +234,7 @@ ModalDialog::Layout ModalDialog::ComputeLayout(float width, float height) const 
     const float paddingTop = 22.0f * scale;
     const float paddingBottom = 20.0f * scale;
     const float buttonHeight = 32.0f * scale;
-    const float buttonGap = 10.0f * scale;
+    const float buttonGap = 8.0f * scale;
     const float buttonRowGap = 22.0f * scale;
 
     float buttonWidths[3]{};
@@ -242,8 +242,9 @@ ModalDialog::Layout ModalDialog::ComputeLayout(float width, float height) const 
     for (int index = 0; index < count; ++index) {
         const float textWidth =
             MeasureWidth(buttonFormat_.Get(), request_.buttons[index].label);
+        // 按钮按内容收窄并整体右对齐，避免短标签被撑成横跨卡片的宽键。
         buttonWidths[index] =
-            std::clamp(textWidth + 34.0f * scale, 76.0f * scale, 200.0f * scale);
+            std::clamp(textWidth + 26.0f * scale, 60.0f * scale, 200.0f * scale);
         buttonsWidth += buttonWidths[index];
     }
     buttonsWidth += buttonGap * static_cast<float>(count - 1);
@@ -347,6 +348,12 @@ bool ModalDialog::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     };
     switch (message) {
         case WM_MOUSEMOVE: {
+            // 弹层接管输入期间主窗口不再登记离开追踪，由弹层自行保证悬停态可清除。
+            TRACKMOUSEEVENT track{};
+            track.cbSize = sizeof(track);
+            track.dwFlags = TME_LEAVE;
+            track.hwndTrack = hwnd_;
+            TrackMouseEvent(&track);
             const Layout current = layout();
             SetHover(HitTestButton(current, static_cast<float>(GET_X_LPARAM(lParam)),
                                    static_cast<float>(GET_Y_LPARAM(lParam))));

@@ -31,6 +31,9 @@ struct DialogRequest {
     int cancelButton = -1;
 };
 
+// 调用方请求窗口层展示模态卡片；返回 false 表示当前无法展示。
+using ShowDialogCallback = std::function<bool(DialogRequest, std::function<void(int)>)>;
+
 using ConfirmHandler = std::function<int(const DialogRequest&)>;
 
 // 无法展示弹窗时的安全回退：优先取取消键，其次取末位按钮。

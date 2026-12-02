@@ -23,6 +23,7 @@
 #include "video/edit/video_probe.h"
 #include "video/export/video_export_plan.h"
 #include "ui/hover_hint.h"
+#include "ui/modal_dialog.h"
 #include "ui/video_edit/video_edit_layout.h"
 
 namespace mediapeek {
@@ -42,7 +43,7 @@ public:
     VideoEditController& operator=(const VideoEditController&) = delete;
 
     bool Initialize(ID2D1DeviceContext* context, RenderCallback requestRender,
-                    StatusCallback setStatus);
+                    StatusCallback setStatus, ShowDialogCallback showDialog);
     void Shutdown();
     void SetDpiScale(float scale);
     bool Reinitialize(ID2D1DeviceContext* context);
@@ -63,7 +64,7 @@ public:
     // 已应用裁剪的预览子矩形；未裁剪或正在裁剪编辑时返回 nullptr。
     const VideoCropRect* PreviewCrop() const;
 
-    bool CanLeave();
+    bool CanLeave(std::function<void()> proceed);
     bool RequestClose();
     void PrepareForShutdown();
     // 设备恢复后按当前模式恢复暂停与区间预览。
@@ -157,7 +158,11 @@ private:
     void ApplyCropPreset(int preset);
 
     void RequestOverwriteExport();
-    void RequestSaveAsExport();
+    void RequestSaveAsExport(std::function<void()> afterExport);
+    void OnUnsavedCloseResult(int index);
+    void OnUnsavedLeaveResult(int index, std::function<void()> proceed);
+    void CancelExportAndClose();
+    void DiscardEditsAndClose();
     void StartExport(bool overwrite, const std::wstring& target);
     void HandleExportFinished();
     void CancelExportWithConfirm();
@@ -204,6 +209,7 @@ private:
     MediaSession& session_;
     RenderCallback requestRender_;
     StatusCallback setStatus_;
+    ShowDialogCallback showDialog_;
 
     VideoProbeInfo probe_;
     bool probeReady_ = false;
@@ -217,7 +223,8 @@ private:
     bool dirty_ = false;
     Mode mode_ = Mode::None;
     Popup popup_ = Popup::None;
-    bool closeAfterExport_ = false;
+    // 导出成功后要执行的动作：关窗或继续被暂缓的媒体切换。
+    std::function<void()> afterExportAction_;
 
     VideoCropRect cropRect_{};
     int cropPreset_ = 0;
