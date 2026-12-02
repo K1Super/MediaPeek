@@ -17,6 +17,7 @@ add_library(mediapeek_core STATIC
     src/video/playback/video_switch_gate.cpp
     src/ui/view_state.cpp
     src/ui/video_input.cpp
+    src/ui/navigation_coalescer.cpp
     src/ui/ui_theme.cpp
     src/ui/window_text.cpp
     src/ui/video_edit/video_edit_layout.cpp

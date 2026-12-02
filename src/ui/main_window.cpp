@@ -375,6 +375,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 RequestRender();
                 return 0;
             }
+            if (mediaSession_ && mediaSession_->CurrentIsVideo()) {
+                HandleVideoWheelNavigation(delta);
+                return 0;
+            }
             if (imageInput_) {
                 imageInput_->HandleWheel(delta, lParam);
             }
@@ -813,6 +817,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 OnVideoBarIdle();
                 return 0;
             }
+            if (wParam == kVideoNavigationTimerId) {
+                ApplyPendingVideoNavigation();
+                return 0;
+            }
             break;
         }
         case WM_APP_OPEN_PATH: {
@@ -1061,6 +1069,35 @@ void MainWindow::OnVideoBarIdle() {
         return;
     }
     HideVideoBar();
+}
+
+void MainWindow::HandleVideoWheelNavigation(short delta) {
+    const int steps = videoNavigation_.AddWheelDelta(static_cast<int>(delta));
+    if (steps == 0 || hwnd_ == nullptr) {
+        return;
+    }
+    // 每一格都重置停顿计时；输入结束后只按最终步数落位一次。
+    SetTimer(hwnd_, kVideoNavigationTimerId, kVideoNavigationSettleMs, nullptr);
+}
+
+void MainWindow::ApplyPendingVideoNavigation() {
+    if (hwnd_ != nullptr) {
+        KillTimer(hwnd_, kVideoNavigationTimerId);
+    }
+    const int steps = videoNavigation_.TakePendingSteps();
+    if (steps == 0) {
+        return;
+    }
+    if ((modalDialog_ && modalDialog_->active()) || contextMenuOpen_ ||
+        (editController_ && editController_->Busy()) ||
+        (videoEditController_ && mediaSession_ && mediaSession_->CurrentIsVideo() &&
+         videoEditController_->IsEditing())) {
+        return;
+    }
+    if (mediaSession_) {
+        PerfLogInteger("video_navigation_coalesced_steps", steps);
+        mediaSession_->NavigateBySteps(steps);
+    }
 }
 
 void MainWindow::RequestRender() {

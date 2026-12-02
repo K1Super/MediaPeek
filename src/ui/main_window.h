@@ -17,6 +17,7 @@
 #include "ui/image_viewport_input.h"
 #include "ui/media_session.h"
 #include "ui/modal_dialog.h"
+#include "ui/navigation_coalescer.h"
 #include "ui/status_indicator.h"
 #include "ui/media_counter.h"
 #include "ui/video_edit/video_edit_controller.h"
@@ -46,6 +47,9 @@ private:
     static constexpr UINT_PTR kVideoBarIdleTimerId = 6;
     static constexpr UINT kVideoBarIdleMs = 3000;
     static constexpr float kVideoBarAnimDurationMs = 200.0f;
+    // 滚轮输入停顿后一次落位，避免每一格都启动一次视频切换。
+    static constexpr UINT_PTR kVideoNavigationTimerId = 7;
+    static constexpr UINT kVideoNavigationSettleMs = 90;
     // 图形设备在短时间内反复重置说明环境已无法稳定渲染，继续重试只会停留在无界面状态。
     static constexpr int kDeviceLossLimit = 5;
     static constexpr ULONGLONG kDeviceLossWindowMs = 15000;
@@ -56,6 +60,8 @@ private:
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
 
     void OpenPath(const std::wstring& path);
+    void HandleVideoWheelNavigation(short delta);
+    void ApplyPendingVideoNavigation();
     void OnSessionEvent(MediaSession::Event event);
     bool InitializeEditController();
     void ShutdownEditController();
@@ -144,6 +150,7 @@ private:
     std::function<void(int)> modalResultHandler_;
     std::unique_ptr<ImageViewportInput> imageInput_;
     ViewState viewState_;
+    NavigationCoalescer videoNavigation_;
 
     Stopwatch lifecycleStopwatch_;
     bool firstPresentLogged_ = false;

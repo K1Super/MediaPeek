@@ -277,6 +277,7 @@ bool MpvVideoEngine::Open(const std::wstring& path, VideoRequestId requestId,
         SendLoadCommands(utf8Path, requestId, startPaused);
     }
     // 丢弃 loadfile 前遗留的渲染更新，避免旧帧被误判为新视频首帧。
+    // 导航合并后该调用每次切换只执行一次，不再随周期性绘制重复进入 mpv。
     api_.render_context_update(renderContext_);
     return true;
 }
@@ -358,11 +359,14 @@ void MpvVideoEngine::RenderFrame(ID3D11Texture2D* texture, bool force) {
         return;
     }
     assert(renderThreadId_ == 0 || GetCurrentThreadId() == renderThreadId_);
+    // 新文件尚未 START_FILE 时不得触碰 mpv 渲染上下文：加载期间的重配可能阻塞 UI 线程。
+    if (!active_ || faulted_ || !fileStarted_) {
+        return;
+    }
     const uint64_t updateFlags = api_.render_context_update(renderContext_);
     if ((updateFlags & MPV_RENDER_UPDATE_FRAME) == 0 && !force) {
         return;
     }
-    // 新文件尚未 START_FILE 时保留渲染更新，避免旧帧抢占首帧；
     // 不等待 FILE_LOADED，否则会阻塞 mpv 的渲染推进并放大切换延迟。
     if (!fileStarted_) {
         return;
@@ -562,8 +566,10 @@ void MpvVideoEngine::RenderUpdateCallback(void* context) {
     }
     bool expected = false;
     if (engine->framePending_.compare_exchange_strong(expected, true)) {
-        PostMessageW(engine->notifyWindow_, engine->frameMessage_,
-                     static_cast<WPARAM>(engine->requestId_.load()), 0);
+        if (PostMessageW(engine->notifyWindow_, engine->frameMessage_,
+                         static_cast<WPARAM>(engine->requestId_.load()), 0) == FALSE) {
+            engine->framePending_ = false;
+        }
     }
 }
 
@@ -597,6 +603,7 @@ void MpvVideoEngine::EventLoop(std::stop_token stopToken) {
                 bool issueStartPaused = false;
                 std::string issuePath;
                 VideoRequestId issueRequestId = kInvalidVideoRequestId;
+                VideoRequestId startedRequestId = kInvalidVideoRequestId;
                 {
                     std::lock_guard<std::mutex> lock(loadMutex_);
                     if (loadAwaitingStart_) {
@@ -613,6 +620,7 @@ void MpvVideoEngine::EventLoop(std::stop_token stopToken) {
                         if (active_ && !desiredPath_.empty()) {
                             if (!cancelled && startedPath_ == desiredPath_) {
                                 isCurrent = true;
+                                startedRequestId = startedRequestId_;
                             } else {
                                 // 启动的是被取代或已取消的旧请求，立即发起最新请求。
                                 issuedPath_ = desiredPath_;
@@ -644,6 +652,16 @@ void MpvVideoEngine::EventLoop(std::stop_token stopToken) {
                 eofReached_ = false;
                 eofNotified_ = false;
                 ended_ = false;
+                // 加载期间的帧通知可能已在 START_FILE 前被消费；这里主动唤醒 UI 拉取首帧，
+                // 否则渲染路径在 START_FILE 前被门禁挡住后可能再也收不到下一次通知。
+                bool expected = false;
+                if (framePending_.compare_exchange_strong(expected, true,
+                                                          std::memory_order_acq_rel)) {
+                    if (PostMessageW(notifyWindow_, frameMessage_,
+                                     static_cast<WPARAM>(startedRequestId), 0) == FALSE) {
+                        framePending_ = false;
+                    }
+                }
                 break;
             }
             case MPV_EVENT_FILE_LOADED: {

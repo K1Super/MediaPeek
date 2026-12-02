@@ -23,6 +23,7 @@
 #include "platform/path_utils.h"
 #include "ui/context_menu.h"
 #include "ui/edit_overlay_layout.h"
+#include "ui/navigation_coalescer.h"
 #include "ui/video_edit/video_edit_layout.h"
 #include "ui/ui_theme.h"
 #include "ui/view_state.h"
@@ -39,6 +40,7 @@
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using mediapeek::NavigationCoalescer;
 
 int failures = 0;
 std::wstring g_testDirectory;
@@ -425,6 +427,32 @@ void TestMediaListNavigationAndDelete() {
     Expect(list.VisibleCount() == 2, "media list visible count after commit");
     Expect(!list.Next().has_value(), "media list next after last visible");
     Expect(list.Previous() == L"C:\\images\\a.jpg", "media list skip deleted item");
+}
+
+void TestMediaListMultiStepNavigation() {
+    using mediapeek::MediaList;
+    MediaList list;
+    list.Reset();
+    std::vector<mediapeek::MediaItem> items;
+    for (int index = 0; index < 14; ++index) {
+        const std::wstring path = L"C:\\videos\\v" + std::to_wstring(index) + L".mp4";
+        items.push_back(MakeItem(path.c_str()));
+    }
+    list.ApplyItems(std::move(items), L"C:\\videos\\v0.mp4");
+
+    std::optional<std::wstring> target;
+    for (int index = 0; index < 12; ++index) {
+        target = list.Next();
+    }
+    Expect(target.has_value() && *target == L"C:\\videos\\v12.mp4",
+           "media list multi-step target");
+    Expect(list.VisibleOrdinal() == 13, "media list multi-step ordinal");
+
+    for (int index = 0; index < 3; ++index) {
+        target = list.Previous();
+    }
+    Expect(target.has_value() && *target == L"C:\\videos\\v9.mp4",
+           "media list multi-step previous");
 }
 
 void TestMediaListRollback() {
@@ -1552,6 +1580,37 @@ void TestSaveAsOutputContainer() {
     DeleteFileW(outputPath.c_str());
 }
 
+void TestNavigationCoalescer() {
+    NavigationCoalescer coalescer;
+    Expect(coalescer.AddWheelDelta(-120) == 1, "coalescer next one");
+    Expect(coalescer.TakePendingSteps() == 1, "coalescer take one");
+    Expect(coalescer.TakePendingSteps() == 0, "coalescer take clears");
+    Expect(coalescer.AddWheelDelta(-360) == 3, "coalescer next three");
+    Expect(coalescer.has_pending(), "coalescer pending");
+    Expect(coalescer.TakePendingSteps() == 3, "coalescer take three");
+    Expect(!coalescer.has_pending(), "coalescer pending cleared");
+
+    Expect(coalescer.AddWheelDelta(-60) == 0, "coalescer partial");
+    Expect(coalescer.AddWheelDelta(-60) == 1, "coalescer partial completes");
+    Expect(coalescer.TakePendingSteps() == 1, "coalescer partial take");
+    Expect(coalescer.AddWheelDelta(120) == -1, "coalescer previous one");
+    Expect(coalescer.TakePendingSteps() == -1, "coalescer previous take");
+
+    coalescer.AddWheelDelta(-60);
+    Expect(coalescer.AddWheelDelta(60) == 0, "coalescer direction reset");
+    Expect(coalescer.TakePendingSteps() == 0, "coalescer direction reset pending");
+
+    coalescer.AddWheelDelta(-240);
+    coalescer.Clear();
+    Expect(coalescer.TakePendingSteps() == 0, "coalescer clear");
+
+    NavigationCoalescer burst;
+    for (int index = 0; index < 12; ++index) {
+        Expect(burst.AddWheelDelta(-120) == 1, "coalescer burst step");
+    }
+    Expect(burst.TakePendingSteps() == 12, "coalescer burst final steps");
+}
+
 void TestVideoEditStateGeometry() {
     using namespace mediapeek;
     const PixelCrop full =
@@ -1691,11 +1750,13 @@ int main() {
     TestMediaListLoadingState();
     TestMediaListMissingTarget();
     TestMediaListNavigationAndDelete();
+    TestMediaListMultiStepNavigation();
     TestMediaListRollback();
     TestMediaListPendingAcrossRescan();
     TestVideoSeekRatio();
     TestVideoSwitchGate();
     TestVideoBarHitTest();
+    TestNavigationCoalescer();
     TestMediaContextMenu();
     TestPropertyPanelLayout();
     TestChromeLayout();

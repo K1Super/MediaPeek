@@ -299,13 +299,24 @@ void VideoPresenter::SetPreloadTargets(const std::wstring& previousPath,
         }
         return target;
     };
-    targets_[kSlotPrevious] = makeTarget(previousPath, previousRequestId);
-    targets_[kSlotNext] = makeTarget(nextPath, nextRequestId);
+    const PreloadTarget previous = makeTarget(previousPath, previousRequestId);
+    const PreloadTarget next = makeTarget(nextPath, nextRequestId);
+    // 目标未变化时不重复进入槽位治理，避免目录事件或导航刷新放大预载抖动。
+    if (previous.path == targets_[kSlotPrevious].path &&
+        previous.requestId == targets_[kSlotPrevious].requestId &&
+        next.path == targets_[kSlotNext].path &&
+        next.requestId == targets_[kSlotNext].requestId) {
+        return;
+    }
+    targets_[kSlotPrevious] = previous;
+    targets_[kSlotNext] = next;
     ApplyPreloadTargets();
 }
 
 void VideoPresenter::ApplyPreloadTargets() {
-    if (preloadDisabled_ || frozen_ || !active_) {
+    // 切换尚未落定首帧时先记录目标，等 switchGate 解除后再一次性启动相邻预载，
+    // 避免加载重配期间在 UI 线程反复创建/回收预载核心。
+    if (preloadDisabled_ || frozen_ || !active_ || switchGate_.Switching()) {
         return;
     }
     for (size_t index = 0; index < kSlotCount; ++index) {
@@ -887,12 +898,16 @@ void VideoPresenter::PrepareFrame(uint32_t width, uint32_t height, uint32_t topB
             }
             bitmapErrorReported_ = false;
         }
-        engine_->RenderFrame(spareBitmap_->texture.Get(), false);
+        // 新文件尚未 START_FILE 时渲染上下文处于重配态，禁止在 UI 线程触碰。
+        if (engine_->FileStarted()) {
+            engine_->RenderFrame(spareBitmap_->texture.Get(), false);
+        }
         if (engine_->HasRenderedFrame()) {
             std::swap(bitmap_, spareBitmap_);
             awaitingFirstFrame_ = false;
             forceFrameAfterSeek_ = false;
             switchGate_.MarkFirstFrame();
+            ApplyPreloadTargets();
             if (pendingPauseIntentValid_) {
                 engine_->SetPaused(pendingPauseIntent_);
                 cachedPaused_ = pendingPauseIntent_;
@@ -936,6 +951,7 @@ void VideoPresenter::PrepareFrame(uint32_t width, uint32_t height, uint32_t topB
         firstFrameLogged_ = true;
         firstFramePresentedPending_ = true;
         switchGate_.MarkFirstFrame();
+        ApplyPreloadTargets();
         if (pendingPauseIntentValid_) {
             engine_->SetPaused(pendingPauseIntent_);
             cachedPaused_ = pendingPauseIntent_;

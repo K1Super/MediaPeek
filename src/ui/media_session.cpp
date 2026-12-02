@@ -400,6 +400,59 @@ void MediaSession::GoPreviousInternal() {
     OpenInternal(*path, false);
 }
 
+void MediaSession::NavigateBySteps(int steps) {
+    if (steps == 0) {
+        return;
+    }
+    if (reloadSilently_) {
+        SetStatus(L"正在更新预览，请稍候", false);
+        return;
+    }
+    if (!navigationGuard_) {
+        NavigateByStepsInternal(steps);
+        return;
+    }
+    const NavigationAction action = [this, steps] { NavigateByStepsInternal(steps); };
+    if (navigationGuard_(action)) {
+        action();
+    }
+}
+
+void MediaSession::NavigateByStepsInternal(int steps) {
+    if (!folderIndex_ || steps == 0) {
+        return;
+    }
+    if (folderIndex_->IsLoading()) {
+        SetStatus(L"目录索引尚未就绪", true);
+        return;
+    }
+    std::optional<std::wstring> target;
+    if (steps > 0) {
+        for (int index = 0; index < steps; ++index) {
+            std::optional<std::wstring> path = folderIndex_->Next();
+            if (!path) {
+                break;
+            }
+            target = std::move(path);
+        }
+    } else {
+        for (int index = 0; index < -steps; ++index) {
+            std::optional<std::wstring> path = folderIndex_->Previous();
+            if (!path) {
+                break;
+            }
+            target = std::move(path);
+        }
+    }
+    if (!target) {
+        SetStatus(steps > 0 ? L"没有更多项目" : L"已是第一个项目", false);
+        return;
+    }
+    // 中间索引只移动不打开，预载与视频请求只按最终目标刷新一次。
+    VideoSwitchTrace::BeginNavigation();
+    OpenInternal(*target, false);
+}
+
 void MediaSession::DeleteCurrent(bool permanent) {
     if (reloadSilently_) {
         SetStatus(L"正在更新预览，请稍候", true);

@@ -18,6 +18,10 @@ void ClientSize(HWND hwnd, uint32_t& width, uint32_t& height) {
 }  // namespace
 
 void MainWindow::OpenPath(const std::wstring& path) {
+    if (hwnd_ != nullptr) {
+        KillTimer(hwnd_, kVideoNavigationTimerId);
+    }
+    videoNavigation_.Clear();
     if (mediaSession_) {
         mediaSession_->Open(path, true);
     }

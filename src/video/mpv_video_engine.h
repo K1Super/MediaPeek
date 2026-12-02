@@ -60,6 +60,8 @@ public:
     void ReportSwap();
     void ConsumeFrameNotification();
     bool IsActive() const { return active_; }
+    // 新文件是否已进入 START_FILE；未启动前禁止触碰渲染上下文。
+    bool FileStarted() const { return fileStarted_.load(std::memory_order_relaxed); }
     bool IsEofReached() const;
     bool HasRenderedFrame() const { return renderedFrame_; }
     bool ConsumeLoadError(std::wstring& error);

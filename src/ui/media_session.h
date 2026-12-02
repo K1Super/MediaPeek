@@ -60,6 +60,8 @@ public:
     void Open(const std::wstring& path, bool rescanDirectory);
     void GoNext();
     void GoPrevious();
+    // 合并后的滚轮导航：只移动索引，最终目标只发起一次打开与一次预载刷新。
+    void NavigateBySteps(int steps);
     void DeleteCurrent(bool permanent);
     bool CanEditCurrent() const;
     // 保存后静默重载进行中：源文件与内存中的 caps 尚未同步。
@@ -96,6 +98,7 @@ private:
     void OpenInternal(const std::wstring& path, bool rescanDirectory);
     void GoNextInternal();
     void GoPreviousInternal();
+    void NavigateByStepsInternal(int steps);
     void DeleteCurrentInternal(bool permanent);
     void StartDelete(DeleteMode mode);
     void RequestPermanentDeleteConfirm();
