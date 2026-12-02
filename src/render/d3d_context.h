@@ -75,6 +75,8 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     bool deviceLost_ = false;
+    // 设备与交换链的创建线程；所有渲染资源操作必须在该线程执行。
+    DWORD ownerThreadId_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;

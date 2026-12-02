@@ -32,6 +32,11 @@ void MainWindow::Render() {
     if (width == 0 || height == 0) {
         return;
     }
+    // 界面资源失效时先重建；重建失败则走设备恢复，绝不允许呈现“只有内容没有界面”的帧。
+    if (!uiRenderer_.EnsureDeviceResources()) {
+        HandleDeviceLost();
+        return;
+    }
 
     VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
     const bool videoActive = video != nullptr && video->Active();
@@ -59,12 +64,51 @@ void MainWindow::Render() {
             ViewportTop(), ContentMargin());
         if (const ImageBitmap* image = mediaSession_ ? mediaSession_->image() : nullptr) {
             D2D1_MATRIX_3X2_F transform = viewState_.Transform();
+            bool clipPreview = false;
+            uint32_t outputWidth = 0;
+            uint32_t outputHeight = 0;
             if (preview) {
                 transform = editController_->PreviewMatrix() * transform;
+                clipPreview =
+                    editController_->PreviewOutputSize(outputWidth, outputHeight);
+            }
+            ID2D1DeviceContext* context = renderer_.d2d_context();
+            bool clipped = false;
+            if (clipPreview && context != nullptr) {
+                const auto mapPoint = [&](float x, float y, float& mappedX, float& mappedY) {
+                    mappedX = x * transform._11 + y * transform._21 + transform.dx;
+                    mappedY = x * transform._12 + y * transform._22 + transform.dy;
+                };
+                float cornersX[4]{};
+                float cornersY[4]{};
+                mapPoint(0.0f, 0.0f, cornersX[0], cornersY[0]);
+                mapPoint(static_cast<float>(outputWidth), 0.0f, cornersX[1], cornersY[1]);
+                mapPoint(0.0f, static_cast<float>(outputHeight), cornersX[2], cornersY[2]);
+                mapPoint(static_cast<float>(outputWidth), static_cast<float>(outputHeight),
+                         cornersX[3], cornersY[3]);
+                float minX = cornersX[0];
+                float minY = cornersY[0];
+                float maxX = cornersX[0];
+                float maxY = cornersY[0];
+                for (int index = 1; index < 4; ++index) {
+                    minX = std::min(minX, cornersX[index]);
+                    minY = std::min(minY, cornersY[index]);
+                    maxX = std::max(maxX, cornersX[index]);
+                    maxY = std::max(maxY, cornersY[index]);
+                }
+                if (maxX > minX && maxY > minY) {
+                    context->PushAxisAlignedClip(
+                        D2D1::RectF(minX, minY, maxX, maxY),
+                        D2D1_ANTIALIAS_MODE_ALIASED);
+                    clipped = true;
+                }
             }
             renderer_.DrawImage(*image, transform,
                                 preview ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
                                         : D2D1_INTERPOLATION_MODE_LINEAR);
+            if (clipped) {
+                context->PopAxisAlignedClip();
+            }
         }
     }
     if (videoSession) {
@@ -93,6 +137,8 @@ void MainWindow::Render() {
         // 编辑底栏接管底部区域时清空标准栏交互状态，避免退出编辑后残留。
         volumePopup_ = false;
         volumeDragging_ = false;
+        speedPopup_ = false;
+        speedHover_ = -1;
         videoHover_ = VideoBarHit::None;
         videoPressed_ = VideoBarHit::None;
         videoHint_.SetTarget(-1);
@@ -118,8 +164,17 @@ void MainWindow::Render() {
     chrome.videoHover = videoHover_;
     chrome.videoPressed = videoPressed_;
     chrome.volumePopup = volumePopup_;
+    chrome.speedPopup = speedPopup_;
+    chrome.speedHover = speedHover_;
     chrome.videoBarOpacity = videoBarOpacity_;
     chrome.videoHintVisible = videoHint_.Visible();
+    chrome.contextMenuOpen = contextMenuOpen_;
+    chrome.contextMenuAnchor = contextMenuAnchor_;
+    chrome.contextMenuHasMedia = ContextMenuHasMedia();
+    chrome.contextMenuHover = contextMenuHover_;
+    chrome.contextMenuPressed = contextMenuPressed_;
+    chrome.propertyPanelOpen = propertyPanelOpen_;
+    chrome.propertyPanelRows = propertyPanelRows_;
     if (videoActive) {
         const VideoPresenter::PlaybackState playback = video->GetPlaybackState();
         chrome.paused = playback.paused;
@@ -130,8 +185,10 @@ void MainWindow::Render() {
         chrome.volume = video->Volume();
         chrome.muted = video->Muted();
         chrome.repeat = video->RepeatEnabled();
+        chrome.speed = video->Speed();
     }
-    uiRenderer_.DrawChrome(chrome);
+    chromePainted_ = uiRenderer_.DrawChrome(chrome);
+    // 命中测试以本帧界面是否真正绘制为准，避免出现不可见却可点击的按钮。
 
     const bool useVideoPresent =
         videoActive && presentationClock_ && presentationClock_->running();
@@ -199,11 +256,43 @@ std::wstring MainWindow::IndexText() const {
 }
 
 void MainWindow::HandleDeviceLost() {
-    if (!renderer_.IsDeviceLost()) {
-        SetStatus(L"渲染器未就绪", true);
+    if (hwnd_ == nullptr || handlingDeviceLoss_) {
         return;
     }
+    handlingDeviceLoss_ = true;
+    // 任何退出路径都必须解除重入标记；错误对话框会在恢复过程中派发窗口消息。
+    struct ReentryGuard {
+        bool& flag;
+        ~ReentryGuard() { flag = false; }
+    } guard{handlingDeviceLoss_};
+    // 任何“无法继续绘制”的路径都进入完整重建，不再保留半失效状态的死路。
+    const ULONGLONG now = GetTickCount64();
+    if (deviceLossWindowStartMs_ == 0 ||
+        now - deviceLossWindowStartMs_ > kDeviceLossWindowMs) {
+        deviceLossWindowStartMs_ = now;
+        deviceLossCount_ = 0;
+        // 统计窗口重新开始时同步清空同一文件的连续计数，避免长时间会话中偶发重置被累计。
+        lastLostMediaPath_.clear();
+        sameMediaLossCount_ = 0;
+    }
+    ++deviceLossCount_;
+    PerfLogInteger("device_loss_count", deviceLossCount_);
+    if (deviceLossCount_ > kDeviceLossLimit) {
+        FailAndCloseRenderer(L"图形设备短时间内连续重置，窗口即将关闭");
+        return;
+    }
+    chromePainted_ = false;
     SetStatus(L"图形设备已重置，正在恢复", true);
+    const std::wstring mediaPath =
+        mediaSession_ ? mediaSession_->current_path() : std::wstring();
+    if (!mediaPath.empty() && mediaPath == lastLostMediaPath_) {
+        ++sameMediaLossCount_;
+    } else {
+        lastLostMediaPath_ = mediaPath;
+        sameMediaLossCount_ = mediaPath.empty() ? 0 : 1;
+    }
+    // 同一文件连续触发设备丢失时不再重新加载它，界面保持可用并给出明确提示。
+    const bool suspendMediaReload = sameMediaLossCount_ >= kSameMediaLossLimit;
     if (presentationClock_) {
         presentationClock_->Stop();
     }
@@ -212,6 +301,10 @@ void MainWindow::HandleDeviceLost() {
     ClientSize(hwnd_, width, height);
     if (mediaSession_) {
         mediaSession_->PrepareForDeviceReset();
+    }
+    if (editController_) {
+        // 设备重建后图像需要重新解码，期间禁止编辑，避免按钮可用但无图可操作。
+        editController_->OnMediaOpened();
     }
     uiRenderer_.Shutdown();
     renderer_.Shutdown();
@@ -224,13 +317,16 @@ void MainWindow::HandleDeviceLost() {
         return;
     }
     uiRenderer_.SetDpiScale(dpiScale_);
-    if (editController_) {
-        editController_->Reinitialize(renderer_.d2d_context());
+    if (editController_ && !editController_->Reinitialize(renderer_.d2d_context())) {
+        FailAndCloseRenderer(L"界面渲染器恢复失败，窗口即将关闭");
+        return;
     }
-    if (videoEditController_) {
-        videoEditController_->Reinitialize(renderer_.d2d_context());
+    if (videoEditController_ &&
+        !videoEditController_->Reinitialize(renderer_.d2d_context())) {
+        FailAndCloseRenderer(L"界面渲染器恢复失败，窗口即将关闭");
+        return;
     }
-    if (mediaSession_) {
+    if (mediaSession_ && !suspendMediaReload) {
         mediaSession_->ReloadAfterDeviceReset();
     }
     if (videoEditController_) {
@@ -238,6 +334,9 @@ void MainWindow::HandleDeviceLost() {
     }
     if (presentationClock_ && mediaSession_ && mediaSession_->VideoActive()) {
         presentationClock_->Start(renderer_.frame_latency_waitable());
+    }
+    if (suspendMediaReload) {
+        SetStatus(L"当前文件触发图形设备重置，已停止预览", true);
     }
     RequestRender();
 }

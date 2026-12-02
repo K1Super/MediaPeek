@@ -45,6 +45,8 @@ public:
     // 新图像就绪 / 保存后静默重载完成。
     void OnImageReady();
     void OnImageReloaded();
+    // 切换媒体时立即失效旧图来源，避免解码失败等场景沿用上一张照片的编辑态。
+    void OnMediaOpened();
 
     bool saving() const { return saving_; }
     bool cropping() const { return cropping_; }
@@ -62,6 +64,8 @@ public:
 
     bool HasPreview() const;
     D2D1_MATRIX_3X2_F PreviewMatrix() const;
+    // 预览输出画布尺寸；绘制时必须裁剪到该矩形，否则裁剪预览会显示画布外原图。
+    bool PreviewOutputSize(uint32_t& width, uint32_t& height) const;
     void DrawOverlay(ID2D1DeviceContext* context, float width, float height, float topBar);
 
 private:
@@ -69,6 +73,10 @@ private:
     struct SaveTaskState;
 
     void RefreshSource();
+    // 工具条常驻：只要当前是非视频媒体就展示，不可编辑的格式仅弱化对应按钮。
+    bool HasCurrentMedia() const;
+    bool ToolbarBusy() const;
+    bool ToolbarActionEnabled(EditAction action) const;
     void ResetState();
     void RecomputeDirty();
     void SyncViewToState();
@@ -183,6 +191,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dimBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> gridBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> errorBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> disabledBrush_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> labelFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> valueFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> buttonFormat_;

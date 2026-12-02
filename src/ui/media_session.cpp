@@ -102,11 +102,6 @@ bool MediaSession::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             }
             return true;
         }
-        case WM_APP_VIDEO_RELEASE_TIMEOUT:
-            if (videoPresenter_) {
-                videoPresenter_->OnReleaseTimeout(static_cast<uint64_t>(wParam));
-            }
-            return true;
         case WM_APP_VIDEO_ENGINE_RETIRED:
             if (videoPresenter_) {
                 videoPresenter_->OnEngineRetired(static_cast<uint64_t>(wParam));

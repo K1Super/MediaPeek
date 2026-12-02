@@ -87,6 +87,15 @@ void VideoEditController::CreateVisuals() {
     create(0xB3261E, 1.0f, errorBrush_);
 }
 
+bool VideoEditController::HasVisuals() const {
+    return context_ && textBrush_ && secondaryBrush_ && hairlineBrush_ && hoverBrush_ &&
+           pressedBrush_ && buttonHoverBrush_ && surfaceBrush_ && trackBrush_ &&
+           glassPanelBrush_ && glassBrush_ && glassHoverBrush_ && glassStrongBrush_ &&
+           glassBorderBrush_ && glassBorderStrongBrush_ && inverseBrush_ && dimBrush_ &&
+           gridBrush_ && errorBrush_ && labelFormat_ && valueFormat_ && buttonFormat_ &&
+           smallFormat_ && detailFormat_;
+}
+
 void VideoEditController::ShutdownVisuals() {
     labelFormat_.Reset();
     valueFormat_.Reset();

@@ -1,6 +1,7 @@
 #include "video/mpv_video_engine.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -94,6 +95,8 @@ MpvVideoEngine::~MpvVideoEngine() {
         eventThread_.join();
     }
     if (renderContext_ != nullptr && api_.render_context_free != nullptr) {
+        // 渲染上下文只能在创建它的渲染所有权线程释放，跨线程释放会与 UI 渲染竞争。
+        assert(renderThreadId_ == 0 || GetCurrentThreadId() == renderThreadId_);
         api_.render_context_free(renderContext_);
         renderContext_ = nullptr;
     }
@@ -216,6 +219,7 @@ bool MpvVideoEngine::AttachRenderContext(ID3D11Device* device, std::wstring& err
 
     api_.render_context_set_update_callback(renderContext_, &MpvVideoEngine::RenderUpdateCallback,
                                             this);
+    renderThreadId_ = GetCurrentThreadId();
     return true;
 }
 
@@ -315,59 +319,13 @@ void MpvVideoEngine::Stop() {
     }
 }
 
-void MpvVideoEngine::StopAndRelease(uint64_t releaseToken) {
-    if (releaseToken == 0) {
-        return;
-    }
-    if (mpv_ == nullptr || faulted_) {
-        PostEvent(kVideoReleasedEvent, kInvalidVideoRequestId, releaseToken, 1);
-        return;
-    }
-    active_ = false;
-    ended_ = false;
-    eofReached_ = false;
-    eofNotified_ = false;
-    fileStarted_ = false;
-    renderedFrame_ = false;
-    framePending_ = true;
-    requestId_ = kInvalidVideoRequestId;
-    loadDeadlineMs_ = 0;
-    loadWatchdogRequestId_ = kInvalidVideoRequestId;
-    {
-        std::lock_guard<std::mutex> seekLock(seekMutex_);
-        ClearSeekStateLocked();
-    }
-    bool hadFile = false;
-    {
-        std::lock_guard<std::mutex> lock(loadMutex_);
-        hadFile = !startedPath_.empty();
-        desiredPath_.clear();
-        desiredRequestId_ = kInvalidVideoRequestId;
-        startedRequestId_ = kInvalidVideoRequestId;
-        if (loadAwaitingStart_) {
-            loadCancelled_ = true;
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lock(releaseMutex_);
-        releaseToken_ = releaseToken;
-    }
-    if (!hadFile) {
-        std::lock_guard<std::mutex> lock(releaseMutex_);
-        const uint64_t token = releaseToken_;
-        releaseToken_ = 0;
-        PostEvent(kVideoReleasedEvent, kInvalidVideoRequestId, token, 0);
-        return;
-    }
-    SendCommand({"stop"});
-}
-
 void MpvVideoEngine::DetachRenderContext() {
     active_ = false;
     fileStarted_ = false;
     renderedFrame_ = false;
     framePending_ = false;
     if (renderContext_ != nullptr) {
+        assert(renderThreadId_ == 0 || GetCurrentThreadId() == renderThreadId_);
         api_.render_context_set_update_callback(renderContext_, nullptr, nullptr);
         api_.render_context_free(renderContext_);
         renderContext_ = nullptr;
@@ -376,6 +334,20 @@ void MpvVideoEngine::DetachRenderContext() {
 
 void MpvVideoEngine::RetagRequest(VideoRequestId requestId) {
     requestId_ = requestId;
+    {
+        std::lock_guard<std::mutex> lock(loadMutex_);
+        // 预载核心晋升后，START_FILE/END_FILE/eof-reached 都按这里记录的标识回投。
+        // 只更新帧标识会让播放结束事件带着旧预载标识被界面的请求门禁丢弃，
+        // 表现为视频播完仍停留在暂停按钮状态。
+        desiredRequestId_ = requestId;
+        issuedRequestId_ = requestId;
+        if (startedPath_ == desiredPath_) {
+            startedRequestId_ = requestId;
+        }
+        if (loadWatchdogRequestId_ != kInvalidVideoRequestId) {
+            loadWatchdogRequestId_ = requestId;
+        }
+    }
     if (framePending_.exchange(false, std::memory_order_acq_rel)) {
         PostMessageW(notifyWindow_, frameMessage_, static_cast<WPARAM>(requestId), 0);
     }
@@ -385,6 +357,7 @@ void MpvVideoEngine::RenderFrame(ID3D11Texture2D* texture, bool force) {
     if (renderContext_ == nullptr || texture == nullptr) {
         return;
     }
+    assert(renderThreadId_ == 0 || GetCurrentThreadId() == renderThreadId_);
     const uint64_t updateFlags = api_.render_context_update(renderContext_);
     if ((updateFlags & MPV_RENDER_UPDATE_FRAME) == 0 && !force) {
         return;
@@ -545,6 +518,20 @@ void MpvVideoEngine::SetMuted(bool muted) {
     muted_ = muted;
     SendCommand({"set", "mute", muted ? "yes" : "no"});
 }
+
+void MpvVideoEngine::SetSpeed(double speed) {
+    if (mpv_ == nullptr || faulted_) {
+        return;
+    }
+    const double value = std::clamp(speed, kVideoSpeedMin, kVideoSpeedMax);
+    speed_ = value;
+    char text[32]{};
+    snprintf(text, sizeof(text), "%.2f", value);
+    // 音调校正由 mpv 默认开启，倍速变化不改变人声音高。
+    SendCommand({"set", "speed", text});
+}
+
+double MpvVideoEngine::Speed() const { return speed_.load(); }
 
 double MpvVideoEngine::PositionSeconds() const { return position_.load(); }
 
@@ -730,18 +717,6 @@ void MpvVideoEngine::EventLoop(std::stop_token stopToken) {
                 if (!process) {
                     break;
                 }
-                // stop 的 END_FILE 才是播放核心真正卸载完成的信号；用它签发释放票据。
-                uint64_t releaseToken = 0;
-                {
-                    std::lock_guard<std::mutex> lock(releaseMutex_);
-                    if (releaseToken_ != 0) {
-                        releaseToken = releaseToken_;
-                        releaseToken_ = 0;
-                    }
-                }
-                if (releaseToken != 0) {
-                    PostEvent(kVideoReleasedEvent, kInvalidVideoRequestId, releaseToken, 0);
-                }
                 if (endFile->reason == MPV_END_FILE_REASON_ERROR) {
                     loadErrorCode_ = endFile->error;
                     loadFailed_ = true;
@@ -887,15 +862,6 @@ void MpvVideoEngine::CheckCommandTimeout() {
         loadCancelled_ = false;
     }
     PostEvent(kVideoCommandTimeoutEvent, timedOutRequestId);
-    uint64_t releaseToken = 0;
-    {
-        std::lock_guard<std::mutex> lock(releaseMutex_);
-        releaseToken = releaseToken_;
-        releaseToken_ = 0;
-    }
-    if (releaseToken != 0) {
-        PostEvent(kVideoReleasedEvent, kInvalidVideoRequestId, releaseToken, 1);
-    }
 }
 
 void MpvVideoEngine::HandlePropertyChange(const mpv_event_property& property) {

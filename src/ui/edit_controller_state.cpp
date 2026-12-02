@@ -53,6 +53,26 @@ void EditController::SyncViewToState() {
     RequestRender();
 }
 
+bool EditController::PreviewOutputSize(uint32_t& width, uint32_t& height) const {
+    const ImageBitmap* image = CurrentImage();
+    if (!hasSource_ || image == nullptr) {
+        return false;
+    }
+    EditState preview = state_;
+    if (cropping_) {
+        preview.cropLeft = 0.0f;
+        preview.cropTop = 0.0f;
+        preview.cropRight = 1.0f;
+        preview.cropBottom = 1.0f;
+    }
+    const EditGeometry geometry =
+        ComputeEditGeometry(preview, caps_.logicalWidth, caps_.logicalHeight, image->width,
+                            image->height);
+    width = geometry.outputWidth;
+    height = geometry.outputHeight;
+    return width > 0 && height > 0;
+}
+
 D2D1_MATRIX_3X2_F EditController::PreviewMatrix() const {
     const ImageBitmap* image = CurrentImage();
     if (!hasSource_ || image == nullptr) {

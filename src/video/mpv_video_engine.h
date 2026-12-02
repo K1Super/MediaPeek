@@ -20,7 +20,10 @@ namespace mediapeek {
 // 自定义事件：mpv 的 END_FILE 只携带原因，加载失败与命令超时需要显式事件通知界面。
 constexpr int kVideoLoadErrorEvent = 1000;
 constexpr int kVideoCommandTimeoutEvent = 1001;
-constexpr int kVideoReleasedEvent = 1002;
+
+// 倍速下发区间：覆盖慢放与快速浏览，超出范围按边界值下发，避免非预期速率。
+constexpr double kVideoSpeedMin = 0.25;
+constexpr double kVideoSpeedMax = 4.0;
 
 // 一个可复用的 libmpv 实例：通过 D3D11 render API 把视频画到调用方提供的纹理，
 // 与图片、UI 共用同一个 D3D11 设备，不使用子窗口或 airspace 叠加。
@@ -39,14 +42,12 @@ public:
     // 异步受理加载命令；运行期加载失败仍由 END_FILE 事件回投。
     bool Open(const std::wstring& path, VideoRequestId requestId, std::wstring& error,
               bool startPaused = false);
-    // 预载帧晋升为当前请求后，更新后续帧消息的请求标识。
-    // 在途的旧标识通知会被门禁丢弃，这里把挂起标记转投到新标识，
-    // 避免晋升瞬间丢失唯一一次帧通知导致首帧停滞。
+    // 预载核心晋升为当前请求后，更新帧、加载与事件回投的请求标识。
+    // 在途的旧标识通知会被门禁丢弃，这里把挂起帧转投到新标识；
+    // 同时同步 startup/ended 事件归属，避免播放结束被当作迟到事件丢弃。
     void RetagRequest(VideoRequestId requestId);
     // 异步停止；界面状态立即失效，播放核心在后台完成卸载。
     void Stop();
-    // 异步停止并在播放核心真正卸载完成后回投释放事件；用于删除/覆盖等破坏性操作。
-    void StopAndRelease(uint64_t releaseToken);
     // 在渲染所有权线程上摘除渲染上下文；之后对象可移交后台线程销毁。
     void DetachRenderContext();
     bool IsFaulted() const { return faulted_.load(); }
@@ -72,6 +73,8 @@ public:
     double Volume() const;
     bool Muted() const;
     void SetMuted(bool muted);
+    void SetSpeed(double speed);
+    double Speed() const;
 
     double PositionSeconds() const;
     double DurationSeconds() const;
@@ -101,6 +104,8 @@ private:
     MpvApi api_;
     mpv_handle* mpv_ = nullptr;
     mpv_render_context* renderContext_ = nullptr;
+    // 渲染上下文创建线程；D3D 渲染接口只允许在该线程使用与释放。
+    DWORD renderThreadId_ = 0;
     std::jthread eventThread_;
 
     std::atomic<bool> framePending_{false};
@@ -122,6 +127,7 @@ private:
     std::atomic<double> duration_{0.0};
     std::atomic<double> volume_{100.0};
     std::atomic<bool> muted_{false};
+    std::atomic<double> speed_{1.0};
     std::atomic<int> videoWidth_{0};
     std::atomic<int> videoHeight_{0};
     std::atomic<int> videoRotation_{0};
@@ -138,9 +144,6 @@ private:
     // 加载看门狗：只有加载超时视为核心故障；seek 超时只丢弃当前命令。
     std::atomic<uint64_t> loadDeadlineMs_{0};
     std::atomic<VideoRequestId> loadWatchdogRequestId_{kInvalidVideoRequestId};
-    // stop 只以真实的 END_FILE（播放核心卸载完成）作为释放屏障，不用 COMMAND_REPLY。
-    std::mutex releaseMutex_;
-    uint64_t releaseToken_ = 0;
 
     // 加载状态机：同一时刻最多只发起一个加载，START_FILE 归属唯一，避免快速切换误配事件。
     std::mutex loadMutex_;

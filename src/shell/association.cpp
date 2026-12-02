@@ -89,16 +89,6 @@ void RefreshMediaAssociations() {
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
-bool OpenDefaultAppsSettings(std::wstring& error) {
-    HINSTANCE result = ShellExecuteW(nullptr, L"open", L"ms-settings:defaultapps", nullptr,
-                                     nullptr, SW_SHOWNORMAL);
-    if (reinterpret_cast<INT_PTR>(result) <= 32) {
-        error = L"无法打开系统默认应用设置";
-        return false;
-    }
-    return true;
-}
-
 bool RevealInExplorer(const std::wstring& path, std::wstring& error) {
     PIDLIST_ABSOLUTE item = ILCreateFromPathW(path.c_str());
     if (item == nullptr) {

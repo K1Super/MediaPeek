@@ -27,7 +27,14 @@ void MainWindow::OnSessionEvent(MediaSession::Event event) {
     switch (event) {
         case MediaSession::Event::Opened:
         case MediaSession::Event::ContentCleared:
-            CloseVideoVolumePopup();
+            ClosePropertyPanel();
+            CloseVideoPopups();
+            // 媒体已切换，重新计入图形异常统计，避免旧文件的历史影响新文件。
+            lastLostMediaPath_.clear();
+            sameMediaLossCount_ = 0;
+            if (editController_) {
+                editController_->OnMediaOpened();
+            }
             if (mediaSession_ && mediaSession_->CurrentIsVideo()) {
                 ShowVideoBar();
             } else {

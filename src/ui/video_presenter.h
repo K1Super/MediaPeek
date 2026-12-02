@@ -2,8 +2,11 @@
 
 #include <windows.h>
 
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -26,6 +29,12 @@ struct PreloadEngineReady {
     VideoRequestId requestId = kInvalidVideoRequestId;
     std::unique_ptr<MpvVideoEngine> engine;
     std::wstring error;
+};
+
+// 视频引擎后台任务：只承载 mpv 核心初始化或核心拆除，不触碰 D3D 渲染上下文。
+struct VideoEngineBackgroundJob {
+    virtual ~VideoEngineBackgroundJob() = default;
+    virtual void Run() = 0;
 };
 
 // 视频呈现层：管理 libmpv 实例、视频纹理与播放控制，不负责窗口创建与图片逻辑。
@@ -91,6 +100,8 @@ public:
 
     // 探测结果注入；显示尺寸为 0 时表示未知，裁剪入口不可用。
     void SetSourceDisplaySize(int width, int height);
+    // 已知的视频显示尺寸；任一维为 0 表示尚未探测。
+    void SourceDisplaySize(int& width, int& height) const;
     // 视频画面在客户区中的实际显示矩形；bottomInset 为底部让出高度。
     D2D1_RECT_F ContentRect(float width, float height, float topBar,
                             float bottomInset) const;
@@ -121,6 +132,9 @@ public:
     void SetMuted(bool muted);
     void ToggleRepeat();
     bool RepeatEnabled() const { return repeat_; }
+    // 倍速为会话级偏好：切换视频与重建播放核心后保持，写入范围见 kVideoSpeedMin/Max。
+    void SetSpeed(double speed);
+    double Speed() const { return cachedSpeed_; }
     void BeginSeek(double ratio);
     void UpdateSeek(double ratio);
     void EndSeek(double ratio);
@@ -128,7 +142,7 @@ public:
 
     using ReleaseCallback = std::function<void(bool)>;
 
-    // 导出冻结：先保留最后一帧，再异步释放源文件句柄；完成后回调。
+    // 导出冻结：退役播放核心以释放源文件句柄，保留最后一帧纹理；核心销毁后回调。
     bool RequestFreezeForExport(ReleaseCallback done);
     // 删除等破坏性操作：在渲染线程摘除上下文，后台销毁整个引擎，句柄关闭后回调。
     // 同时驱逐预载池中持有同一路径的核心，确保删除前所有句柄已关闭。
@@ -139,8 +153,6 @@ public:
                                   ReleaseCallback done);
     // 控制器销毁前撤销回调，避免完成事件回调到已释放对象。
     void CancelPendingCallbacks();
-    // 释放屏障总超时；由窗口消息线程调用。
-    void OnReleaseTimeout(uint64_t releaseToken);
 
 private:
     // 方向性预载槽：previous 用于后退，next 用于前进，各自持有独立播放核心与首帧纹理。
@@ -177,10 +189,9 @@ private:
     };
 
     bool EnsureEngine(std::wstring& error);
-    bool BeginEngineRelease(ReleaseCallback done, bool freeze);
-    void HandleReleaseComplete(const VideoEngineEvent& event);
+    // 播放核心创建或晋升后统一回放用户偏好，避免任一绑定路径遗漏设置。
+    void ApplyPlaybackPreferences();
     void FinishResume(bool ok);
-    void StopReleaseTimeout();
     void RefreshSourceDisplaySizeFromEngine();
     void SeekAt(double ratio, bool exact);
     void RefreshPlaybackCache();
@@ -200,8 +211,16 @@ private:
     std::unique_ptr<MpvVideoEngine> TakeIdleEngine();
     std::unique_ptr<ImageBitmap> TakeIdleBitmap();
     void TrimIdleEngines(size_t keep);
+    // 后台队列串行执行预载核心初始化与 mpv 核心拆除，避免线程数量随切换次数增长。
+    void EnqueueBackgroundJob(std::unique_ptr<VideoEngineBackgroundJob> job);
+    void StopBackgroundWorker();
+    // 必须在渲染所有权线程调用：先摘除渲染上下文，再交给后台线程拆除 mpv 核心。
+    // D3D 渲染上下文不能在其他线程释放，否则会与 UI 线程渲染竞争设备上下文。
+    void RetireEngine(std::unique_ptr<MpvVideoEngine> engine);
 
     HWND notifyWindow_ = nullptr;
+    // 创建与渲染所有权线程（UI 线程）；D3D 渲染上下文只在此时释放。
+    DWORD uiThreadId_ = 0;
     D3DContext& renderer_;
     StatusCallback statusCallback_;
     RenderCallback renderCallback_;
@@ -244,6 +263,7 @@ private:
     double cachedDuration_ = 0.0;
     double cachedVolume_ = 100.0;
     bool cachedMuted_ = false;
+    double cachedSpeed_ = 1.0;
     bool repeat_ = false;
     bool cachedPaused_ = true;
     bool pendingPauseIntentValid_ = false;
@@ -253,14 +273,13 @@ private:
     bool seekFramePending_ = false;
     Stopwatch seekFrameStopwatch_;
     double seekMetricTargetSeconds_ = 0.0;
-    uint64_t nextReleaseToken_ = 0;
-    uint64_t releaseToken_ = 0;
-    bool releaseFreezes_ = false;
-    ReleaseCallback releaseCallback_;
     ReleaseCallback resumeCallback_;
-    std::jthread releaseTimeoutThread_;
-    // 故障/删除退役的 core 在后台线程拆除；析构时统一回收，避免阻塞窗口线程。
-    std::vector<std::thread> retiredEngines_;
+    // 预载初始化与非渲染核心拆除共用的单后台队列；析构时先停止并等待队列结束。
+    std::deque<std::unique_ptr<VideoEngineBackgroundJob>> backgroundJobs_;
+    std::mutex backgroundMutex_;
+    std::condition_variable_any backgroundCv_;
+    std::jthread backgroundWorker_;
+    bool backgroundStopping_ = false;
     uint64_t nextRetireToken_ = 0;
     std::unordered_map<uint64_t, ReleaseCallback> retireCallbacks_;
     std::unordered_map<uint64_t, int> retirePending_;

@@ -21,7 +21,7 @@ bool IsHovered(EditAction current, EditAction action, EditAction pressed) {
 
 void EditController::DrawOverlay(ID2D1DeviceContext* context, float width, float height,
                                  float topBar) {
-    if (context == nullptr || !surfaceBrush_ || !hasSource_) {
+    if (context == nullptr || !surfaceBrush_) {
         return;
     }
     context_ = context;
@@ -41,7 +41,14 @@ void EditController::DrawOverlay(ID2D1DeviceContext* context, float width, float
         DrawSaveBar(context, layout);
         return;
     }
-    DrawToolbar(context, layout);
+    // 工具条常驻：WebP 等不可编辑格式也保留按钮骨架，仅弱化不可用项，
+    // 避免切换文件后整条功能栏突然消失。
+    if (HasCurrentMedia()) {
+        DrawToolbar(context, layout);
+    }
+    if (!hasSource_) {
+        return;
+    }
     if (popup_ == EditPopup::Angle) {
         DrawAnglePopup(context, layout);
     } else if (popup_ == EditPopup::Overwrite || popup_ == EditPopup::NonPerfect) {
@@ -73,16 +80,20 @@ void EditController::DrawToolbar(ID2D1DeviceContext* context,
         EditAction::ToggleCrop, EditAction::Reset, EditAction::Save,
         EditAction::SaveAs,     EditAction::Delete,
     };
+    // 同一帧内可用性只计算一次，绘制与命中判定保持同源。
+    const bool hasMedia = HasCurrentMedia();
+    const bool busy = ToolbarBusy();
     for (int index = 0; index < 5; ++index) {
         const D2D1_RECT_F& rect = layout.toolbarItems[index];
         const EditAction action = itemActions[index];
-        const bool hovered = IsHovered(hoverAction_, action, pressedAction_);
+        const bool enabled = EditToolbarActionEnabled(action, hasSource_, hasMedia, busy);
+        const bool hovered = enabled && IsHovered(hoverAction_, action, pressedAction_);
         edit_icons::DrawHoverFill(context, rect, scale,
                                   pressedAction_ == action ? pressedBrush_.Get()
                                                            : hoverBrush_.Get(),
                                   hovered);
-        ID2D1Brush* brush = textBrush_.Get();
-        if (index == 4 && hovered) {
+        ID2D1Brush* brush = enabled ? textBrush_.Get() : disabledBrush_.Get();
+        if (enabled && index == 4 && hovered) {
             brush = errorBrush_.Get();
         }
         switch (index) {

@@ -21,6 +21,7 @@
 #include "media/media_list.h"
 #include "platform/file_commit.h"
 #include "platform/path_utils.h"
+#include "ui/context_menu.h"
 #include "ui/edit_overlay_layout.h"
 #include "ui/video_edit/video_edit_layout.h"
 #include "ui/ui_theme.h"
@@ -28,6 +29,7 @@
 #include "ui/video_input.h"
 #include "ui/video_layout.h"
 #include "ui/window_text.h"
+#include "render/ui_renderer.h"
 #include "video/edit/video_edit_state.h"
 #include "video/export/video_export_plan.h"
 #include "video/playback/playback_render_gate.h"
@@ -487,6 +489,7 @@ void TestVideoSeekRatio() {
     using mediapeek::ComputeVideoBarLayout;
     using mediapeek::ComputeVideoSeekRatio;
     using mediapeek::ComputeVideoVolumeRatio;
+    using mediapeek::FormatVideoSpeedLabel;
     const float width = 1000.0f;
     const float height = 800.0f;
     const float dpi = 1.0f;
@@ -495,6 +498,28 @@ void TestVideoSeekRatio() {
     Expect(layout.seek.right > layout.seek.left, "video seek rect valid");
     Expect(layout.startTime.left < layout.seek.left, "video start time left of seek");
     Expect(layout.endTime.right > layout.seek.right, "video end time right of seek");
+    Expect(layout.speed.right > layout.speed.left, "video speed chip valid");
+    Expect(layout.speed.right <= layout.repeat.left, "video speed chip before repeat");
+    Expect(layout.repeat.right <= layout.volume.left, "video buttons group fits panel");
+    Expect(FormatVideoSpeedLabel(1.0) == L"1×", "video speed label integer");
+    Expect(FormatVideoSpeedLabel(1.25) == L"1.25×", "video speed label hundredths");
+    Expect(FormatVideoSpeedLabel(0.75) == L"0.75×", "video speed label three quarters");
+    Expect(FormatVideoSpeedLabel(2.0) == L"2×", "video speed label double");
+    Expect(mediapeek::kVideoSpeedPresetCount == 6, "video speed preset count");
+    Expect(mediapeek::kVideoSpeedPresets[0] == 2.0 &&
+               mediapeek::kVideoSpeedPresets[mediapeek::kVideoSpeedPresetCount - 1] == 0.5,
+           "video speed presets ordered fast to slow");
+    const mediapeek::VideoBarLayout speedLayout =
+        ComputeVideoBarLayout(width, height, dpi, false, true);
+    Expect(speedLayout.speedPopup.bottom < speedLayout.speed.top &&
+               speedLayout.speed.top - speedLayout.speedPopup.bottom <= 8.5f,
+           "video speed popup anchors near speed chip");
+    Expect(speedLayout.speedOptions[0].top >= speedLayout.speedPopup.top &&
+               speedLayout.speedOptions[mediapeek::kVideoSpeedPresetCount - 1].bottom <=
+                   speedLayout.speedPopup.bottom,
+           "video speed options inside popup");
+    Expect(speedLayout.speedOptions[0].bottom <= speedLayout.speedOptions[1].top,
+           "video speed options stacked downward");
     const float left = layout.seek.left;
     const float right = layout.seek.right;
     Expect(std::abs(ComputeVideoSeekRatio(layout, left) - 0.0) < 0.0001,
@@ -532,8 +557,16 @@ void TestVideoSeekRatio() {
     mediapeek::VideoBarLayout shifted = layout;
     mediapeek::TranslateVideoBarLayout(shifted, slide);
     Expect(std::abs((shifted.panel.top - layout.panel.top) - slide) < 0.0001f &&
-               std::abs((shifted.volume.top - layout.volume.top) - slide) < 0.0001f,
+               std::abs((shifted.volume.top - layout.volume.top) - slide) < 0.0001f &&
+               std::abs((shifted.speed.top - layout.speed.top) - slide) < 0.0001f,
            "video bar layout translated downward");
+    mediapeek::VideoBarLayout shiftedPopup = speedLayout;
+    mediapeek::TranslateVideoBarLayout(shiftedPopup, slide);
+    Expect(std::abs((shiftedPopup.speedPopup.top - speedLayout.speedPopup.top) - slide) <
+                   0.0001f &&
+               std::abs((shiftedPopup.speedOptions[0].top - speedLayout.speedOptions[0].top) -
+                        slide) < 0.0001f,
+           "video speed popup translated downward");
 }
 
 void TestVideoSwitchGate() {
@@ -587,6 +620,7 @@ void TestVideoSwitchGate() {
 void TestVideoBarHitTest() {
     using mediapeek::ComputeVideoBarLayout;
     using mediapeek::HitTestVideoBar;
+    using mediapeek::HitTestVideoSpeedOption;
     using mediapeek::IsOverVideoContent;
     using mediapeek::VideoBarHit;
     constexpr uint32_t width = 1000;
@@ -611,6 +645,9 @@ void TestVideoBarHitTest() {
     Expect(HitTestVideoBar(centerX(layout.repeat), centerY(layout.repeat), width, height,
                            dpi) == VideoBarHit::Repeat,
            "video hit repeat button");
+    Expect(HitTestVideoBar(centerX(layout.speed), centerY(layout.speed), width, height,
+                           dpi) == VideoBarHit::Speed,
+           "video hit speed chip");
     Expect(HitTestVideoBar(centerX(layout.volume), centerY(layout.volume), width, height,
                            dpi) == VideoBarHit::Volume,
            "video hit volume button");
@@ -639,6 +676,26 @@ void TestVideoBarHitTest() {
                            centerY(popupLayout.volumeTrack), width, height, dpi, false) ==
                VideoBarHit::None,
            "video volume popup hidden");
+    const mediapeek::VideoBarLayout speedLayout =
+        ComputeVideoBarLayout(width, height, dpi, false, true);
+    Expect(HitTestVideoBar(centerX(speedLayout.speedOptions[3]),
+                           centerY(speedLayout.speedOptions[3]), width, height, dpi, false,
+                           0.0f, true) == VideoBarHit::SpeedOption,
+           "video speed popup option hit");
+    Expect(HitTestVideoSpeedOption(speedLayout, centerX(speedLayout.speedOptions[3]),
+                                   centerY(speedLayout.speedOptions[3])) == 3,
+           "video speed option index");
+    Expect(HitTestVideoBar(centerX(speedLayout.speedOptions[3]),
+                           centerY(speedLayout.speedOptions[3]), width, height, dpi, false,
+                           0.0f, false) == VideoBarHit::None,
+           "video speed popup hidden");
+    Expect(HitTestVideoBar(centerX(speedLayout.speedPopup),
+                           static_cast<int>(speedLayout.speedPopup.top) + 1, width, height,
+                           dpi, false, 0.0f, true) == VideoBarHit::None,
+           "video speed popup padding not an option");
+    Expect(HitTestVideoBar(centerX(layout.speed), centerY(layout.speed), width, height, dpi) ==
+               VideoBarHit::Speed,
+           "video hit speed chip without popup");
     Expect(IsOverVideoContent(static_cast<int>(layout.panel.top) - 10, height, dpi),
            "video content area");
     Expect(!IsOverVideoContent(static_cast<int>(layout.panel.bottom), height, dpi),
@@ -647,6 +704,9 @@ void TestVideoBarHitTest() {
     Expect(HitTestVideoBar(centerX(layout2x.play), centerY(layout2x.play), width, height,
                            2.0f) == VideoBarHit::PlayButton,
            "video hit play button at 2x dpi");
+    Expect(HitTestVideoBar(centerX(layout2x.speed), centerY(layout2x.speed), width, height,
+                           2.0f) == VideoBarHit::Speed,
+           "video hit speed chip at 2x dpi");
 }
 
 void TestWindowText() {
@@ -839,24 +899,129 @@ void TestEditOverlayLayout() {
                "content rect centered");
 }
 
+void TestEditToolbarAvailability() {
+    using mediapeek::EditAction;
+    using mediapeek::EditToolbarActionEnabled;
+
+    // 不可编辑格式（WebP/GIF 等）：工具条仍常驻，仅删除可用。
+    Expect(EditToolbarActionEnabled(EditAction::Delete, false, true, false),
+           "delete enabled for non-editable media");
+    Expect(!EditToolbarActionEnabled(EditAction::ToggleCrop, false, true, false),
+           "crop disabled for non-editable media");
+    Expect(!EditToolbarActionEnabled(EditAction::Reset, false, true, false),
+           "reset disabled for non-editable media");
+    Expect(!EditToolbarActionEnabled(EditAction::Save, false, true, false),
+           "save disabled for non-editable media");
+    Expect(!EditToolbarActionEnabled(EditAction::SaveAs, false, true, false),
+           "save as disabled for non-editable media");
+
+    // 可编辑照片：编辑类按钮全部可用。
+    Expect(EditToolbarActionEnabled(EditAction::ToggleCrop, true, true, false),
+           "crop enabled for editable media");
+    Expect(EditToolbarActionEnabled(EditAction::Reset, true, true, false),
+           "reset enabled for editable media");
+    Expect(EditToolbarActionEnabled(EditAction::Save, true, true, false),
+           "save enabled for editable media");
+    Expect(EditToolbarActionEnabled(EditAction::SaveAs, true, true, false),
+           "save as enabled for editable media");
+    Expect(EditToolbarActionEnabled(EditAction::Delete, true, true, false),
+           "delete enabled for editable media");
+
+    // 无当前媒体：所有按钮都不可用。
+    Expect(!EditToolbarActionEnabled(EditAction::Delete, false, false, false),
+           "delete disabled without media");
+    Expect(!EditToolbarActionEnabled(EditAction::Save, true, false, false),
+           "save disabled without media");
+
+    // 保存或静默重载期间全部禁用，避免并发写盘与会话破坏。
+    Expect(!EditToolbarActionEnabled(EditAction::Delete, true, true, true),
+           "delete disabled while busy");
+    Expect(!EditToolbarActionEnabled(EditAction::Save, true, true, true),
+           "save disabled while busy");
+    Expect(!EditToolbarActionEnabled(EditAction::CropApply, true, true, false),
+           "non-toolbar action not exposed by toolbar helper");
+}
+
+void TestMediaContextMenu() {
+    using mediapeek::ComputeMediaContextMenuLayout;
+    using mediapeek::HitTestMediaContextMenu;
+    using mediapeek::kMediaContextMenuItems;
+    using mediapeek::MediaContextCommand;
+    constexpr float dpi = 1.0f;
+
+    const mediapeek::MediaContextMenuLayout layout =
+        ComputeMediaContextMenuLayout(100.0f, 100.0f, 1000.0f, 800.0f, dpi, true);
+    Expect(layout.visible, "context menu visible");
+    // 7 个普通项与 2 条分隔线。
+    Expect(layout.visibleCount == 9, "context menu media row count");
+    ExpectNear(layout.panel.bottom - layout.panel.top, 252.0f, 0.001f,
+               "context menu media height");
+    Expect(HitTestMediaContextMenu(layout, layout.items[0].left + 2.0f,
+                                   layout.items[0].top + 2.0f) == 0,
+           "context menu hit copy file");
+    Expect(HitTestMediaContextMenu(layout, layout.items[5].left + 2.0f,
+                                   layout.items[5].top + 2.0f) == -1,
+           "context menu separator not interactive");
+    Expect(HitTestMediaContextMenu(layout, 500.0f, 500.0f) == -1,
+           "context menu blank not interactive");
+    Expect(kMediaContextMenuItems[0].command == MediaContextCommand::CopyFile &&
+               kMediaContextMenuItems[6].command == MediaContextCommand::OpenFile &&
+               kMediaContextMenuItems[8].command == MediaContextCommand::DeleteCurrent,
+           "context menu command order");
+    Expect(std::wstring(kMediaContextMenuItems[8].label) == L"删除" &&
+               kMediaContextMenuItems[8].danger,
+           "context menu delete label");
+
+    const mediapeek::MediaContextMenuLayout emptyLayout =
+        ComputeMediaContextMenuLayout(100.0f, 100.0f, 1000.0f, 800.0f, dpi, false);
+    Expect(emptyLayout.visibleCount == 1 && emptyLayout.visibleIndices[0] == 6,
+           "context menu empty state keeps open only");
+
+    const mediapeek::MediaContextMenuLayout flipped =
+        ComputeMediaContextMenuLayout(990.0f, 790.0f, 1000.0f, 800.0f, dpi, true);
+    Expect(flipped.panel.right <= 992.0f && flipped.panel.bottom <= 792.0f,
+           "context menu clamped inside window");
+    Expect(flipped.panel.left < 990.0f && flipped.panel.top < 790.0f,
+           "context menu flips at edges");
+}
+
+void TestPropertyPanelLayout() {
+    using mediapeek::ComputePropertyPanelLayout;
+    const mediapeek::PropertyPanelLayout layout =
+        ComputePropertyPanelLayout(7, 1000.0f, 800.0f, 1.0f);
+    Expect(layout.visible && layout.rowCount == 7, "property panel visible rows");
+    ExpectNear(layout.panel.left, 270.0f, 0.001f, "property panel left");
+    ExpectNear(layout.panel.right, 730.0f, 0.001f, "property panel right");
+    ExpectNear(layout.panel.top, 260.0f, 0.001f, "property panel top");
+    ExpectNear(layout.panel.bottom, 540.0f, 0.001f, "property panel bottom");
+    ExpectNear(layout.labels[0].top, layout.title.bottom + 6.0f, 0.001f,
+               "property panel first row");
+    ExpectNear(layout.values[0].left, 360.0f, 0.001f, "property panel value column");
+    Expect(!ComputePropertyPanelLayout(0, 1000.0f, 800.0f, 1.0f).visible,
+           "property panel hidden without rows");
+    const mediapeek::PropertyPanelLayout narrow =
+        ComputePropertyPanelLayout(8, 320.0f, 800.0f, 1.0f);
+    Expect(narrow.panel.right <= 296.001f, "property panel narrow clamp");
+}
+
 void TestChromeLayout() {
     using mediapeek::ChromeButton;
     using mediapeek::ComputeChromeLayout;
     using mediapeek::HitTestChromeButton;
     const mediapeek::ChromeLayout layout = ComputeChromeLayout(1100.0f, 760.0f, 1.0f);
-    ExpectNear(layout.titleBar.bottom, 56.0f, 0.001f, "chrome title bar height");
+    ExpectNear(layout.titleBar.bottom, 42.0f, 0.001f, "chrome title bar height");
     ExpectNear(layout.closeButton.left, 1054.0f, 0.001f, "chrome close left");
     ExpectNear(layout.maximizeButton.left, 1008.0f, 0.001f, "chrome maximize left");
     ExpectNear(layout.minimizeButton.left, 962.0f, 0.001f, "chrome minimize left");
-    Expect(HitTestChromeButton(layout, 1077.0f, 28.0f) == ChromeButton::Close,
+    Expect(HitTestChromeButton(layout, 1077.0f, 21.0f) == ChromeButton::Close,
            "chrome close hit");
-    Expect(HitTestChromeButton(layout, 1031.0f, 28.0f) == ChromeButton::Maximize,
+    Expect(HitTestChromeButton(layout, 1031.0f, 21.0f) == ChromeButton::Maximize,
            "chrome maximize hit");
-    Expect(HitTestChromeButton(layout, 985.0f, 28.0f) == ChromeButton::Minimize,
+    Expect(HitTestChromeButton(layout, 985.0f, 21.0f) == ChromeButton::Minimize,
            "chrome minimize hit");
-    Expect(HitTestChromeButton(layout, 933.0f, 28.0f) == ChromeButton::None,
+    Expect(HitTestChromeButton(layout, 933.0f, 21.0f) == ChromeButton::None,
            "chrome delete area removed");
-    Expect(HitTestChromeButton(layout, 600.0f, 28.0f) == ChromeButton::None,
+    Expect(HitTestChromeButton(layout, 600.0f, 21.0f) == ChromeButton::None,
            "chrome caption area");
     Expect(HitTestChromeButton(layout, 600.0f, 100.0f) == ChromeButton::None,
            "chrome content area");
@@ -1529,6 +1694,8 @@ int main() {
     TestVideoSeekRatio();
     TestVideoSwitchGate();
     TestVideoBarHitTest();
+    TestMediaContextMenu();
+    TestPropertyPanelLayout();
     TestChromeLayout();
     TestWindowText();
     TestViewStateFit();
@@ -1537,6 +1704,7 @@ int main() {
     TestCropGeometry();
     TestD2DMatrixOrder();
     TestEditOverlayLayout();
+    TestEditToolbarAvailability();
     TestEditGeometry();
     TestDihedralComposition();
     TestJpegLossless();

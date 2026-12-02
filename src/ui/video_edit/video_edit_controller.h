@@ -192,6 +192,8 @@ private:
                        bool highlighted, bool strong);
 
     void CreateVisuals();
+    // 设备相关画刷必须全部创建成功，否则界面会静默缺失且仍可命中。
+    bool HasVisuals() const;
     void ShutdownVisuals();
     void CreateTextFormats();
     void RequestRender();

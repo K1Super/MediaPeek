@@ -69,6 +69,30 @@ struct EditOverlayHit {
     bool insideCropBar = false;
 };
 
+// 工具条动作可用性：绘制、命中与光标共用同一判定，避免出现
+// “按钮可见却点不动”或“按钮不可见却仍响应点击”的状态分叉。
+inline bool EditToolbarActionEnabled(EditAction action, bool hasSource, bool hasMedia,
+                                     bool busy) {
+    if (busy || !hasMedia) {
+        return false;
+    }
+    if (action == EditAction::Delete) {
+        return true;
+    }
+    if (!hasSource) {
+        return false;
+    }
+    switch (action) {
+        case EditAction::ToggleCrop:
+        case EditAction::Reset:
+        case EditAction::Save:
+        case EditAction::SaveAs:
+            return true;
+        default:
+            return false;
+    }
+}
+
 EditOverlayLayout ComputeEditOverlayLayout(float contentWidth, float contentHeight, float topBar,
                                            float dpiScale, bool saving, bool cropping);
 

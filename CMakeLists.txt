@@ -148,6 +148,7 @@ add_executable(MediaPeek WIN32
     src/app/application.cpp
     src/app/single_instance.cpp
     src/ui/main_window.cpp
+    src/ui/main_window_context_menu.cpp
     src/ui/main_window_render.cpp
     src/ui/main_window_actions.cpp
     src/ui/main_window_session.cpp
@@ -181,7 +182,6 @@ add_executable(MediaPeek WIN32
     src/shell/association.cpp
     src/shell/delete_service.cpp
     src/shell/file_dialog.cpp
-    src/shell/media_context_menu.cpp
     src/video/mpv_api.cpp
     src/video/mpv_video_engine.cpp
     src/app/resources.rc
@@ -207,6 +207,7 @@ target_link_libraries(MediaPeek PRIVATE
     windowscodecs
     shlwapi
     shell32
+    imm32
     advapi32
     ole32
     oleaut32

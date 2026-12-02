@@ -65,6 +65,9 @@ bool VideoEditController::Initialize(ID2D1DeviceContext* context,
     }
     CreateVisuals();
     CreateTextFormats();
+    if (!HasVisuals()) {
+        return false;
+    }
     probeContext_ = std::make_shared<ProbeContext>();
     probeContext_->hwnd = hwnd_;
     probeThread_ = std::thread(ProbeWorker, probeContext_);
@@ -722,6 +725,9 @@ bool VideoEditController::Reinitialize(ID2D1DeviceContext* context) {
     }
     CreateVisuals();
     CreateTextFormats();
+    if (!HasVisuals()) {
+        return false;
+    }
     RequestRender();
     return true;
 }

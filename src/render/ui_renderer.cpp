@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <vector>
 
 #include "app/resource_ids.h"
+#include "ui/context_menu.h"
 #include "ui/edit_icons.h"
 #include "ui/video_layout.h"
 
@@ -65,6 +67,8 @@ void UiRenderer::Shutdown() {
     toastFormat_.Reset();
     timeStartFormat_.Reset();
     timeEndFormat_.Reset();
+    speedFormat_.Reset();
+    menuFormat_.Reset();
     ellipsisSign_.Reset();
     barBrush_.Reset();
     hairlineBrush_.Reset();
@@ -91,6 +95,24 @@ void UiRenderer::Shutdown() {
 void UiRenderer::SetDpiScale(float dpiScale) {
     dpiScale_ = std::max(1.0f, dpiScale);
     CreateTextFormats();
+}
+
+bool UiRenderer::DeviceResourcesReady() const {
+    return context_ && barBrush_ && hairlineBrush_ && textBrush_ && secondaryBrush_ &&
+           mutedBrush_ && hoverBrush_ && pressedBrush_ && dangerBrush_ && closeHoverBrush_ &&
+           videoBarBrush_ && borderBrush_ && borderInactiveBrush_ && toastSurfaceBrush_ &&
+           toastBorderBrush_ && toastTextBrush_ && playGeometry_;
+}
+
+bool UiRenderer::EnsureDeviceResources() {
+    if (DeviceResourcesReady()) {
+        return true;
+    }
+    if (!context_) {
+        return false;
+    }
+    CreateDeviceResources();
+    return DeviceResourcesReady();
 }
 
 bool UiRenderer::CreateDeviceResources() {
@@ -143,6 +165,8 @@ void UiRenderer::CreateTextFormats() {
     toastFormat_.Reset();
     timeStartFormat_.Reset();
     timeEndFormat_.Reset();
+    speedFormat_.Reset();
+    menuFormat_.Reset();
     ellipsisSign_.Reset();
     if (!dwriteFactory_) {
         return;
@@ -163,6 +187,12 @@ void UiRenderer::CreateTextFormats() {
     dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                      12.0f * scale, L"zh-CN", &timeEndFormat_);
+    dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     12.0f * scale, L"zh-CN", &speedFormat_);
+    dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     12.5f * scale, L"zh-CN", &menuFormat_);
 
     const auto configure = [](IDWriteTextFormat* format, DWRITE_TEXT_ALIGNMENT alignment) {
         if (format != nullptr) {
@@ -176,6 +206,8 @@ void UiRenderer::CreateTextFormats() {
     configure(toastFormat_.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
     configure(timeStartFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
     configure(timeEndFormat_.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+    configure(speedFormat_.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    configure(menuFormat_.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
     if (titleFormat_) {
         ComPtr<IDWriteInlineObject> sign;
@@ -243,9 +275,9 @@ bool UiRenderer::LoadIcon(int resourceId, ComPtr<ID2D1Bitmap1>& target) {
                                             properties, &target));
 }
 
-void UiRenderer::DrawChrome(const ChromePaintState& state) {
+bool UiRenderer::DrawChrome(const ChromePaintState& state) {
     if (!context_ || !barBrush_ || !textBrush_ || state.width <= 0.0f || state.height <= 0.0f) {
-        return;
+        return false;
     }
     const float scale = std::max(1.0f, state.dpiScale);
     const ChromeLayout layout = ComputeChromeLayout(state.width, state.height, scale);
@@ -287,7 +319,8 @@ void UiRenderer::DrawChrome(const ChromePaintState& state) {
         }
     }
 
-    if (state.videoActive && state.videoBarOpacity > 0.001f) {
+    // 与主窗口的命中阈值保持一致：低于该透明度视为完全收起，不可见也不可点。
+    if (state.videoActive && state.videoBarOpacity > 0.01f) {
         DrawVideoControls(state, scale);
     }
 
@@ -299,6 +332,13 @@ void UiRenderer::DrawChrome(const ChromePaintState& state) {
 
     DrawMediaCounter(state, scale);
     DrawStatusToast(state, layout, scale);
+    if (state.contextMenuOpen) {
+        DrawContextMenu(state, scale);
+    }
+    if (state.propertyPanelOpen) {
+        DrawPropertyPanel(state, scale);
+    }
+    return true;
 }
 
 // 底部居中媒体索引：第几个 / 总数，轻玻璃键保证在任意画面上都可读。
@@ -475,8 +515,8 @@ void UiRenderer::DrawCaptionGlyph(ChromeButton button, const D2D1_RECT_F& rect,
 
 // 视频控制栏：浮动玻璃面板，不遮挡整条画面；所有图标为矢量自绘。
 void UiRenderer::DrawVideoControls(const ChromePaintState& state, float scale) {
-    VideoBarLayout layout =
-        ComputeVideoBarLayout(state.width, state.height, scale, state.volumePopup);
+    VideoBarLayout layout = ComputeVideoBarLayout(state.width, state.height, scale,
+                                                  state.volumePopup, state.speedPopup);
     if (layout.panel.right <= layout.panel.left ||
         layout.panel.bottom <= layout.panel.top) {
         return;
@@ -674,6 +714,16 @@ void UiRenderer::DrawVideoControls(const ChromePaintState& state, float scale) {
                                 state.muted || state.volume <= 0.5);
     chipFill(layout.repeat, VideoBarHit::Repeat);
     drawRepeat(layout.repeat, ink, state.repeat);
+    chipFill(layout.speed, VideoBarHit::Speed);
+    if (speedFormat_) {
+        // 倍速直接以数值呈现；仅默认 1× 使用次要色，非默认状态回归主文字色。
+        const std::wstring speedText = FormatVideoSpeedLabel(state.speed);
+        ID2D1Brush* speedBrush =
+            std::abs(state.speed - 1.0) > 0.001 ? ink : secondaryBrush_.Get();
+        context_->DrawText(speedText.c_str(), static_cast<UINT32>(speedText.size()),
+                           speedFormat_.Get(), layout.speed, speedBrush,
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
 
     if (state.volumePopup) {
         videoBarBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassSurfaceAlpha));
@@ -713,9 +763,41 @@ void UiRenderer::DrawVideoControls(const ChromePaintState& state, float scale) {
         }
     }
 
-    // 底栏按钮悬停提示：统一浮于控制栏上沿，文案随播放与循环状态切换。
+    // 倍速胶囊浮于芯片上方，当前倍速与悬停行以文字色区分。
+    if (state.speedPopup) {
+        // 倍速胶囊与音量弹层同源：白玻璃面、细描边、行内玻璃芯片表达悬停。
+        videoBarBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassSurfaceAlpha));
+        toastBorderBrush_->SetColor(D2D1::ColorF(0x000000, kGlassBorderAlpha));
+        context_->FillRoundedRectangle(
+            D2D1::RoundedRect(layout.speedPopup, panelRadius, panelRadius),
+            videoBarBrush_.Get());
+        context_->DrawRoundedRectangle(
+            D2D1::RoundedRect(layout.speedPopup, panelRadius, panelRadius),
+            toastBorderBrush_.Get(), 1.0f);
+        for (int index = 0; index < kVideoSpeedPresetCount; ++index) {
+            const D2D1_RECT_F& row = layout.speedOptions[index];
+            const bool hovered = index == state.speedHover;
+            if (hovered) {
+                videoBarBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassHoverAlpha));
+                context_->FillRoundedRectangle(D2D1::RoundedRect(row, chipRadius, chipRadius),
+                                               videoBarBrush_.Get());
+            }
+            if (!speedFormat_) {
+                continue;
+            }
+            const bool selected =
+                std::abs(state.speed - kVideoSpeedPresets[index]) < 0.001;
+            ID2D1Brush* brush = (selected || hovered) ? ink : secondaryBrush_.Get();
+            const std::wstring label = FormatVideoSpeedLabel(kVideoSpeedPresets[index]);
+            context_->DrawText(label.c_str(), static_cast<UINT32>(label.size()),
+                               speedFormat_.Get(), row, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                               DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
     const D2D1_RECT_F* hoverAnchor = nullptr;
     const wchar_t* hoverLabel = nullptr;
+    // 底栏按钮悬停提示：统一浮于控制栏上沿，文案随播放与循环状态切换。
     switch (state.videoHover) {
         case VideoBarHit::Previous:
             hoverAnchor = &layout.previous;
@@ -748,6 +830,13 @@ void UiRenderer::DrawVideoControls(const ChromePaintState& state, float scale) {
                 hoverLabel = L"音量";
             }
             break;
+        case VideoBarHit::Speed:
+            // 倍速弹层已展示全部预设，展开时不再叠加提示。
+            if (!state.speedPopup) {
+                hoverAnchor = &layout.speed;
+                hoverLabel = L"播放速度";
+            }
+            break;
         default:
             break;
     }
@@ -763,6 +852,89 @@ void UiRenderer::DrawVideoControls(const ChromePaintState& state, float scale) {
     }
     if (layered) {
         context_->PopLayer();
+    }
+}
+
+// 自绘右键菜单：白底细描边、克制圆角，悬停仅用浅灰底表达。
+void UiRenderer::DrawContextMenu(const ChromePaintState& state, float scale) {
+    if (!menuFormat_) {
+        return;
+    }
+    const MediaContextMenuLayout layout = ComputeMediaContextMenuLayout(
+        state.contextMenuAnchor.x, state.contextMenuAnchor.y, state.width, state.height, scale,
+        state.contextMenuHasMedia);
+    if (!layout.visible) {
+        return;
+    }
+    context_->SetTransform(D2D1::Matrix3x2F::Identity());
+    const float panelRadius = 10.0f * scale;
+    const float itemRadius = 8.0f * scale;
+    context_->FillRoundedRectangle(
+        D2D1::RoundedRect(layout.panel, panelRadius, panelRadius), barBrush_.Get());
+    context_->DrawRoundedRectangle(
+        D2D1::RoundedRect(layout.panel, panelRadius, panelRadius), borderBrush_.Get(), 1.0f);
+
+    for (int slot = 0; slot < layout.visibleCount; ++slot) {
+        const int index = layout.visibleIndices[slot];
+        const MediaContextMenuItem& item = kMediaContextMenuItems[index];
+        const D2D1_RECT_F& row = layout.items[index];
+        if (item.separator) {
+            const float centerY = (row.top + row.bottom) * 0.5f;
+            context_->DrawLine(D2D1::Point2F(row.left + 4.0f * scale, centerY),
+                               D2D1::Point2F(row.right - 4.0f * scale, centerY),
+                               hairlineBrush_.Get(), 1.0f);
+            continue;
+        }
+        const bool highlighted =
+            state.contextMenuHover == index || state.contextMenuPressed == index;
+        if (highlighted) {
+            ID2D1Brush* fill =
+                state.contextMenuPressed == index ? pressedBrush_.Get() : hoverBrush_.Get();
+            context_->FillRoundedRectangle(D2D1::RoundedRect(row, itemRadius, itemRadius),
+                                           fill);
+        }
+        const wchar_t* label = item.label;
+        ID2D1Brush* inkBrush = item.danger ? dangerBrush_.Get() : textBrush_.Get();
+        const D2D1_RECT_F textRect = D2D1::RectF(row.left + 12.0f * scale, row.top,
+                                                 row.right - 10.0f * scale, row.bottom);
+        context_->DrawText(label, static_cast<UINT32>(wcslen(label)), menuFormat_.Get(), textRect,
+                           inkBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+}
+
+// 文件属性面板：居中白底细描边卡片，只读展示，点击空白或 Esc 由窗口层关闭。
+void UiRenderer::DrawPropertyPanel(const ChromePaintState& state, float scale) {
+    if (!titleFormat_ || !menuFormat_ || !barBrush_ || !borderBrush_ || !textBrush_ ||
+        !mutedBrush_ || !hairlineBrush_) {
+        return;
+    }
+    const PropertyPanelLayout layout = ComputePropertyPanelLayout(
+        static_cast<int>(state.propertyPanelRows.size()), state.width, state.height, scale);
+    if (!layout.visible) {
+        return;
+    }
+    context_->SetTransform(D2D1::Matrix3x2F::Identity());
+    const float panelRadius = 12.0f * scale;
+    context_->FillRoundedRectangle(
+        D2D1::RoundedRect(layout.panel, panelRadius, panelRadius), barBrush_.Get());
+    context_->DrawRoundedRectangle(
+        D2D1::RoundedRect(layout.panel, panelRadius, panelRadius), borderBrush_.Get(), 1.0f);
+
+    context_->DrawText(L"属性", 2, titleFormat_.Get(), layout.title, textBrush_.Get(),
+                       D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    const float lineY = layout.title.bottom + 4.0f * scale;
+    context_->DrawLine(
+        D2D1::Point2F(layout.panel.left + 22.0f * scale, lineY),
+        D2D1::Point2F(layout.panel.right - 22.0f * scale, lineY), hairlineBrush_.Get(), 1.0f);
+
+    for (int index = 0; index < layout.rowCount; ++index) {
+        const PropertyPanelRow& row = state.propertyPanelRows[static_cast<size_t>(index)];
+        context_->DrawText(row.label.c_str(), static_cast<UINT32>(row.label.size()),
+                           menuFormat_.Get(), layout.labels[index], mutedBrush_.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        context_->DrawText(row.value.c_str(), static_cast<UINT32>(row.value.size()),
+                           menuFormat_.Get(), layout.values[index], textBrush_.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
 }
 

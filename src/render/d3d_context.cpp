@@ -4,10 +4,12 @@
 #include <dxgi1_3.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <iterator>
 
 #include "platform/win32_error.h"
+#include "diagnostics/perf_log.h"
 #include "ui/ui_theme.h"
 
 namespace mediapeek {
@@ -24,6 +26,7 @@ bool D3DContext::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     width_ = width;
     height_ = height;
     deviceLost_ = false;
+    ownerThreadId_ = GetCurrentThreadId();
     if (!CreateDeviceAndSwapChain(hwnd, width, height)) {
         return false;
     }
@@ -37,6 +40,7 @@ bool D3DContext::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
 }
 
 void D3DContext::Shutdown() {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     DiscardDevice();
 }
 
@@ -172,6 +176,7 @@ void D3DContext::ReleaseTargetBitmap() {
 }
 
 bool D3DContext::Resize(uint32_t width, uint32_t height) {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (width == 0 || height == 0) {
         return true;
     }
@@ -199,7 +204,10 @@ bool D3DContext::Resize(uint32_t width, uint32_t height) {
 }
 
 bool D3DContext::BeginFrame() {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (deviceLost_ || !d2dContext_) {
+        // 上下文缺失同样属于设备不可用，交给上层走完整重建，避免渲染静默停摆。
+        deviceLost_ = true;
         return false;
     }
     if (!targetBitmap_ && !CreateTargetBitmap()) {
@@ -213,13 +221,17 @@ bool D3DContext::BeginFrame() {
 }
 
 bool D3DContext::EndFrame() {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (!d2dContext_ || !swapChain_) {
+        deviceLost_ = true;
         return false;
     }
     const HRESULT drawResult = d2dContext_->EndDraw();
-    if (drawResult == D2DERR_RECREATE_TARGET) {
+    if (FAILED(drawResult)) {
+        // 绘制失败的一帧不完整，禁止提交到屏幕；RECREATE_TARGET 需连同所有
+        // 设备相关资源一起重建，而不是只换一个目标位图。
+        PerfLogInteger("d2d_enddraw_failed_hr", static_cast<long long>(drawResult));
         ReleaseTargetBitmap();
-    } else if (FAILED(drawResult)) {
         deviceLost_ = true;
         return false;
     }
@@ -229,17 +241,23 @@ bool D3DContext::EndFrame() {
         deviceLost_ = true;
         return false;
     }
-    return SUCCEEDED(presentResult);
+    if (FAILED(presentResult)) {
+        deviceLost_ = true;
+        return false;
+    }
+    return true;
 }
 
 PresentResult D3DContext::EndFrameNoWait() {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (!d2dContext_ || !swapChain_) {
-        return PresentResult::Failed;
+        deviceLost_ = true;
+        return PresentResult::DeviceLost;
     }
     const HRESULT drawResult = d2dContext_->EndDraw();
-    if (drawResult == D2DERR_RECREATE_TARGET) {
+    if (FAILED(drawResult)) {
+        PerfLogInteger("d2d_enddraw_failed_hr", static_cast<long long>(drawResult));
         ReleaseTargetBitmap();
-    } else if (FAILED(drawResult)) {
         deviceLost_ = true;
         return PresentResult::DeviceLost;
     }
@@ -252,15 +270,16 @@ PresentResult D3DContext::EndFrameNoWait() {
     if (presentResult == DXGI_ERROR_WAS_STILL_DRAWING) {
         return PresentResult::StillDrawing;
     }
-    if (presentResult == DXGI_ERROR_DEVICE_REMOVED || presentResult == DXGI_ERROR_DEVICE_RESET) {
+    if (FAILED(presentResult)) {
         deviceLost_ = true;
         return PresentResult::DeviceLost;
     }
-    return SUCCEEDED(presentResult) ? PresentResult::Presented : PresentResult::Failed;
+    return PresentResult::Presented;
 }
 
 void D3DContext::DrawImage(const ImageBitmap& image, const D2D1_MATRIX_3X2_F& transform,
                            D2D1_INTERPOLATION_MODE interpolation) {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (!d2dContext_ || !image.bitmap) {
         return;
     }
@@ -276,6 +295,7 @@ void D3DContext::DrawImage(const ImageBitmap& image, const D2D1_MATRIX_3X2_F& tr
 void D3DContext::DrawImageRegion(const ImageBitmap& image, const D2D1_RECT_F& destination,
                                  const D2D1_RECT_F& source,
                                  D2D1_INTERPOLATION_MODE interpolation) {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (!d2dContext_ || !image.bitmap) {
         return;
     }
@@ -312,6 +332,7 @@ void D3DContext::DrawImageRegion(const ImageBitmap& image, const D2D1_RECT_F& de
 
 std::unique_ptr<ImageBitmap> D3DContext::CreateImageBitmap(const ImageData& data,
                                                            std::wstring& error) {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (!device_ || !d2dContext_ || data.width == 0 || data.height == 0 || data.pixels.empty()) {
         error = L"图像数据为空";
         return nullptr;
@@ -368,6 +389,7 @@ std::unique_ptr<ImageBitmap> D3DContext::CreateImageBitmap(const ImageData& data
 std::unique_ptr<ImageBitmap> D3DContext::CreateRenderTargetBitmap(uint32_t width,
                                                                   uint32_t height,
                                                                   std::wstring& error) {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (!device_ || !context_ || !d2dContext_ || width == 0 || height == 0) {
         error = L"图形设备或尺寸无效";
         return nullptr;
@@ -418,6 +440,7 @@ std::unique_ptr<ImageBitmap> D3DContext::CreateRenderTargetBitmap(uint32_t width
 }
 
 void D3DContext::ResetContextState() {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (context_) {
         context_->ClearState();
     }

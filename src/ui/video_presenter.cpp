@@ -3,6 +3,7 @@
 #include <d2d1helper.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <utility>
 
@@ -13,15 +14,99 @@
 
 namespace mediapeek {
 
+namespace {
+
+// 纯拆除任务：引擎的渲染上下文已在 UI 线程摘除，这里只做 mpv 核心销毁。
+class RetireEngineJob final : public VideoEngineBackgroundJob {
+public:
+    RetireEngineJob(HWND window, std::unique_ptr<MpvVideoEngine> engine, uint64_t notifyToken)
+        : window_(window), engine_(std::move(engine)), notifyToken_(notifyToken) {}
+
+    void Run() override {
+        engine_.reset();
+        if (notifyToken_ != 0) {
+            PostMessageW(window_, WM_APP_VIDEO_ENGINE_RETIRED,
+                         static_cast<WPARAM>(notifyToken_), 0);
+        }
+    }
+
+private:
+    HWND window_ = nullptr;
+    std::unique_ptr<MpvVideoEngine> engine_;
+    uint64_t notifyToken_ = 0;
+};
+
+// 预载核心初始化：只创建 mpv 核心，渲染上下文由 UI 线程在结果回投后创建。
+class PreloadInitJob final : public VideoEngineBackgroundJob {
+public:
+    PreloadInitJob(HWND window, uint64_t token, int slot, std::wstring path,
+                   VideoRequestId requestId, std::unique_ptr<MpvVideoEngine> engine)
+        : window_(window),
+          token_(token),
+          slot_(slot),
+          path_(std::move(path)),
+          requestId_(requestId),
+          engine_(std::move(engine)) {}
+
+    void Run() override {
+        std::wstring error;
+        const bool ok = engine_->InitializeCore(error);
+        auto* result = new PreloadEngineReady();
+        result->token = token_;
+        result->slot = slot_;
+        result->path = path_;
+        result->requestId = requestId_;
+        result->error = ok ? std::wstring() : error;
+        if (ok) {
+            result->engine = std::move(engine_);
+        }
+        if (PostMessageW(window_, WM_APP_VIDEO_PRELOAD_READY, 0,
+                         reinterpret_cast<LPARAM>(result)) == FALSE) {
+            delete result;
+        }
+    }
+
+private:
+    HWND window_ = nullptr;
+    uint64_t token_ = 0;
+    int slot_ = -1;
+    std::wstring path_;
+    VideoRequestId requestId_ = kInvalidVideoRequestId;
+    std::unique_ptr<MpvVideoEngine> engine_;
+};
+
+}  // namespace
+
 VideoPresenter::VideoPresenter(HWND notifyWindow, D3DContext& renderer,
                                StatusCallback statusCallback, RenderCallback renderCallback)
     : notifyWindow_(notifyWindow),
       renderer_(renderer),
       statusCallback_(std::move(statusCallback)),
-      renderCallback_(std::move(renderCallback)) {}
+      renderCallback_(std::move(renderCallback)) {
+    uiThreadId_ = GetCurrentThreadId();
+    backgroundWorker_ = std::jthread([this](std::stop_token stopToken) {
+        for (;;) {
+            std::unique_ptr<VideoEngineBackgroundJob> job;
+            {
+                std::unique_lock lock(backgroundMutex_);
+                backgroundCv_.wait(lock, stopToken, [this] {
+                    return backgroundStopping_ || !backgroundJobs_.empty();
+                });
+                if (backgroundJobs_.empty()) {
+                    return;
+                }
+                job = std::move(backgroundJobs_.front());
+                backgroundJobs_.pop_front();
+            }
+            job->Run();
+        }
+    });
+}
 
 VideoPresenter::~VideoPresenter() {
     ++nextPreloadToken_;
+    // 先停止后台队列并等待执行中的任务结束，再于本线程（渲染所有权线程）释放剩余引擎。
+    StopBackgroundWorker();
     if (engine_) {
         engine_->Stop();
     }
@@ -30,19 +115,59 @@ VideoPresenter::~VideoPresenter() {
             slot.engine->Stop();
         }
     }
-    for (std::thread& thread : retiredEngines_) {
-        if (thread.joinable()) {
-            thread.join();
+}
+
+void VideoPresenter::EnqueueBackgroundJob(std::unique_ptr<VideoEngineBackgroundJob> job) {
+    if (!job) {
+        return;
+    }
+    bool rejected = false;
+    {
+        std::lock_guard lock(backgroundMutex_);
+        if (backgroundStopping_) {
+            rejected = true;
+        } else {
+            backgroundJobs_.push_back(std::move(job));
         }
     }
+    if (rejected) {
+        // 停止阶段不再受理新任务；引擎在入队前已摘除渲染上下文，可安全销毁。
+        job.reset();
+        return;
+    }
+    backgroundCv_.notify_one();
+}
+
+void VideoPresenter::StopBackgroundWorker() {
+    std::deque<std::unique_ptr<VideoEngineBackgroundJob>> pending;
+    {
+        std::lock_guard lock(backgroundMutex_);
+        backgroundStopping_ = true;
+        pending.swap(backgroundJobs_);
+    }
+    backgroundCv_.notify_all();
+    if (backgroundWorker_.joinable()) {
+        backgroundWorker_.join();
+    }
+    // 队列中剩余任务捕获的引擎均无有效渲染上下文，可在当前线程安全销毁。
+    pending.clear();
+}
+
+void VideoPresenter::RetireEngine(std::unique_ptr<MpvVideoEngine> engine) {
+    if (!engine) {
+        return;
+    }
+    assert(uiThreadId_ == 0 || GetCurrentThreadId() == uiThreadId_);
+    // D3D 渲染上下文必须在 UI 渲染线程释放；后台线程只负责 mpv 核心拆除。
+    engine->DetachRenderContext();
+    EnqueueBackgroundJob(
+        std::make_unique<RetireEngineJob>(notifyWindow_, std::move(engine), 0));
 }
 
 bool VideoPresenter::EnsureEngine(std::wstring& error) {
     if (engine_ && engine_->IsFaulted()) {
-        // 故障核心已停止接受命令；拆除放到后台线程，窗口线程不等待 mpv 核心。
-        auto retired = std::move(engine_);
-        retiredEngines_.emplace_back(
-            [retired = std::move(retired)]() mutable { retired.reset(); });
+        // 故障核心已停止接受命令；渲染上下文在本线程摘除，拆除交给后台队列。
+        RetireEngine(std::move(engine_));
     }
     if (engine_) {
         return true;
@@ -54,11 +179,19 @@ bool VideoPresenter::EnsureEngine(std::wstring& error) {
         return false;
     }
     engine_ = std::move(engine);
-    // 引擎重建（如设备丢失）后恢复用户的音量与静音设置。
-    engine_->SetVolume(cachedVolume_);
-    engine_->SetMuted(cachedMuted_);
+    // 引擎重建（如设备丢失）后恢复用户的音量、静音与倍速设置。
+    ApplyPlaybackPreferences();
     PerfLogEvent("video_engine_init", initStopwatch.ElapsedMs());
     return true;
+}
+
+void VideoPresenter::ApplyPlaybackPreferences() {
+    if (!engine_) {
+        return;
+    }
+    engine_->SetVolume(cachedVolume_);
+    engine_->SetMuted(cachedMuted_);
+    engine_->SetSpeed(cachedSpeed_);
 }
 
 bool VideoPresenter::Open(const std::wstring& path, VideoRequestId requestId) {
@@ -260,24 +393,9 @@ void VideoPresenter::BeginSlotInit(size_t index) {
     PerfLogEvent("preload_init_start", 1.0);
     auto engine = std::make_unique<MpvVideoEngine>(notifyWindow_, WM_APP_VIDEO_FRAME,
                                                    WM_APP_VIDEO_EVENT);
-    retiredEngines_.emplace_back(
-        [this, token, index, engine = std::move(engine), target]() mutable {
-            std::wstring error;
-            const bool ok = engine->InitializeCore(error);
-            auto* result = new PreloadEngineReady();
-            result->token = token;
-            result->slot = static_cast<int>(index);
-            result->path = target.path;
-            result->requestId = target.requestId;
-            result->error = ok ? std::wstring() : error;
-            if (ok) {
-                result->engine = std::move(engine);
-            }
-            if (PostMessageW(notifyWindow_, WM_APP_VIDEO_PRELOAD_READY, 0,
-                             reinterpret_cast<LPARAM>(result)) == FALSE) {
-                delete result;
-            }
-        });
+    EnqueueBackgroundJob(std::make_unique<PreloadInitJob>(
+        notifyWindow_, token, static_cast<int>(index), target.path, target.requestId,
+        std::move(engine)));
 }
 
 void VideoPresenter::ResetSlot(size_t index) {
@@ -310,9 +428,7 @@ void VideoPresenter::OnPreloadCoreReady(PreloadEngineReady* result) {
                        slots_[index].initInFlight && slots_[index].initToken == holder->token;
     if (!valid) {
         if (holder->engine) {
-            auto engine = std::move(holder->engine);
-            retiredEngines_.emplace_back(
-                [engine = std::move(engine)]() mutable { engine.reset(); });
+            RetireEngine(std::move(holder->engine));
         }
         ApplyPreloadTargets();
         return;
@@ -329,9 +445,7 @@ void VideoPresenter::OnPreloadCoreReady(PreloadEngineReady* result) {
     std::wstring error;
     if (!holder->engine->AttachRenderContext(renderer_.device(), error)) {
         preloadDisabled_ = true;
-        auto engine = std::move(holder->engine);
-        retiredEngines_.emplace_back(
-            [engine = std::move(engine)]() mutable { engine.reset(); });
+        RetireEngine(std::move(holder->engine));
         ResetSlot(static_cast<size_t>(index));
         return;
     }
@@ -353,8 +467,7 @@ void VideoPresenter::ParkEngine(std::unique_ptr<MpvVideoEngine> engine) {
     }
     if (engine->IsFaulted()) {
         // 故障核心不再复用，否则后续每次装载都会失败。
-        retiredEngines_.emplace_back(
-            [engine = std::move(engine)]() mutable { engine.reset(); });
+        RetireEngine(std::move(engine));
         return;
     }
     for (RecycledCore& core : recycled_) {
@@ -363,8 +476,7 @@ void VideoPresenter::ParkEngine(std::unique_ptr<MpvVideoEngine> engine) {
             return;
         }
     }
-    retiredEngines_.emplace_back(
-        [engine = std::move(engine)]() mutable { engine.reset(); });
+    RetireEngine(std::move(engine));
 }
 
 void VideoPresenter::ParkBitmap(std::unique_ptr<ImageBitmap> bitmap) {
@@ -409,8 +521,7 @@ void VideoPresenter::TrimIdleEngines(size_t keep) {
             continue;
         }
         auto engine = std::move(core.engine);
-        retiredEngines_.emplace_back(
-            [engine = std::move(engine)]() mutable { engine.reset(); });
+        RetireEngine(std::move(engine));
     }
 }
 
@@ -575,8 +686,7 @@ bool VideoPresenter::PromoteSlot(size_t index, const std::wstring& path,
     seekFramePending_ = false;
     engine_->RetagRequest(requestId);
     RefreshSourceDisplaySizeFromEngine();
-    engine_->SetVolume(cachedVolume_);
-    engine_->SetMuted(cachedMuted_);
+    ApplyPlaybackPreferences();
     engine_->SetPaused(false);
     VideoSwitchTrace::Mark("preload_promoted");
     return true;
@@ -621,22 +731,19 @@ void VideoPresenter::ResetForDeviceLost() {
     for (size_t index = 0; index < kSlotCount; ++index) {
         StandbySlot& slot = slots_[index];
         if (slot.engine) {
-            auto engine = std::move(slot.engine);
-            retiredEngines_.emplace_back(
-                [engine = std::move(engine)]() mutable { engine.reset(); });
+            RetireEngine(std::move(slot.engine));
         }
         slot = StandbySlot{};
         targets_[index] = PreloadTarget{};
     }
     for (RecycledCore& core : recycled_) {
         if (core.engine) {
-            auto engine = std::move(core.engine);
-            retiredEngines_.emplace_back(
-                [engine = std::move(engine)]() mutable { engine.reset(); });
+            RetireEngine(std::move(core.engine));
         }
         core.bitmap.reset();
     }
-    engine_.reset();
+    // 活动核心同样先摘除渲染上下文再退役，确保窗口层随后销毁设备时无后台线程访问 D3D。
+    RetireEngine(std::move(engine_));
     bitmap_.reset();
     spareBitmap_.reset();
     switchGate_.ClearDisplayed();
@@ -716,6 +823,11 @@ void VideoPresenter::SetSourceDisplaySize(int width, int height) {
     sourceDisplayWidth_ = std::max(0, width);
     sourceDisplayHeight_ = std::max(0, height);
     sourceSizeAuthoritative_ = sourceDisplayWidth_ > 0 && sourceDisplayHeight_ > 0;
+}
+
+void VideoPresenter::SourceDisplaySize(int& width, int& height) const {
+    width = sourceDisplayWidth_;
+    height = sourceDisplayHeight_;
 }
 
 void VideoPresenter::RefreshSourceDisplaySizeFromEngine() {
@@ -970,10 +1082,6 @@ void VideoPresenter::OnFrameMessage(VideoRequestId requestId) {
 }
 
 void VideoPresenter::OnEventMessage(const VideoEngineEvent& event) {
-    if (event.eventId == kVideoReleasedEvent) {
-        HandleReleaseComplete(event);
-        return;
-    }
     if (event.requestId != kInvalidVideoRequestId && !switchGate_.Accepts(event.requestId)) {
         for (size_t index = 0; index < kSlotCount; ++index) {
             if (slots_[index].requestId == event.requestId) {
@@ -1043,12 +1151,18 @@ void VideoPresenter::OnEventMessage(const VideoEngineEvent& event) {
         if (pendingResume_) {
             pendingResume_ = false;
             const double target = std::max(0.0, pendingResumeSeconds_);
-            engine_->SetPaused(true);
-            engine_->SeekAbsolute(target, true);
             cachedPosition_ = target;
             cachedPaused_ = !pendingResumePlaying_;
-            if (pendingResumePlaying_) {
-                engine_->SetPaused(false);
+            if (target > 0.001) {
+                engine_->SetPaused(true);
+                engine_->SeekAbsolute(target, true);
+                if (pendingResumePlaying_) {
+                    engine_->SetPaused(false);
+                }
+            } else if (!pendingResumePlaying_) {
+                // 0 秒暂停恢复：先让核芯出首帧，首帧就绪后再落暂停意图。
+                pendingPauseIntentValid_ = true;
+                pendingPauseIntent_ = true;
             }
         }
         FinishResume(true);
@@ -1148,72 +1262,6 @@ void VideoPresenter::ClearPlaybackRange() {
     }
 }
 
-bool VideoPresenter::BeginEngineRelease(ReleaseCallback done, bool freeze) {
-    if (releaseToken_ != 0) {
-        return false;
-    }
-    if (freeze && (!active_ || !bitmap_)) {
-        return false;
-    }
-    if (freeze) {
-        frozen_ = true;
-        seeking_ = false;
-    }
-    releaseToken_ = ++nextReleaseToken_;
-    releaseFreezes_ = freeze;
-    releaseCallback_ = std::move(done);
-    if (!engine_) {
-        HandleReleaseComplete(VideoEngineEvent{kInvalidVideoRequestId,
-                                               kVideoReleasedEvent, 0, releaseToken_});
-        return true;
-    }
-    StopReleaseTimeout();
-    const uint64_t token = releaseToken_;
-    releaseTimeoutThread_ = std::jthread([this, token](std::stop_token stopToken) {
-        for (int tick = 0; tick < 50 && !stopToken.stop_requested(); ++tick) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        if (!stopToken.stop_requested()) {
-            PostMessageW(notifyWindow_, WM_APP_VIDEO_RELEASE_TIMEOUT,
-                         static_cast<WPARAM>(token), 0);
-        }
-    });
-    engine_->StopAndRelease(releaseToken_);
-    return true;
-}
-
-void VideoPresenter::StopReleaseTimeout() {
-    if (releaseTimeoutThread_.joinable()) {
-        releaseTimeoutThread_.request_stop();
-        releaseTimeoutThread_.join();
-    }
-}
-
-void VideoPresenter::OnReleaseTimeout(uint64_t releaseToken) {
-    if (releaseToken == 0 || releaseToken != releaseToken_) {
-        return;
-    }
-    StopReleaseTimeout();
-    if (engine_) {
-        engine_->MarkFaulted();
-    }
-    faulted_ = true;
-    active_ = false;
-    awaitingFirstFrame_ = false;
-    frozen_ = false;
-    switchGate_.ClearDisplayed();
-    ReleaseCallback callback = std::move(releaseCallback_);
-    releaseCallback_ = nullptr;
-    releaseToken_ = 0;
-    releaseFreezes_ = false;
-    if (callback) {
-        callback(false);
-    }
-    if (renderCallback_) {
-        renderCallback_();
-    }
-}
-
 bool VideoPresenter::RequestFreezeForExport(ReleaseCallback done) {
     if (frozen_) {
         if (done) {
@@ -1221,7 +1269,30 @@ bool VideoPresenter::RequestFreezeForExport(ReleaseCallback done) {
         }
         return true;
     }
-    return BeginEngineRelease(std::move(done), true);
+    if (!active_ || !bitmap_) {
+        return false;
+    }
+    // 暂停编辑态下 mpv 的 stop 不保证回投 END_FILE，冻结不能依赖该事件。
+    // 直接退役整个播放核心，由后台销毁关闭源文件句柄，同时保留最后帧纹理。
+    frozen_ = true;
+    seeking_ = false;
+    const bool accepted = RetireCurrentEngine(
+        [this, callback = std::move(done)](bool ok) mutable {
+            if (!ok) {
+                frozen_ = false;
+                active_ = false;
+            }
+            if (callback) {
+                callback(ok);
+            }
+            if (renderCallback_) {
+                renderCallback_();
+            }
+        });
+    if (!accepted) {
+        frozen_ = false;
+    }
+    return accepted;
 }
 
 bool VideoPresenter::RetireCurrentEngine(ReleaseCallback done) {
@@ -1235,12 +1306,10 @@ bool VideoPresenter::RetireCurrentEngine(ReleaseCallback done) {
             return;
         }
         ++pending;
-        retiredEngines_.emplace_back(
-            [this, engine = std::move(engine), token]() mutable {
-                engine.reset();
-                PostMessageW(notifyWindow_, WM_APP_VIDEO_ENGINE_RETIRED,
-                             static_cast<WPARAM>(token), 0);
-            });
+        // 渲染上下文必须在窗口线程摘除，后台只做 mpv 核心拆除并回投完成事件。
+        engine->DetachRenderContext();
+        EnqueueBackgroundJob(
+            std::make_unique<RetireEngineJob>(notifyWindow_, std::move(engine), token));
     };
     // 引擎整体移交后台销毁；render context 释放可能等待播放核心卸载，
     // 不能放在窗口线程上阻塞输入。
@@ -1322,8 +1391,14 @@ bool VideoPresenter::RequestResumeAfterExport(bool reopenNewSource, double secon
     }
     active_ = true;
     awaitingFirstFrame_ = bitmap_ != nullptr;
-    engine_->SetPaused(true);
+    firstFrameLogged_ = false;
+    firstFramePresentedPending_ = false;
+    bitmapErrorReported_ = false;
+    forceFrameAfterSeek_ = false;
+    seekFramePending_ = false;
+    pendingPauseIntentValid_ = false;
     // 文件尚未加载完成时 seek 可能被忽略；挂起到 FILE_LOADED 后再定位。
+    // 此处不能提前暂停：0 秒 seek 对尚未出帧的暂停核心是空操作，会导致恢复后永久白屏。
     pendingResume_ = true;
     pendingResumeSeconds_ = reopenNewSource ? 0.0 : std::max(0.0, seconds);
     pendingResumePlaying_ = resumePlaying;
@@ -1338,11 +1413,7 @@ bool VideoPresenter::RequestResumeAfterExport(bool reopenNewSource, double secon
 }
 
 void VideoPresenter::CancelPendingCallbacks() {
-    StopReleaseTimeout();
-    releaseCallback_ = nullptr;
     resumeCallback_ = nullptr;
-    releaseToken_ = 0;
-    releaseFreezes_ = false;
     retireCallbacks_.clear();
     retirePending_.clear();
     // 使在途预载初始化结果失效，避免关闭阶段再触碰已撤销的状态。
@@ -1354,31 +1425,6 @@ void VideoPresenter::CancelPendingCallbacks() {
         slots_[index].loading = false;
         slots_[index].ready = false;
         targets_[index] = PreloadTarget{};
-    }
-}
-
-void VideoPresenter::HandleReleaseComplete(const VideoEngineEvent& event) {
-    if (event.releaseToken == 0 || event.releaseToken != releaseToken_) {
-        return;
-    }
-    StopReleaseTimeout();
-    const bool ok = event.errorCode == 0;
-    if (!ok) {
-        if (engine_) {
-            engine_->MarkFaulted();
-        }
-        faulted_ = true;
-        active_ = false;
-        awaitingFirstFrame_ = false;
-        frozen_ = false;
-        switchGate_.ClearDisplayed();
-    }
-    ReleaseCallback callback = std::move(releaseCallback_);
-    releaseCallback_ = nullptr;
-    releaseToken_ = 0;
-    releaseFreezes_ = false;
-    if (callback) {
-        callback(ok);
     }
 }
 
@@ -1432,6 +1478,13 @@ void VideoPresenter::SetMuted(bool muted) {
     cachedMuted_ = muted;
     if (engine_) {
         engine_->SetMuted(muted);
+    }
+}
+
+void VideoPresenter::SetSpeed(double speed) {
+    cachedSpeed_ = std::clamp(speed, kVideoSpeedMin, kVideoSpeedMax);
+    if (engine_) {
+        engine_->SetSpeed(cachedSpeed_);
     }
 }
 

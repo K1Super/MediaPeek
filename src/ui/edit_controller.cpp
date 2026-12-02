@@ -91,7 +91,12 @@ bool EditController::Initialize(HINSTANCE instance, ID2D1DeviceContext* context,
     }
     CreateVisuals();
     CreateTextFormats();
-    return true;
+    return textBrush_ && secondaryBrush_ && hairlineBrush_ && hoverBrush_ && pressedBrush_ &&
+           buttonHoverBrush_ && surfaceBrush_ && glassPanelBrush_ && glassBrush_ &&
+           glassHoverBrush_ && glassStrongBrush_ && glassBorderBrush_ &&
+           glassBorderStrongBrush_ && inverseBrush_ && dimBrush_ && gridBrush_ &&
+           errorBrush_ && disabledBrush_ && labelFormat_ && valueFormat_ && buttonFormat_ &&
+           smallFormat_;
 }
 
 void EditController::Shutdown() {
@@ -134,6 +139,7 @@ void EditController::CreateVisuals() {
     create(0x000000, 0.32f, dimBrush_);
     create(0xFFFFFF, 0.55f, gridBrush_);
     create(0xB3261E, 1.0f, errorBrush_);
+    create(0xBFBFBF, 1.0f, disabledBrush_);
 }
 
 void EditController::ShutdownVisuals() {
@@ -158,6 +164,7 @@ void EditController::ShutdownVisuals() {
     dimBrush_.Reset();
     gridBrush_.Reset();
     errorBrush_.Reset();
+    disabledBrush_.Reset();
 }
 
 void EditController::CreateTextFormats() {
@@ -212,6 +219,9 @@ bool EditController::Reinitialize(ID2D1DeviceContext* context) {
     }
     CreateVisuals();
     CreateTextFormats();
+    if (!textBrush_ || !surfaceBrush_ || !disabledBrush_ || !labelFormat_ || !buttonFormat_) {
+        return false;
+    }
     RequestRender();
     return true;
 }
@@ -261,6 +271,23 @@ void EditController::OnImageReloaded() {
     RefreshSource();
     ResetState();
     SyncViewToState();
+}
+
+void EditController::OnMediaOpened() {
+    // 新文件可能解码失败，此时不会再有 OnImageReady；先整体失效旧来源与旧编辑态。
+    hasSource_ = false;
+    caps_ = SourceCaps{};
+    ResetState();
+}
+
+bool EditController::HasCurrentMedia() const {
+    return !session_.current_path().empty() && !session_.CurrentIsVideo();
+}
+
+bool EditController::ToolbarBusy() const { return saving_ || session_.reload_pending(); }
+
+bool EditController::ToolbarActionEnabled(EditAction action) const {
+    return EditToolbarActionEnabled(action, hasSource_, HasCurrentMedia(), ToolbarBusy());
 }
 
 bool EditController::SkipConfirmation() const { return skipConfirmation_; }
@@ -431,6 +458,11 @@ void EditController::UpdateHover(float x, float y) {
         const EditOverlayHit hit =
             HitTestEditOverlay(layout, popup_, saving_, x, y);
         nextAction = hit.action;
+        // 工具条内不可用项不参与悬停高亮；弹层内动作不受工具条可用性约束。
+        if (hit.insideToolbar && !hit.insidePopup && nextAction != EditAction::None &&
+            !ToolbarActionEnabled(nextAction)) {
+            nextAction = EditAction::None;
+        }
         if (saving_) {
             if (hoverSaveCancel_ != (hit.action == EditAction::CancelSave)) {
                 hoverSaveCancel_ = hit.action == EditAction::CancelSave;

@@ -10,10 +10,11 @@ bool InRect(const D2D1_RECT_F& rect, float x, float y) {
 }  // namespace
 
 VideoBarHit HitTestVideoBar(int x, int y, uint32_t clientWidth, uint32_t clientHeight,
-                            float dpiScale, bool volumePopup, float slideOffset) {
+                            float dpiScale, bool volumePopup, float slideOffset,
+                            bool speedPopup) {
     VideoBarLayout layout = ComputeVideoBarLayout(
         static_cast<float>(clientWidth), static_cast<float>(clientHeight), dpiScale,
-        volumePopup);
+        volumePopup, speedPopup);
     TranslateVideoBarLayout(layout, slideOffset);
     const float px = static_cast<float>(x);
     const float py = static_cast<float>(y);
@@ -27,6 +28,9 @@ VideoBarHit HitTestVideoBar(int x, int y, uint32_t clientWidth, uint32_t clientH
             }
             return VideoBarHit::None;
         }
+    }
+    if (speedPopup && HitTestVideoSpeedOption(layout, x, y) >= 0) {
+        return VideoBarHit::SpeedOption;
     }
     if (!InRect(layout.panel, px, py)) {
         return VideoBarHit::None;
@@ -55,7 +59,21 @@ VideoBarHit HitTestVideoBar(int x, int y, uint32_t clientWidth, uint32_t clientH
     if (InRect(layout.repeat, px, py)) {
         return VideoBarHit::Repeat;
     }
+    if (InRect(layout.speed, px, py)) {
+        return VideoBarHit::Speed;
+    }
     return VideoBarHit::None;
+}
+
+int HitTestVideoSpeedOption(const VideoBarLayout& layout, int x, int y) {
+    const float px = static_cast<float>(x);
+    const float py = static_cast<float>(y);
+    for (int index = 0; index < kVideoSpeedPresetCount; ++index) {
+        if (InRect(layout.speedOptions[index], px, py)) {
+            return index;
+        }
+    }
+    return -1;
 }
 
 bool IsOverVideoContent(int y, uint32_t clientHeight, float dpiScale) {

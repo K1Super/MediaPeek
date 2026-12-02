@@ -8,7 +8,7 @@ namespace mediapeek {
 
 // 画布与自绘窗口共用的视觉常量，所有尺寸均为 DIP。
 constexpr uint32_t kCanvasColor = 0xFFFFFF;
-constexpr float kTitleBarHeightDip = 56.0f;
+constexpr float kTitleBarHeightDip = 42.0f;
 constexpr float kTitlePaddingDip = 20.0f;
 constexpr float kLogoSizeDip = 30.0f;
 constexpr float kCaptionButtonWidthDip = 46.0f;

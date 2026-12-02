@@ -1,5 +1,6 @@
 #include "ui/main_window.h"
 
+#include <imm.h>
 #include <shellapi.h>
 #include <windowsx.h>
 
@@ -13,9 +14,7 @@
 #include "diagnostics/perf_log.h"
 #include "diagnostics/video_switch_trace.h"
 #include "platform/path_utils.h"
-#include "shell/association.h"
 #include "shell/file_dialog.h"
-#include "shell/media_context_menu.h"
 #include "ui/edit_controller.h"
 #include "ui/video_input.h"
 #include "ui/video_layout.h"
@@ -70,6 +69,8 @@ bool MainWindow::Create(HINSTANCE instance, const std::wstring& initialPath) {
     if (hwnd_ == nullptr) {
         return false;
     }
+    // 主窗口没有文本输入控件；解除 IME 关联，避免中文输入态吞掉单键快捷键。
+    ImmAssociateContextEx(hwnd_, nullptr, 0);
 
     uint32_t width = 0;
     uint32_t height = 0;
@@ -157,6 +158,27 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
     }
 
+    // 菜单打开时优先接管光标形状，避免被下层工具条的悬停逻辑覆盖。
+    if (contextMenuOpen_ && message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        ScreenToClient(hwnd_, &cursor);
+        const MediaContextMenuLayout layout = ContextMenuLayoutNow();
+        const int hit = HitTestMediaContextMenu(layout, static_cast<float>(cursor.x),
+                                                static_cast<float>(cursor.y));
+        SetCursor(LoadCursorW(nullptr, hit >= 0 ? IDC_HAND : IDC_ARROW));
+        return TRUE;
+    }
+    if (propertyPanelOpen_ && message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+    }
+    if (propertyPanelOpen_ && HandlePropertyPanelMessage(message, wParam, lParam)) {
+        return 0;
+    }
+    if (contextMenuOpen_ && HandleContextMenuMessage(message, wParam, lParam)) {
+        return 0;
+    }
     if (mediaSession_ && mediaSession_->CurrentIsVideo()) {
         if (videoEditController_ &&
             videoEditController_->HandleMessage(message, wParam, lParam)) {
@@ -182,6 +204,16 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_NCHITTEST: {
             POINT client{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             ScreenToClient(hwnd_, &client);
+            if (contextMenuOpen_ &&
+                PointInRect(ContextMenuLayoutNow().panel, static_cast<float>(client.x),
+                            static_cast<float>(client.y))) {
+                return HTCLIENT;
+            }
+            // 标题栏未真正绘制时不允许命中其按钮，避免“看不见却能点”的状态。
+            if (!chromePainted_ && !fullscreen_ &&
+                chrome_.ButtonAt(hwnd_, client, fullscreen_) != ChromeButton::None) {
+                return HTCLIENT;
+            }
             return chrome_.HitTest(hwnd_, client, fullscreen_);
         }
         case WM_NCACTIVATE:
@@ -192,6 +224,9 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             chrome_.SetActive(LOWORD(wParam) != WA_INACTIVE);
             if (LOWORD(wParam) != WA_INACTIVE) {
                 EnsurePresentationClock();
+            } else {
+                CloseContextMenu();
+                ClosePropertyPanel();
             }
             RequestRender();
             break;
@@ -308,12 +343,12 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_LBUTTONDOWN: {
-            const bool barWasShown = videoBarShown_;
+            const bool barWasShown = VideoBarInteractive();
             SetFocus(hwnd_);
             NoteVideoActivity();
             const int x = GET_X_LPARAM(lParam);
             const int y = GET_Y_LPARAM(lParam);
-            if (chrome_.OnLButtonDown(hwnd_, POINT{x, y}, fullscreen_)) {
+            if (chromePainted_ && chrome_.OnLButtonDown(hwnd_, POINT{x, y}, fullscreen_)) {
                 RequestRender();
                 return 0;
             }
@@ -330,7 +365,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 const VideoBarHit hit = barWasShown
                                             ? HitTestVideoBar(x, y, clientWidth, clientHeight,
                                                               dpiScale_, volumePopup_,
-                                                              VideoBarSlidePixels())
+                                                              VideoBarSlidePixels(), speedPopup_)
                                             : VideoBarHit::None;
                 if (hit != VideoBarHit::None) {
                     ActivateVideoBarControl(video, hit, layout, x, y);
@@ -346,6 +381,18 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                         return 0;
                     }
                     volumePopup_ = false;
+                    RequestRender();
+                    return 0;
+                }
+                if (speedPopup_) {
+                    const float px = static_cast<float>(x);
+                    const float py = static_cast<float>(y);
+                    if (px >= layout.speedPopup.left && px < layout.speedPopup.right &&
+                        py >= layout.speedPopup.top && py < layout.speedPopup.bottom) {
+                        return 0;
+                    }
+                    speedPopup_ = false;
+                    speedHover_ = -1;
                     RequestRender();
                     return 0;
                 }
@@ -371,8 +418,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 TrackMouseEvent(&track);
                 trackingMouseLeave_ = true;
             }
-            if (chrome_.UpdateHover(hwnd_, POINT{x, y}, fullscreen_)) {
+            if (chromePainted_ && chrome_.UpdateHover(hwnd_, POINT{x, y}, fullscreen_)) {
                 RequestRender();
+            } else if (!chromePainted_) {
+                chrome_.ResetHover();
             }
 
             VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
@@ -396,17 +445,28 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 const VideoBarHit hover =
-                    videoBarShown_
+                    VideoBarInteractive()
                         ? HitTestVideoBar(x, y, clientWidth, clientHeight, dpiScale_,
-                                          volumePopup_, VideoBarSlidePixels())
+                                          volumePopup_, VideoBarSlidePixels(), speedPopup_)
                         : VideoBarHit::None;
                 if (hover != videoHover_) {
                     videoHover_ = hover;
                     videoHint_.SetTarget(hover == VideoBarHit::None ||
                                                  hover == VideoBarHit::SeekBar ||
-                                                 hover == VideoBarHit::VolumeSlider
+                                                 hover == VideoBarHit::VolumeSlider ||
+                                                 hover == VideoBarHit::SpeedOption
                                              ? -1
                                              : static_cast<int>(hover));
+                    RequestRender();
+                }
+                if (speedPopup_) {
+                    const int optionHover = HitTestVideoSpeedOption(layout, x, y);
+                    if (optionHover != speedHover_) {
+                        speedHover_ = optionHover;
+                        RequestRender();
+                    }
+                } else if (speedHover_ != -1) {
+                    speedHover_ = -1;
                     RequestRender();
                 }
             } else if (videoHover_ != VideoBarHit::None) {
@@ -422,8 +482,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSELEAVE:
             trackingMouseLeave_ = false;
             videoHint_.SetTarget(-1);
-            if (chrome_.OnMouseLeave() || videoHover_ != VideoBarHit::None) {
+            if (chrome_.OnMouseLeave() || videoHover_ != VideoBarHit::None ||
+                speedHover_ != -1) {
                 videoHover_ = VideoBarHit::None;
+                speedHover_ = -1;
                 RequestRender();
             }
             return 0;
@@ -470,17 +532,24 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     uint32_t clientHeight = 0;
                     GetClientSize(hwnd_, clientWidth, clientHeight);
                     // 释放点可能已偏离最后一次移动事件；重算悬停态保证芯片与光标一致。
-                    videoHover_ = videoBarShown_
+                    videoHover_ = VideoBarInteractive()
                                       ? HitTestVideoBar(GET_X_LPARAM(lParam),
                                                         GET_Y_LPARAM(lParam), clientWidth,
                                                         clientHeight, dpiScale_, volumePopup_,
-                                                        VideoBarSlidePixels())
+                                                        VideoBarSlidePixels(), speedPopup_)
                                       : VideoBarHit::None;
                     videoHint_.SetTarget(videoHover_ == VideoBarHit::None ||
                                                  videoHover_ == VideoBarHit::SeekBar ||
-                                                 videoHover_ == VideoBarHit::VolumeSlider
+                                                 videoHover_ == VideoBarHit::VolumeSlider ||
+                                                 videoHover_ == VideoBarHit::SpeedOption
                                              ? -1
                                              : static_cast<int>(videoHover_));
+                    speedHover_ = speedPopup_
+                                      ? HitTestVideoSpeedOption(VideoBarLayoutNow(
+                                                                    clientWidth, clientHeight),
+                                                                GET_X_LPARAM(lParam),
+                                                                GET_Y_LPARAM(lParam))
+                                      : -1;
                     SetCursor(LoadCursorW(nullptr, videoHover_ != VideoBarHit::None
                                                        ? IDC_HAND
                                                        : IDC_ARROW));
@@ -493,7 +562,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
-            const bool barWasShown = videoBarShown_;
+            const bool barWasShown = VideoBarInteractive();
             NoteVideoActivity();
             if (mediaSession_ && mediaSession_->VideoActive()) {
                 VideoPresenter* video = mediaSession_->video();
@@ -511,7 +580,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 const VideoBarHit hit = barWasShown
                                             ? HitTestVideoBar(x, y, clientWidth, clientHeight,
                                                               dpiScale_, volumePopup_,
-                                                              VideoBarSlidePixels())
+                                                              VideoBarSlidePixels(), speedPopup_)
                                             : VideoBarHit::None;
                 if (hit != VideoBarHit::None) {
                     ActivateVideoBarControl(video, hit, layout, x, y);
@@ -538,6 +607,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_CAPTURECHANGED: {
             chrome_.CancelPressed();
             volumeDragging_ = false;
+            speedHover_ = -1;
             videoPressed_ = VideoBarHit::None;
             VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
             if (video != nullptr && video->Seeking()) {
@@ -554,7 +624,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 POINT cursor{};
                 GetCursorPos(&cursor);
                 ScreenToClient(hwnd_, &cursor);
-                if (chrome_.UpdateCursor(hwnd_, cursor, fullscreen_)) {
+                if (chromePainted_ && chrome_.UpdateCursor(hwnd_, cursor, fullscreen_)) {
                     return TRUE;
                 }
                 VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
@@ -563,9 +633,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     uint32_t clientHeight = 0;
                     GetClientSize(hwnd_, clientWidth, clientHeight);
                     const VideoBarHit hit =
-                        videoBarShown_
+                        VideoBarInteractive()
                             ? HitTestVideoBar(cursor.x, cursor.y, clientWidth, clientHeight,
-                                              dpiScale_, volumePopup_, VideoBarSlidePixels())
+                                              dpiScale_, volumePopup_, VideoBarSlidePixels(),
+                                              speedPopup_)
                             : VideoBarHit::None;
                     const bool hand = hit != VideoBarHit::None || video->Seeking() ||
                                       volumeDragging_;
@@ -584,12 +655,14 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             NoteVideoActivity();
             VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
             if (video != nullptr && video->Active()) {
-                if (volumePopup_ && wParam == VK_ESCAPE) {
+                if ((volumePopup_ || speedPopup_) && wParam == VK_ESCAPE) {
                     volumeDragging_ = false;
                     if (GetCapture() == hwnd_) {
                         ReleaseCapture();
                     }
                     volumePopup_ = false;
+                    speedPopup_ = false;
+                    speedHover_ = -1;
                     RequestRender();
                     return 0;
                 }
@@ -670,34 +743,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             if (screen.x == -1 && screen.y == -1) {
                 GetCursorPos(&screen);
             }
-            const bool hasMedia = mediaSession_ && !mediaSession_->current_path().empty();
-            switch (ShowMediaContextMenu(hwnd_, screen, hasMedia)) {
-                case MediaContextCommand::OpenFile:
-                    PromptOpenFile();
-                    break;
-                case MediaContextCommand::RevealInExplorer: {
-                    std::wstring error;
-                    if (mediaSession_ &&
-                        !RevealInExplorer(mediaSession_->current_path(), error)) {
-                        SetStatus(error, true);
-                    }
-                    break;
-                }
-                case MediaContextCommand::DefaultAppsSettings: {
-                    std::wstring error;
-                    if (!OpenDefaultAppsSettings(error)) {
-                        SetStatus(error, true);
-                    }
-                    break;
-                }
-                case MediaContextCommand::DeleteCurrent:
-                    if (mediaSession_) {
-                        mediaSession_->DeleteCurrent(false);
-                    }
-                    break;
-                case MediaContextCommand::None:
-                    break;
-            }
+            OpenContextMenu(screen);
             return 0;
         }
         case WM_DROPFILES: {
@@ -804,7 +850,7 @@ VideoBarLayout MainWindow::VideoBarLayoutNow(uint32_t clientWidth,
                                              uint32_t clientHeight) const {
     VideoBarLayout layout = ComputeVideoBarLayout(
         static_cast<float>(clientWidth), static_cast<float>(clientHeight), dpiScale_,
-        volumePopup_);
+        volumePopup_, speedPopup_);
     TranslateVideoBarLayout(layout, VideoBarSlidePixels());
     return layout;
 }
@@ -813,13 +859,19 @@ float MainWindow::VideoBarSlidePixels() const {
     return VideoBarSlideOffset(videoBarOpacity_, dpiScale_);
 }
 
-void MainWindow::CloseVideoVolumePopup() {
+bool MainWindow::VideoBarInteractive() const {
+    return videoBarShown_ && videoBarOpacity_ > 0.01f;
+}
+
+void MainWindow::CloseVideoPopups() {
     videoHint_.SetTarget(-1);
-    if (!volumePopup_ && !volumeDragging_ && videoHover_ == VideoBarHit::None &&
-        videoPressed_ == VideoBarHit::None) {
+    if (!volumePopup_ && !speedPopup_ && !volumeDragging_ && speedHover_ < 0 &&
+        videoHover_ == VideoBarHit::None && videoPressed_ == VideoBarHit::None) {
         return;
     }
     volumePopup_ = false;
+    speedPopup_ = false;
+    speedHover_ = -1;
     volumeDragging_ = false;
     videoHover_ = VideoBarHit::None;
     videoPressed_ = VideoBarHit::None;
@@ -858,7 +910,7 @@ void MainWindow::HideVideoBar() {
     }
     videoBarShown_ = false;
     videoHint_.SetTarget(-1);
-    CloseVideoVolumePopup();
+    CloseVideoPopups();
     StartVideoBarAnimation(0.0f);
     if (hwnd_ != nullptr) {
         KillTimer(hwnd_, kVideoBarIdleTimerId);
@@ -932,8 +984,8 @@ void MainWindow::OnVideoBarIdle() {
     }
     VideoPresenter* video = mediaSession_->video();
     // 指针停留在控件上或正在拖动时视为仍在操作，短暂复查后继续判断。
-    const bool busy = volumePopup_ || volumeDragging_ ||
-                      videoPressed_ != VideoBarHit::None ||
+    const bool busy = contextMenuOpen_ || volumePopup_ || volumeDragging_ ||
+                      speedPopup_ || videoPressed_ != VideoBarHit::None ||
                       videoHover_ != VideoBarHit::None ||
                       (video != nullptr && video->Seeking());
     if (busy) {
@@ -1011,6 +1063,8 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
     switch (hit) {
         case VideoBarHit::Previous:
             volumePopup_ = false;
+            speedPopup_ = false;
+            speedHover_ = -1;
             if (mediaSession_) {
                 mediaSession_->GoPrevious();
             }
@@ -1026,13 +1080,36 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
             break;
         case VideoBarHit::Next:
             volumePopup_ = false;
+            speedPopup_ = false;
+            speedHover_ = -1;
             if (mediaSession_) {
                 mediaSession_->GoNext();
             }
             break;
         case VideoBarHit::Volume:
+            speedPopup_ = false;
+            speedHover_ = -1;
             volumePopup_ = !volumePopup_;
             break;
+        case VideoBarHit::Speed:
+            // 两个弹层互斥，避免叠放遮挡。
+            volumePopup_ = false;
+            speedHover_ = -1;
+            speedPopup_ = !speedPopup_;
+            break;
+        case VideoBarHit::SpeedOption: {
+            const int index = HitTestVideoSpeedOption(layout, x, y);
+            if (index >= 0) {
+                const double speed = kVideoSpeedPresets[index];
+                if (std::abs(video->Speed() - speed) > 0.001) {
+                    video->SetSpeed(speed);
+                    SetStatus(L"播放速度 " + FormatVideoSpeedLabel(speed), false);
+                }
+            }
+            speedPopup_ = false;
+            speedHover_ = -1;
+            break;
+        }
         case VideoBarHit::Repeat:
             video->ToggleRepeat();
             break;

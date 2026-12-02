@@ -36,7 +36,7 @@ bool EditController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         RequestRender();
         return false;
     }
-    if (!hasSource_) {
+    if (!hasSource_ && !HasCurrentMedia()) {
         return false;
     }
     if (cropping_) {
@@ -87,7 +87,8 @@ bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lP
             }
             const EditOverlayHit hit = HitTestEditOverlay(layout, popup_, saving_, x, y);
             if (hit.insideToolbar) {
-                if (hit.action != EditAction::None) {
+                if (hit.action != EditAction::None &&
+                    ToolbarActionEnabled(hit.action)) {
                     pressedAction_ = hit.action;
                     ApplyAction(hit.action);
                     RequestRender();
@@ -131,8 +132,17 @@ bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lP
                 const EditOverlayHit hit =
                     HitTestEditOverlay(layout, popup_, saving_, static_cast<float>(point.x),
                                        static_cast<float>(point.y));
-                if (hit.insideToolbar || hit.insidePopup) {
+                // 不可用按钮保持箭头光标，只有可执行项才提示可点击。
+                const bool hand =
+                    hit.insidePopup ||
+                    (hit.insideToolbar && hit.action != EditAction::None &&
+                     ToolbarActionEnabled(hit.action));
+                if (hand) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return true;
+                }
+                if (hit.insideToolbar || hit.insidePopup) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                     return true;
                 }
             }
