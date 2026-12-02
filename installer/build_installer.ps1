@@ -25,10 +25,14 @@ foreach ($name in $required) {
 }
 
 $cmakeText = Get-Content (Join-Path $root 'CMakeLists.txt') -Raw
-if ($cmakeText -notmatch 'project\s*\(\s*MediaPeek\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+if ($cmakeText -notmatch 'project\s*\(\s*MediaPeek\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)') {
     throw 'Unable to read project version from CMakeLists.txt'
 }
 $version = $Matches[1]
+$fileVersion = $version
+if (($fileVersion -split '\.').Count -lt 4) {
+    $fileVersion = "$fileVersion.0"
+}
 
 if (-not $NsisExe) {
     $candidates = @(
@@ -46,7 +50,7 @@ if (-not (Test-Path $OutputDir)) {
     New-Item -ItemType Directory -Path $OutputDir | Out-Null
 }
 
-& $NsisExe /V2 "/DPRODUCT_VERSION=$version" "/DSOURCE_DIR=$sourceDir" "/DOUTPUT_DIR=$OutputDir" (Join-Path $PSScriptRoot 'MediaPeek.nsi')
+& $NsisExe /V2 "/DPRODUCT_VERSION=$version" "/DFILE_VERSION=$fileVersion" "/DSOURCE_DIR=$sourceDir" "/DOUTPUT_DIR=$OutputDir" (Join-Path $PSScriptRoot 'MediaPeek.nsi')
 if ($LASTEXITCODE -ne 0) {
     throw "makensis failed with exit code $LASTEXITCODE"
 }
@@ -55,4 +59,5 @@ $installer = Join-Path $OutputDir 'MediaPeekSetup.exe'
 if (-not (Test-Path $installer)) {
     throw "Installer was not produced: $installer"
 }
+(Get-Item $installer).CreationTime = [datetime]::ParseExact('2026-12-01 00:00', 'yyyy-MM-dd HH:mm', $null)
 Write-Host "Installer: $installer"

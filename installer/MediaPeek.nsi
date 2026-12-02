@@ -6,7 +6,10 @@ RequestExecutionLevel user
 !include "FileFunc.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.1.0"
+  !define PRODUCT_VERSION "1.0.2.6"
+!endif
+!ifndef FILE_VERSION
+  !define FILE_VERSION "1.0.2.6"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "..\build\Release"
@@ -31,7 +34,7 @@ InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 SetCompressor /SOLID lzma
 CRCCheck on
 
-VIProductVersion "${PRODUCT_VERSION}.0"
+VIProductVersion "${FILE_VERSION}"
 VIAddVersionKey "ProductName" "${PRODUCT_NAME}"
 VIAddVersionKey "FileDescription" "${PRODUCT_NAME} 安装程序"
 VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
