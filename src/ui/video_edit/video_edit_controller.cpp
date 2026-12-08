@@ -137,6 +137,7 @@ void VideoEditController::Shutdown() {
     hoverAction_ = VideoDockAction::None;
     pressedAction_ = VideoDockAction::None;
     hoverHint_.Reset();
+    EndTransition();
 }
 
 bool VideoEditController::WaitForThread(std::thread& thread, const std::atomic<bool>& done,
@@ -164,6 +165,7 @@ void VideoEditController::ResetSessionState() {
     mode_ = Mode::None;
     exportPhase_ = ExportPhase::None;
     pendingExportResult_.reset();
+    EndTransition();
     popup_ = Popup::None;
     cropRect_ = {};
     cropPreset_ = 0;
@@ -286,9 +288,11 @@ void VideoEditController::EnterEdit() {
         return;
     }
     resumePlaybackOnCancel_ = !video->Paused();
+    // 先落定编辑态与过渡起点，再切换画布，保证首个过渡帧的状态一致。
+    mode_ = Mode::Editing;
+    BeginEnterTransition();
     video->SetPaused(true);
     video->SetCropCanvas(true);
-    mode_ = Mode::Editing;
     popup_ = Popup::None;
     hoverAction_ = VideoDockAction::None;
     pressedAction_ = VideoDockAction::None;
@@ -304,6 +308,45 @@ void VideoEditController::EnterEdit() {
     trimIn_ = state_.hasTrim ? state_.trimIn : 0.0;
     trimOut_ = state_.hasTrim ? state_.trimOut : probe_.duration;
     RequestRender();
+}
+
+void VideoEditController::BeginEnterTransition() {
+    transitionActive_ = true;
+    transitionStartMs_ = GetTickCount64();
+    transitionRaw_ = 0.0f;
+    canvasProgress_ = 0.0f;
+}
+
+void VideoEditController::EndTransition() {
+    transitionActive_ = false;
+    transitionStartMs_ = 0;
+    transitionRaw_ = 0.0f;
+    canvasProgress_ = 0.0f;
+}
+
+float VideoEditController::EaseOutCubic(float t) {
+    const float clamped = std::clamp(t, 0.0f, 1.0f);
+    const float inverse = 1.0f - clamped;
+    return 1.0f - inverse * inverse * inverse;
+}
+
+float VideoEditController::SmoothStep(float t) {
+    const float clamped = std::clamp(t, 0.0f, 1.0f);
+    return clamped * clamped * (3.0f - 2.0f * clamped);
+}
+
+void VideoEditController::UpdateTransition() {
+    if (!transitionActive_) {
+        return;
+    }
+    const ULONGLONG elapsed = GetTickCount64() - transitionStartMs_;
+    transitionRaw_ =
+        std::clamp(static_cast<float>(elapsed) / static_cast<float>(kEnterTransitionMs),
+                   0.0f, 1.0f);
+    canvasProgress_ = EaseOutCubic(transitionRaw_);
+    if (transitionRaw_ >= 1.0f) {
+        transitionActive_ = false;
+    }
 }
 
 void VideoEditController::ExitEdit(bool apply) {
@@ -360,6 +403,7 @@ void VideoEditController::ExitEdit(bool apply) {
     hoverAction_ = VideoDockAction::None;
     pressedAction_ = VideoDockAction::None;
     hoverHint_.Reset();
+    EndTransition();
     cropDragging_ = false;
     cropTarget_ = CropTarget::None;
     trimPanel_ = false;

@@ -50,6 +50,10 @@ public:
 
     bool HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
     void DrawOverlay(ID2D1DeviceContext* context, float width, float height, float topBar);
+    // 进入编辑会话的画布过渡：由主窗口渲染循环逐帧推进，与呈现节拍同步。
+    void UpdateTransition();
+    bool TransitionActive() const { return transitionActive_; }
+    float CanvasProgress() const { return canvasProgress_; }
 
     void OnMediaOpened();
     void OnMediaCleared();
@@ -96,6 +100,9 @@ private:
         std::wstring target;
         std::wstring error;
     };
+
+    // 进入编辑会话的过渡时长：画布收敛、遮罩与底栏浮现共用同一时间轴。
+    static constexpr ULONGLONG kEnterTransitionMs = 260;
 
     struct ProbeRequest {
         std::wstring path;
@@ -152,6 +159,10 @@ private:
     void ApplyDockAction(VideoDockAction action);
     void EnterEdit();
     void ExitEdit(bool apply);
+    void BeginEnterTransition();
+    void EndTransition();
+    static float EaseOutCubic(float t);
+    static float SmoothStep(float t);
     void ResetEdits();
     void ShowTrimTool();
     void ShowCropTool();
@@ -180,21 +191,25 @@ private:
     VideoExportLayout ExportLayout() const;
     VideoConfirmLayout ConfirmLayout() const;
     D2D1_RECT_F VideoContentRect() const;
+    // 过渡期间随视频一起收敛的画面矩形；静态时等同 VideoContentRect。
+    D2D1_RECT_F AnimatedVideoContentRect() const;
 
     CropTarget HitTestCrop(float x, float y) const;
     void UpdateCropDrag(float x, float y);
     void ClampCropRect();
     PixelCrop CurrentPixelCrop() const;
 
-    void DrawDock(ID2D1DeviceContext* context);
+    void DrawDock(ID2D1DeviceContext* context, float opacity = 1.0f);
     void DrawCropMode(ID2D1DeviceContext* context);
     void DrawTrimMode(ID2D1DeviceContext* context);
     void DrawExporting(ID2D1DeviceContext* context);
     void DrawConfirmPopup(ID2D1DeviceContext* context);
     void DrawCropFrame(ID2D1DeviceContext* context, const D2D1_RECT_F& video,
-                       const D2D1_RECT_F& frame);
+                       const D2D1_RECT_F& frame, float opacity);
     void DrawGlassChip(ID2D1DeviceContext* context, const D2D1_RECT_F& rect,
                        bool highlighted, bool strong);
+    // 裁剪底栏整组绘制前统一设置透明度，保证玻璃与文字同步淡入淡出。
+    void SetCropBarOpacity(float opacity);
 
     void CreateVisuals();
     // 设备相关画刷必须全部创建成功，否则界面会静默缺失且仍可命中。
@@ -258,6 +273,11 @@ private:
     VideoDockAction hoverAction_ = VideoDockAction::None;
     VideoDockAction pressedAction_ = VideoDockAction::None;
     HoverHintGate hoverHint_;
+    // 进入编辑会话的画布过渡状态：raw 为线性时间进度，canvasProgress_ 为缓动后的几何进度。
+    bool transitionActive_ = false;
+    ULONGLONG transitionStartMs_ = 0;
+    float transitionRaw_ = 0.0f;
+    float canvasProgress_ = 0.0f;
     int hoverCropRatio_ = -1;
     int hoverCropButton_ = 0;
     int pressedCropButton_ = 0;

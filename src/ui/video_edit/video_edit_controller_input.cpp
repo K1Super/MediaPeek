@@ -75,6 +75,28 @@ D2D1_RECT_F VideoEditController::VideoContentRect() const {
                               topBarHeight_, CropReservedPixels());
 }
 
+D2D1_RECT_F VideoEditController::AnimatedVideoContentRect() const {
+    if (!transitionActive_) {
+        return VideoContentRect();
+    }
+    VideoPresenter* video = session_.video();
+    if (video == nullptr) {
+        return D2D1::RectF();
+    }
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const float width = static_cast<float>(client.right - client.left);
+    const float height = static_cast<float>(client.bottom - client.top);
+    const D2D1_RECT_F browse = video->ContentRect(width, height, topBarHeight_, 0.0f);
+    const D2D1_RECT_F edit =
+        video->ContentRect(width, height, topBarHeight_, CropReservedPixels());
+    const float progress = canvasProgress_;
+    return D2D1::RectF(browse.left + (edit.left - browse.left) * progress,
+                       browse.top + (edit.top - browse.top) * progress,
+                       browse.right + (edit.right - browse.right) * progress,
+                       browse.bottom + (edit.bottom - browse.bottom) * progress);
+}
+
 bool VideoEditController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_TIMER && hoverHint_.OnTimer(wParam)) {
         return true;

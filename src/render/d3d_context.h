@@ -51,6 +51,8 @@ public:
     void DrawImageRegion(const ImageBitmap& image, const D2D1_RECT_F& destination,
                          const D2D1_RECT_F& source,
                          D2D1_INTERPOLATION_MODE interpolation);
+    // 纯色半透明矩形：用于画布过渡中让黑边平滑淡出。
+    void FillRect(const D2D1_RECT_F& rect, uint32_t color, float opacity);
 
     std::unique_ptr<ImageBitmap> CreateImageBitmap(const ImageData& data, std::wstring& error);
     std::unique_ptr<ImageBitmap> CreateRenderTargetBitmap(uint32_t width, uint32_t height,
@@ -85,6 +87,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1Device> d2dDevice_;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> d2dContext_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> targetBitmap_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fillBrush_;
     HANDLE frameLatencyWaitable_ = nullptr;
 };
 

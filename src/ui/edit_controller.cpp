@@ -132,6 +132,7 @@ void EditController::Shutdown() {
     dwriteFactory_.Reset();
     context_.Reset();
     cropping_ = false;
+    EndCropTransition();
     saving_ = false;
     dirty_ = false;
     hasSource_ = false;

@@ -147,6 +147,10 @@ bool D3DContext::CreateD2DResources() {
         return false;
     }
     d2dContext_->SetDpi(96.0f, 96.0f);
+    hr = d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0x000000, 1.0f), &fillBrush_);
+    if (FAILED(hr)) {
+        return false;
+    }
     return true;
 }
 
@@ -439,6 +443,16 @@ std::unique_ptr<ImageBitmap> D3DContext::CreateRenderTargetBitmap(uint32_t width
     return result;
 }
 
+void D3DContext::FillRect(const D2D1_RECT_F& rect, uint32_t color, float opacity) {
+    assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
+    if (!d2dContext_ || !fillBrush_ || opacity <= 0.0f) {
+        return;
+    }
+    fillBrush_->SetColor(D2D1::ColorF(color, std::clamp(opacity, 0.0f, 1.0f)));
+    d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
+    d2dContext_->FillRectangle(rect, fillBrush_.Get());
+}
+
 void D3DContext::ResetContextState() {
     assert(ownerThreadId_ == 0 || GetCurrentThreadId() == ownerThreadId_);
     if (context_) {
@@ -449,6 +463,7 @@ void D3DContext::ResetContextState() {
 void D3DContext::DiscardDevice() {
     ReleaseFrameLatencyWaitable();
     ReleaseTargetBitmap();
+    fillBrush_.Reset();
     d2dContext_.Reset();
     d2dDevice_.Reset();
     d2dFactory_.Reset();

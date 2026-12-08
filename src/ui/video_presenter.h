@@ -109,8 +109,9 @@ public:
     void PrepareFrame(uint32_t width, uint32_t height, uint32_t topBarHeight,
                       uint32_t bottomInset);
     // previewCrop 非空时只绘制裁剪子矩形并放大到内容区。
+    // canvasProgress 为进入编辑会话的画布过渡进度：0 为浏览态铺满，1 为白色编辑画布。
     void Draw(D3DContext& renderer, float topBarHeight, float bottomInset,
-              const VideoCropRect* previewCrop) const;
+              const VideoCropRect* previewCrop, float canvasProgress = 1.0f) const;
     void ReportSwap();
 
     void OnFrameMessage(VideoRequestId requestId);

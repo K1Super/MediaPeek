@@ -69,10 +69,37 @@ public:
     // 预览输出画布尺寸；绘制时必须裁剪到该矩形，否则裁剪预览会显示画布外原图。
     bool PreviewOutputSize(uint32_t& width, uint32_t& height) const;
     void DrawOverlay(ID2D1DeviceContext* context, float width, float height, float topBar);
+    // 进入裁剪的画布过渡：由主窗口渲染循环逐帧推进，与呈现节拍同步。
+    void UpdateTransition();
+    bool TransitionActive() const { return transitionActive_; }
+    // 过渡期间返回插值后的纹理→屏幕总变换；返回 false 表示按常规预览矩阵绘制。
+    bool AnimatedPreviewTransform(const D2D1_MATRIX_3X2_F& viewTransform,
+                                  D2D1_MATRIX_3X2_F& transform) const;
 
 private:
     struct SaveResult;
     struct SaveTaskState;
+
+    // 相似变换分解结果：用于进入裁剪时平滑插值缩放、旋转与平移。
+    struct TransitionTransform {
+        float angle = 0.0f;
+        float scale = 1.0f;
+        float dx = 0.0f;
+        float dy = 0.0f;
+        bool mirrored = false;
+    };
+
+    void BeginCropTransition();
+    void EndCropTransition();
+    static void DecomposeTransition(const D2D1_MATRIX_3X2_F& matrix, TransitionTransform& out);
+    static D2D1_MATRIX_3X2_F ComposeTransition(const TransitionTransform& params);
+    static D2D1_MATRIX_3X2_F InvertMatrix(const D2D1_MATRIX_3X2_F& matrix);
+    static float EaseOutCubic(float t);
+    static float SmoothStep(float t);
+    bool InterpolateTransition(const D2D1_MATRIX_3X2_F& viewTransform,
+                               D2D1_MATRIX_3X2_F& transform) const;
+    // 裁剪内容坐标到屏幕的变换；过渡期间与照片绘制使用同一插值结果。
+    D2D1_MATRIX_3X2_F CropDisplayTransform() const;
 
     void RefreshSource();
     // 工具条常驻：只要当前是非视频媒体就展示，不可编辑的格式仅弱化对应按钮。
@@ -119,12 +146,15 @@ private:
     void CreateVisuals();
     void ShutdownVisuals();
     void CreateTextFormats();
-    void DrawToolbar(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
+    void DrawToolbar(ID2D1DeviceContext* context, const EditOverlayLayout& layout,
+                     float opacity = 1.0f);
     void DrawSaveBar(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
     void DrawAnglePopup(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
     void DrawConfirmPopup(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
-    void DrawCropOverlay(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
-    void DrawCropBar(ID2D1DeviceContext* context, const EditOverlayLayout& layout);
+    void DrawCropOverlay(ID2D1DeviceContext* context, const EditOverlayLayout& layout,
+                         float opacity);
+    void DrawCropBar(ID2D1DeviceContext* context, const EditOverlayLayout& layout,
+                     float opacity);
     const ImageBitmap* CurrentImage() const;
 
     HWND hwnd_ = nullptr;
@@ -153,6 +183,13 @@ private:
     bool cropping_ = false;
     // 进入裁剪前的已提交状态；取消裁剪时整体回滚，避免会话内的旋转、翻转与角度残留。
     EditState cropSessionState_{};
+    // 进入裁剪的画布过渡：raw 为线性时间进度，transitionEase_ 为缓动后的几何进度。
+    static constexpr ULONGLONG kCropTransitionMs = 260;
+    bool transitionActive_ = false;
+    ULONGLONG transitionStartMs_ = 0;
+    float transitionRaw_ = 0.0f;
+    float transitionEase_ = 0.0f;
+    TransitionTransform transitionFrom_{};
     CropRect cropRect_{};
     float cropCanvasWidth_ = 0.0f;
     float cropCanvasHeight_ = 0.0f;

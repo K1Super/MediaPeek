@@ -203,9 +203,28 @@ void VideoEditController::DrawOverlay(ID2D1DeviceContext* context, float width, 
     (void)height;
 }
 
-void VideoEditController::DrawDock(ID2D1DeviceContext* context) {
+void VideoEditController::DrawDock(ID2D1DeviceContext* context, float opacity) {
     if (!session_.CurrentIsVideo()) {
         return;
+    }
+    const float alpha = std::clamp(opacity, 0.0f, 1.0f);
+    const bool fading = alpha < 0.999f;
+    if (fading) {
+        // 过渡退出工具栏：玻璃面板、图标与提示一起淡出，避免整块界面瞬间消失。
+        const auto apply = [alpha](ID2D1SolidColorBrush* brush) {
+            if (brush != nullptr) {
+                brush->SetOpacity(alpha);
+            }
+        };
+        apply(glassPanelBrush_.Get());
+        apply(glassBorderBrush_.Get());
+        apply(textBrush_.Get());
+        apply(errorBrush_.Get());
+        apply(hoverBrush_.Get());
+        apply(pressedBrush_.Get());
+        apply(surfaceBrush_.Get());
+        apply(hairlineBrush_.Get());
+        apply(secondaryBrush_.Get());
     }
     const VideoEditLayout layout = Layout();
     const float scale = std::max(1.0f, dpiScale_);
@@ -272,11 +291,47 @@ void VideoEditController::DrawDock(ID2D1DeviceContext* context) {
                                     smallFormat_.Get());
         }
     }
+    if (fading) {
+        const auto restore = [](ID2D1SolidColorBrush* brush) {
+            if (brush != nullptr) {
+                brush->SetOpacity(1.0f);
+            }
+        };
+        restore(glassPanelBrush_.Get());
+        restore(glassBorderBrush_.Get());
+        restore(textBrush_.Get());
+        restore(errorBrush_.Get());
+        restore(hoverBrush_.Get());
+        restore(pressedBrush_.Get());
+        restore(surfaceBrush_.Get());
+        restore(hairlineBrush_.Get());
+        restore(secondaryBrush_.Get());
+    }
+}
+
+void VideoEditController::SetCropBarOpacity(float opacity) {
+    const float value = std::clamp(opacity, 0.0f, 1.0f);
+    const auto apply = [value](ID2D1SolidColorBrush* brush) {
+        if (brush != nullptr) {
+            brush->SetOpacity(value);
+        }
+    };
+    apply(textBrush_.Get());
+    apply(glassPanelBrush_.Get());
+    apply(glassBorderBrush_.Get());
+    apply(glassBrush_.Get());
+    apply(glassHoverBrush_.Get());
+    apply(glassStrongBrush_.Get());
+    apply(glassBorderStrongBrush_.Get());
 }
 
 void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
-    const D2D1_RECT_F video = VideoContentRect();
-    const VideoCropLayout bar = CropLayout();
+    const float raw = transitionActive_ ? transitionRaw_ : 1.0f;
+    const float maskOpacity = transitionActive_ ? SmoothStep((raw - 0.5f) / 0.5f) : 1.0f;
+    const float barOpacity = transitionActive_ ? EaseOutCubic((raw - 0.3f) / 0.7f) : 1.0f;
+    const float dockOpacity = transitionActive_ ? 1.0f - EaseOutCubic(raw / 0.45f) : 0.0f;
+    const D2D1_RECT_F video = AnimatedVideoContentRect();
+    VideoCropLayout bar = CropLayout();
     RECT client{};
     GetClientRect(hwnd_, &client);
     const float width = static_cast<float>(client.right - client.left);
@@ -289,6 +344,7 @@ void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
                         video.top + cropRect_.top * videoHeight,
                         video.left + cropRect_.right * videoWidth,
                         video.top + cropRect_.bottom * videoHeight);
+        dimBrush_->SetOpacity(maskOpacity);
         context->FillRectangle(D2D1::RectF(0.0f, topBarHeight_, width, frame.top),
                                dimBrush_.Get());
         context->FillRectangle(D2D1::RectF(0.0f, frame.bottom, width, height),
@@ -297,7 +353,8 @@ void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
             D2D1::RectF(0.0f, frame.top, frame.left, frame.bottom), dimBrush_.Get());
         context->FillRectangle(
             D2D1::RectF(frame.right, frame.top, width, frame.bottom), dimBrush_.Get());
-        DrawCropFrame(context, video, frame);
+        dimBrush_->SetOpacity(1.0f);
+        DrawCropFrame(context, video, frame, maskOpacity);
     }
 
     if (trimPanel_) {
@@ -305,7 +362,22 @@ void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
         return;
     }
 
+    // 底栏随画布收敛从下方浮起：位置与透明度共用同一条缓动曲线。
     const float scale = std::max(1.0f, dpiScale_);
+    const float barOffset = (1.0f - barOpacity) * 26.0f * scale;
+    const auto shifted = [barOffset](const D2D1_RECT_F& rect) {
+        return D2D1::RectF(rect.left, rect.top + barOffset, rect.right,
+                           rect.bottom + barOffset);
+    };
+    bar.bar = shifted(bar.bar);
+    for (int index = 0; index < 6; ++index) {
+        bar.ratios[index] = shifted(bar.ratios[index]);
+    }
+    bar.lengthChip = shifted(bar.lengthChip);
+    bar.readout = shifted(bar.readout);
+    bar.cancel = shifted(bar.cancel);
+    bar.apply = shifted(bar.apply);
+    SetCropBarOpacity(barOpacity);
     const float panelRadius = kGlassPanelRadiusDip * scale;
     context->FillRoundedRectangle(D2D1::RoundedRect(bar.bar, panelRadius, panelRadius),
                                   glassPanelBrush_.Get());
@@ -348,13 +420,20 @@ void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
         context->DrawText(L"应用", 2, buttonFormat_.Get(), bar.apply, textBrush_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
+    SetCropBarOpacity(1.0f);
+    if (dockOpacity > 0.01f) {
+        DrawDock(context, dockOpacity);
+    }
 }
 
 void VideoEditController::DrawCropFrame(ID2D1DeviceContext* context,
                                         const D2D1_RECT_F& video,
-                                        const D2D1_RECT_F& frame) {
+                                        const D2D1_RECT_F& frame, float opacity) {
     (void)video;
+    const float alpha = std::clamp(opacity, 0.0f, 1.0f);
     const float scale = std::max(1.0f, dpiScale_);
+    gridBrush_->SetOpacity(alpha);
+    inverseBrush_->SetOpacity(alpha);
     context->PushAxisAlignedClip(frame, D2D1_ANTIALIAS_MODE_ALIASED);
     const float thirdWidth = (frame.right - frame.left) / 3.0f;
     const float thirdHeight = (frame.bottom - frame.top) / 3.0f;
@@ -387,6 +466,8 @@ void VideoEditController::DrawCropFrame(ID2D1DeviceContext* context,
                       D2D1::Point2F(frame.right - arm, frame.bottom), brush, stroke);
     context->DrawLine(D2D1::Point2F(frame.right, frame.bottom),
                       D2D1::Point2F(frame.right, frame.bottom - arm), brush, stroke);
+    gridBrush_->SetOpacity(1.0f);
+    inverseBrush_->SetOpacity(1.0f);
 }
 
 void VideoEditController::DrawTrimMode(ID2D1DeviceContext* context) {

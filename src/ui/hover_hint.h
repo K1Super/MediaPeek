@@ -8,7 +8,7 @@
 namespace mediapeek {
 
 // 悬浮提示统一延迟：同一目标连续悬浮满该时长后才显示。
-constexpr UINT kHoverHintDelayMs = 1500;
+constexpr UINT kHoverHintDelayMs = 1000;
 
 // 全部控制器共享主窗口，定时器 ID 必须在整个窗口范围内唯一。
 constexpr UINT_PTR kVideoHintTimerId = 3;      // 视频播放底栏

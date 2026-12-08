@@ -14,6 +14,7 @@ void EditController::ResetState() {
     dirty_ = false;
     savedPreview_ = false;
     cropping_ = false;
+    EndCropTransition();
     popup_ = EditPopup::None;
     angleDragging_ = false;
     cropDragging_ = false;
@@ -108,6 +109,8 @@ void EditController::SetAngleDegrees(double degrees) {
     if (std::abs(degrees - state_.angleDegrees) < 0.0001) {
         return;
     }
+    // 方向类操作会改变画面朝向或几何，过渡立即收束，避免插值中镜像/旋转不同步。
+    EndCropTransition();
     if (!cropping_) {
         state_.angleDegrees = degrees;
         RecomputeDirty();
@@ -157,6 +160,7 @@ void EditController::Rotate(int quarters) {
     if (!hasSource_ || saving_ || session_.reload_pending()) {
         return;
     }
+    EndCropTransition();
     const int steps = ((quarters % 4) + 4) % 4;
     state_.rotationQuarterTurns = ((state_.rotationQuarterTurns + quarters) % 4 + 4) % 4;
     if (EditStateHasCrop(state_) && (steps == 1 || steps == 3)) {
@@ -185,6 +189,7 @@ void EditController::Flip(bool horizontal) {
     if (!hasSource_ || saving_ || session_.reload_pending()) {
         return;
     }
+    EndCropTransition();
     // 翻转语义以当前画面方向为准：奇数个 90° 旋转后，画面水平翻转对应源的垂直翻转。
     const bool axisSwapped = state_.rotationQuarterTurns % 2 == 1;
     if (horizontal != axisSwapped) {
@@ -213,6 +218,8 @@ void EditController::EnterCrop() {
     if (!hasSource_ || saving_ || session_.reload_pending() || image == nullptr) {
         return;
     }
+    // 记录进入前的完整画面变换，进入后从该位置连续收敛到裁剪画布。
+    BeginCropTransition();
     // 裁剪按事务处理：进入时记录已提交状态，取消时才能连同会话内的旋转与翻转一起回滚。
     cropSessionState_ = state_;
     EditState base = state_;
@@ -237,6 +244,7 @@ void EditController::EnterCrop() {
     }
     cropping_ = true;
     popup_ = EditPopup::None;
+    hoverAction_ = EditAction::None;
     pressedAction_ = EditAction::None;
     angleDragging_ = false;
     hoverCropTransform_ = -1;
@@ -273,6 +281,7 @@ void EditController::ExitCrop(bool apply) {
     }
     cropping_ = false;
     angleDragging_ = false;
+    EndCropTransition();
     cropDragging_ = false;
     cropPreset_ = 0;
     popup_ = EditPopup::None;
@@ -302,6 +311,126 @@ void EditController::ApplyCropPreset(int preset) {
         cropRect_ = FitCropAspect(cropCanvasWidth_, cropCanvasHeight_, aspect);
     }
     RequestRender();
+}
+
+void EditController::BeginCropTransition() {
+    // 进入前的总变换：纹理→预览输出→屏幕；之后插值到裁剪画布的最终变换。
+    const D2D1_MATRIX_3X2_F viewTransform = viewState_.Transform();
+    DecomposeTransition(PreviewMatrix() * viewTransform, transitionFrom_);
+    transitionActive_ = true;
+    transitionStartMs_ = GetTickCount64();
+    transitionRaw_ = 0.0f;
+    transitionEase_ = 0.0f;
+}
+
+void EditController::EndCropTransition() {
+    transitionActive_ = false;
+    transitionStartMs_ = 0;
+    transitionRaw_ = 0.0f;
+    transitionEase_ = 0.0f;
+}
+
+void EditController::UpdateTransition() {
+    if (!transitionActive_) {
+        return;
+    }
+    const ULONGLONG elapsed = GetTickCount64() - transitionStartMs_;
+    transitionRaw_ = std::clamp(
+        static_cast<float>(elapsed) / static_cast<float>(kCropTransitionMs), 0.0f, 1.0f);
+    transitionEase_ = EaseOutCubic(transitionRaw_);
+    if (transitionRaw_ >= 1.0f) {
+        transitionActive_ = false;
+    }
+}
+
+void EditController::DecomposeTransition(const D2D1_MATRIX_3X2_F& matrix,
+                                         TransitionTransform& out) {
+    const float scale = std::hypot(matrix._11, matrix._21);
+    out.angle = std::atan2(matrix._21, matrix._11);
+    out.scale = std::max(scale, 1e-6f);
+    out.mirrored = matrix._11 * matrix._22 - matrix._12 * matrix._21 < 0.0f;
+    out.dx = matrix._31;
+    out.dy = matrix._32;
+}
+
+D2D1_MATRIX_3X2_F EditController::ComposeTransition(const TransitionTransform& params) {
+    const float cosine = std::cos(params.angle) * params.scale;
+    const float sine = std::sin(params.angle) * params.scale;
+    if (params.mirrored) {
+        return D2D1::Matrix3x2F(cosine, sine, sine, -cosine, params.dx, params.dy);
+    }
+    return D2D1::Matrix3x2F(cosine, -sine, sine, cosine, params.dx, params.dy);
+}
+
+D2D1_MATRIX_3X2_F EditController::InvertMatrix(const D2D1_MATRIX_3X2_F& matrix) {
+    const float determinant = matrix._11 * matrix._22 - matrix._12 * matrix._21;
+    if (std::abs(determinant) < 1e-8f) {
+        return D2D1::Matrix3x2F::Identity();
+    }
+    const float inv11 = matrix._22 / determinant;
+    const float inv12 = -matrix._12 / determinant;
+    const float inv21 = -matrix._21 / determinant;
+    const float inv22 = matrix._11 / determinant;
+    const float inv31 = -(matrix._31 * inv11 + matrix._32 * inv21);
+    const float inv32 = -(matrix._31 * inv12 + matrix._32 * inv22);
+    return D2D1::Matrix3x2F(inv11, inv12, inv21, inv22, inv31, inv32);
+}
+
+float EditController::EaseOutCubic(float t) {
+    const float clamped = std::clamp(t, 0.0f, 1.0f);
+    const float inverse = 1.0f - clamped;
+    return 1.0f - inverse * inverse * inverse;
+}
+
+float EditController::SmoothStep(float t) {
+    const float clamped = std::clamp(t, 0.0f, 1.0f);
+    return clamped * clamped * (3.0f - 2.0f * clamped);
+}
+
+bool EditController::InterpolateTransition(const D2D1_MATRIX_3X2_F& viewTransform,
+                                           D2D1_MATRIX_3X2_F& transform) const {
+    if (!transitionActive_) {
+        return false;
+    }
+    TransitionTransform target;
+    DecomposeTransition(PreviewMatrix() * viewTransform, target);
+    if (target.mirrored != transitionFrom_.mirrored) {
+        // 镜像方向在过渡中被改变时直接落位，避免旋转与镜像混插产生错误画面。
+        transform = PreviewMatrix() * viewTransform;
+        return true;
+    }
+    constexpr float kPi = 3.14159265358979323846f;
+    float deltaAngle = target.angle - transitionFrom_.angle;
+    while (deltaAngle > kPi) {
+        deltaAngle -= 2.0f * kPi;
+    }
+    while (deltaAngle < -kPi) {
+        deltaAngle += 2.0f * kPi;
+    }
+    TransitionTransform current;
+    current.angle = transitionFrom_.angle + deltaAngle * transitionEase_;
+    current.scale =
+        transitionFrom_.scale + (target.scale - transitionFrom_.scale) * transitionEase_;
+    current.dx = transitionFrom_.dx + (target.dx - transitionFrom_.dx) * transitionEase_;
+    current.dy = transitionFrom_.dy + (target.dy - transitionFrom_.dy) * transitionEase_;
+    current.mirrored = target.mirrored;
+    transform = ComposeTransition(current);
+    return true;
+}
+
+bool EditController::AnimatedPreviewTransform(const D2D1_MATRIX_3X2_F& viewTransform,
+                                              D2D1_MATRIX_3X2_F& transform) const {
+    return InterpolateTransition(viewTransform, transform);
+}
+
+D2D1_MATRIX_3X2_F EditController::CropDisplayTransform() const {
+    const D2D1_MATRIX_3X2_F viewTransform = viewState_.Transform();
+    D2D1_MATRIX_3X2_F total;
+    if (!InterpolateTransition(viewTransform, total)) {
+        return viewTransform;
+    }
+    // 裁剪框与照片共用同一插值结果：先把画布坐标还原到纹理坐标，再走过渡总变换。
+    return InvertMatrix(PreviewMatrix()) * total;
 }
 
 bool EditController::RequiresJpegReencode() const {

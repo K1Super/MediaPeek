@@ -974,25 +974,46 @@ void VideoPresenter::SetCropCanvas(bool whiteCanvas) {
 }
 
 void VideoPresenter::Draw(D3DContext& renderer, float topBarHeight, float bottomInset,
-                          const VideoCropRect* previewCrop) const {
+                          const VideoCropRect* previewCrop, float canvasProgress) const {
     if (!active_ || !bitmap_) {
         return;
     }
     if (previewCrop == nullptr && cropCanvas_) {
-        // 只绘制视频显示矩形，黑边区域保留为应用白色画布，与照片裁剪画布一致。
+        // 编辑画布：把位图里的视频子矩形映射到编辑内容区，与照片裁剪画布一致。
+        // 过渡期间从浏览态的铺满位置连续收敛到编辑位置，黑边同步淡出为白色画布。
         const float bitmapWidth = static_cast<float>(bitmap_->width);
         const float bitmapHeight = static_cast<float>(bitmap_->height);
-        const D2D1_RECT_F video =
-            ContentRect(bitmapWidth, bitmapHeight + topBarHeight + bottomInset,
-                        topBarHeight, bottomInset);
-        if (video.right > video.left && video.bottom > video.top) {
-            const D2D1_RECT_F source =
-                D2D1::RectF(video.left, video.top - topBarHeight, video.right,
-                            video.bottom - topBarHeight);
-            renderer.DrawImageRegion(*bitmap_, video, source,
+        const float windowHeight = bitmapHeight + topBarHeight;
+        const float progress = std::clamp(canvasProgress, 0.0f, 1.0f);
+        const D2D1_RECT_F source = ComputeVideoContentRect(
+            bitmapWidth, bitmapHeight, 0.0f, 0.0f, sourceDisplayWidth_, sourceDisplayHeight_);
+        const D2D1_RECT_F browseRect = ComputeVideoContentRect(
+            bitmapWidth, windowHeight, topBarHeight, 0.0f, sourceDisplayWidth_,
+            sourceDisplayHeight_);
+        const D2D1_RECT_F editRect =
+            ComputeVideoContentRect(bitmapWidth, windowHeight, topBarHeight, bottomInset,
+                                    sourceDisplayWidth_, sourceDisplayHeight_);
+        const bool valid = source.right > source.left && source.bottom > source.top &&
+                           browseRect.right > browseRect.left &&
+                           browseRect.bottom > browseRect.top && editRect.right > editRect.left &&
+                           editRect.bottom > editRect.top;
+        if (valid) {
+            if (progress < 1.0f) {
+                renderer.FillRect(D2D1::RectF(0.0f, topBarHeight, bitmapWidth, windowHeight),
+                                  0x000000, 1.0f - progress);
+            }
+            const D2D1_RECT_F destination =
+                D2D1::RectF(browseRect.left + (editRect.left - browseRect.left) * progress,
+                            browseRect.top + (editRect.top - browseRect.top) * progress,
+                            browseRect.right + (editRect.right - browseRect.right) * progress,
+                            browseRect.bottom + (editRect.bottom - browseRect.bottom) * progress);
+            renderer.DrawImageRegion(*bitmap_, destination, source,
                                      D2D1_INTERPOLATION_MODE_LINEAR);
             return;
         }
+        // 显示尺寸未知时退回整幅绘制，避免编辑态出现空白帧。
+        renderer.DrawImage(*bitmap_, D2D1::Matrix3x2F::Translation(0.0f, topBarHeight));
+        return;
     }
     if (previewCrop == nullptr) {
         renderer.DrawImage(*bitmap_, D2D1::Matrix3x2F::Translation(0.0f, topBarHeight));

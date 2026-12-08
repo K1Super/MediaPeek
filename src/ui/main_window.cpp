@@ -1027,7 +1027,10 @@ void MainWindow::UpdateVideoBarAnimation() {
 }
 
 void MainWindow::RequestVideoBarAnimationFrame() {
-    if (!videoBarAnimating_) {
+    const bool editTransition =
+        (videoEditController_ && videoEditController_->TransitionActive()) ||
+        (editController_ && editController_->TransitionActive());
+    if (!videoBarAnimating_ && !editTransition) {
         return;
     }
     if (presentationClock_ && presentationClock_->running()) {

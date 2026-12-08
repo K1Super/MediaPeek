@@ -26,6 +26,12 @@ void MainWindow::Render() {
         return;
     }
     UpdateVideoBarAnimation();
+    if (videoEditController_) {
+        videoEditController_->UpdateTransition();
+    }
+    if (editController_) {
+        editController_->UpdateTransition();
+    }
     uint32_t width = 0;
     uint32_t height = 0;
     ClientSize(hwnd_, width, height);
@@ -44,8 +50,8 @@ void MainWindow::Render() {
     const float videoBottomInset =
         videoEditController_ ? videoEditController_->CropReservedPixels() : 0.0f;
     if (videoActive) {
-        video->PrepareFrame(width, height, static_cast<uint32_t>(TopBarHeight()),
-                            static_cast<uint32_t>(videoBottomInset));
+        // 纹理始终覆盖整块内容区：编辑态只绘制视频子矩形，进出编辑不再重建纹理。
+        video->PrepareFrame(width, height, static_cast<uint32_t>(TopBarHeight()), 0);
     }
 
     if (!renderer_.BeginFrame()) {
@@ -56,7 +62,8 @@ void MainWindow::Render() {
     const bool preview = editController_ && editController_->HasPreview();
     if (videoActive) {
         video->Draw(renderer_, TopBarHeight(), videoBottomInset,
-                    videoEditController_ ? videoEditController_->PreviewCrop() : nullptr);
+                    videoEditController_ ? videoEditController_->PreviewCrop() : nullptr,
+                    videoEditController_ ? videoEditController_->CanvasProgress() : 1.0f);
     } else if (!videoSession) {
         viewState_.SetViewport(
             std::max(1.0f, static_cast<float>(width)),
@@ -68,9 +75,19 @@ void MainWindow::Render() {
             uint32_t outputWidth = 0;
             uint32_t outputHeight = 0;
             if (preview) {
-                transform = editController_->PreviewMatrix() * transform;
-                clipPreview =
-                    editController_->PreviewOutputSize(outputWidth, outputHeight);
+                // 进入裁剪的过渡期间使用照片控制器提供的插值总变换，避免画面瞬移。
+                // 过渡帧只展示整幅画面，不做预览裁剪，保证变换连续且不被裁切。
+                D2D1_MATRIX_3X2_F animated = transform;
+                const bool transitioning =
+                    editController_ &&
+                    editController_->AnimatedPreviewTransform(transform, animated);
+                if (transitioning) {
+                    transform = animated;
+                } else {
+                    transform = editController_->PreviewMatrix() * transform;
+                    clipPreview =
+                        editController_->PreviewOutputSize(outputWidth, outputHeight);
+                }
             }
             ID2D1DeviceContext* context = renderer_.d2d_context();
             bool clipped = false;
@@ -132,9 +149,11 @@ void MainWindow::Render() {
     chrome.hasMedia = mediaSession_ && !mediaSession_->current_path().empty();
     const bool suppressBar =
         videoEditController_ && videoEditController_->SuppressStandardBar();
-    chrome.videoActive = videoActive && !suppressBar;
+    chrome.videoActive =
+        videoActive && (!suppressBar || videoBarOpacity_ > 0.01f);
     if (suppressBar) {
-        // 编辑底栏接管底部区域时清空标准栏交互状态，避免退出编辑后残留。
+        // 编辑底栏接管底部区域时清空标准栏交互状态，视觉沿用既有收起动画滑出，
+        // 避免底栏在进入编辑的瞬间整条消失。
         volumePopup_ = false;
         volumeDragging_ = false;
         speedPopup_ = false;
@@ -142,11 +161,10 @@ void MainWindow::Render() {
         videoHover_ = VideoBarHit::None;
         videoPressed_ = VideoBarHit::None;
         videoHint_.SetTarget(-1);
-        if (videoBarShown_ || videoBarOpacity_ > 0.0f) {
+        if (videoBarShown_) {
             videoBarShown_ = false;
-            videoBarAnimating_ = false;
-            videoBarOpacity_ = 0.0f;
             KillTimer(hwnd_, kVideoBarIdleTimerId);
+            StartVideoBarAnimation(0.0f);
         }
     }
     chrome.title = chrome.hasMedia ? GetFileName(mediaSession_->current_path()) : L"MediaPeek";
