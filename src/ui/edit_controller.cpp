@@ -390,6 +390,19 @@ void EditController::StartSaveAs(const std::wstring& targetPath, bool allowLossy
     if (source.empty()) {
         return;
     }
+    bool sameFile = false;
+    std::wstring identityError;
+    if (!SameFileIdentity(source, targetPath, sameFile, identityError)) {
+        if (setStatus_) {
+            setStatus_(L"无法校验保存目标：" + identityError, true);
+        }
+        return;
+    }
+    if (sameFile) {
+        // 另存为选中源文件本身时按覆盖保存处理，复用 SourceLock、指纹校验与备份恢复。
+        StartOverwriteSave(allowLossy);
+        return;
+    }
     const std::wstring temp =
         MakeSiblingTempPath(targetPath, L"edit", GetExtension(targetPath).c_str());
     BeginSave(source, temp, false, allowLossy, targetPath);

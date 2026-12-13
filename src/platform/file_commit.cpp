@@ -95,6 +95,29 @@ bool OpenReadShared(const std::wstring& path, DWORD shareMode, HANDLE& handle,
     return true;
 }
 
+bool QueryPathIdentity(const std::wstring& path, uint64_t& volumeSerial, uint64_t& fileId,
+                       std::wstring& error) {
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = L"无法打开文件（" + FormatWin32Error(GetLastError()) + L"）";
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = GetFileInformationByHandle(file, &info);
+    const DWORD lastError = GetLastError();
+    CloseHandle(file);
+    if (!ok) {
+        error = L"无法读取文件标识（" + FormatWin32Error(lastError) + L"）";
+        return false;
+    }
+    volumeSerial = info.dwVolumeSerialNumber;
+    fileId = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) |
+             static_cast<uint64_t>(info.nFileIndexLow);
+    return true;
+}
+
 bool SamePathIdentity(HANDLE handle, const std::wstring& path, std::wstring& error) {
     BY_HANDLE_FILE_INFORMATION opened{};
     if (!GetFileInformationByHandle(handle, &opened)) {
@@ -182,6 +205,40 @@ bool MoveFileWithRetry(const std::wstring& from, const std::wstring& to, DWORD f
 }
 
 }  // namespace
+
+bool SameFileIdentity(const std::wstring& left, const std::wstring& right, bool& same,
+                      std::wstring& error) {
+    same = false;
+    if (left.empty() || right.empty()) {
+        error = L"路径为空";
+        return false;
+    }
+    const std::wstring normalizedLeft = NormalizePath(left);
+    const std::wstring normalizedRight = NormalizePath(right);
+    if (normalizedLeft.empty() || normalizedRight.empty()) {
+        error = L"无法解析路径";
+        return false;
+    }
+    if (_wcsicmp(normalizedLeft.c_str(), normalizedRight.c_str()) == 0) {
+        same = true;
+        return true;
+    }
+    // 任一侧不存在时不可能是同一文件；路径本身的有效性由后续流程校验。
+    if (GetFileAttributesW(normalizedLeft.c_str()) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(normalizedRight.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return true;
+    }
+    uint64_t leftVolume = 0;
+    uint64_t leftId = 0;
+    uint64_t rightVolume = 0;
+    uint64_t rightId = 0;
+    if (!QueryPathIdentity(normalizedLeft, leftVolume, leftId, error) ||
+        !QueryPathIdentity(normalizedRight, rightVolume, rightId, error)) {
+        return false;
+    }
+    same = leftVolume == rightVolume && leftId == rightId;
+    return true;
+}
 
 SourceLock::~SourceLock() { Close(); }
 

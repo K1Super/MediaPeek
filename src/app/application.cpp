@@ -36,11 +36,15 @@ int Application::Run(HINSTANCE instance, const std::vector<std::wstring>& argume
         return 0;
     }
 
+    // 先启动管道服务，再执行窗口与视频待机引擎的重初始化。
+    // 否则冷启动期间第二个实例会因管道尚不存在而丢失打开请求。
+    singleInstance_.StartServer(nullptr);
+
     window_ = std::make_unique<MainWindow>();
     if (!window_->Create(instance, initialPath)) {
         return 1;
     }
-    singleInstance_.StartServer(window_->hwnd());
+    singleInstance_.SetNotifyWindow(window_->hwnd());
 
     // 关联维护在窗口可见前完成：即使需要刷新 Shell，也不会落在用户正在使用的画面上。
     const auto associationStart = std::chrono::steady_clock::now();
@@ -58,6 +62,7 @@ int Application::Run(HINSTANCE instance, const std::vector<std::wstring>& argume
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    singleInstance_.SetNotifyWindow(nullptr);
     window_.reset();
     PerfFlushMetrics();
     return static_cast<int>(message.wParam);

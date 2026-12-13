@@ -562,6 +562,39 @@ private:
         return true;
     }
 
+    bool AppendSilenceSamples(int64_t samples, std::wstring& error) {
+        constexpr int64_t kChunkSamples = 4096;
+        while (samples > 0) {
+            const int chunk = static_cast<int>(std::min<int64_t>(samples, kChunkSamples));
+            AVFrame* silence = av_frame_alloc();
+            if (silence == nullptr) {
+                error = L"无法分配静音帧";
+                return false;
+            }
+            silence->format = audioEncoder_->sample_fmt;
+            av_channel_layout_copy(&silence->ch_layout, &audioEncoder_->ch_layout);
+            silence->sample_rate = audioEncoder_->sample_rate;
+            silence->nb_samples = chunk;
+            if (av_frame_get_buffer(silence, 0) < 0) {
+                av_frame_free(&silence);
+                error = L"无法分配静音缓冲";
+                return false;
+            }
+            av_samples_set_silence(silence->extended_data, 0, chunk,
+                                   audioEncoder_->ch_layout.nb_channels,
+                                   audioEncoder_->sample_fmt);
+            const int written = av_audio_fifo_write(
+                audioFifo_, reinterpret_cast<void**>(silence->extended_data), chunk);
+            av_frame_free(&silence);
+            if (written < chunk) {
+                error = L"静音缓冲写入失败";
+                return false;
+            }
+            samples -= chunk;
+        }
+        return true;
+    }
+
     bool ProcessAudioFrame(AVFrame* frame, std::wstring& error) {
         const int outputSamples = swr_get_out_samples(resampler_, frame->nb_samples);
         if (outputSamples <= 0) {
@@ -590,6 +623,23 @@ private:
             return false;
         }
         converted->nb_samples = convertedSamples;
+
+        const bool hasPts = frame->pts != AV_NOPTS_VALUE;
+        double frameStart = 0.0;
+        if (hasPts) {
+            frameStart = frame->pts * av_q2d(audioStream_->time_base);
+            if (frameStart > originSeconds_ + 1e-6) {
+                // 音轨起始晚于视频原点时，先补对应时长静音，避免导出音频整体提前。
+                const int64_t desiredStart = static_cast<int64_t>(std::llround(
+                    (frameStart - originSeconds_) * audioEncoder_->sample_rate));
+                if (desiredStart > audioTimelineSamples_ &&
+                    !AppendSilenceSamples(desiredStart - audioTimelineSamples_, error)) {
+                    av_frame_free(&converted);
+                    return false;
+                }
+            }
+        }
+
         if (av_audio_fifo_write(audioFifo_, reinterpret_cast<void**>(converted->extended_data),
                                 convertedSamples) < convertedSamples) {
             av_frame_free(&converted);
@@ -598,8 +648,7 @@ private:
         }
         av_frame_free(&converted);
 
-        if (frame->pts != AV_NOPTS_VALUE) {
-            const double frameStart = frame->pts * av_q2d(audioStream_->time_base);
+        if (hasPts) {
             if (frameStart < originSeconds_) {
                 const int64_t skip = static_cast<int64_t>(std::llround(
                     (originSeconds_ - frameStart) * audioEncoder_->sample_rate));
@@ -610,6 +659,13 @@ private:
                     av_audio_fifo_drain(audioFifo_, drain);
                 }
             }
+            const double frameEnd =
+                frameStart + static_cast<double>(convertedSamples) / audioEncoder_->sample_rate;
+            const int64_t endSample = static_cast<int64_t>(
+                std::llround((frameEnd - originSeconds_) * audioEncoder_->sample_rate));
+            audioTimelineSamples_ = std::max(audioTimelineSamples_, std::max<int64_t>(0, endSample));
+        } else {
+            audioTimelineSamples_ += convertedSamples;
         }
         while (av_audio_fifo_size(audioFifo_) >= audioEncoder_->frame_size) {
             AVFrame* output = av_frame_alloc();
@@ -791,6 +847,8 @@ private:
     double originSeconds_ = 0.0;
     double trimIn_ = 0.0;
     double trimOut_ = 0.0;
+    // 已进入输出时间轴（origin 之后）的累计音频样本数，用于补齐晚起播音轨。
+    int64_t audioTimelineSamples_ = 0;
     int64_t audioOutSamples_ = 0;
     int lastPercent_ = -1;
     std::chrono::steady_clock::time_point lastProgressTime_{};

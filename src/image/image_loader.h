@@ -33,7 +33,10 @@ public:
     ImageLoader& operator=(const ImageLoader&) = delete;
 
     uint64_t Load(const std::wstring& path);
-    void Shutdown();
+    // 有界等待 worker 退出；超时则置 abandoned 并 detach。
+    // 返回 false 时调用方必须 release 所有权，不能析构本对象。
+    bool Shutdown();
+    bool abandoned() const { return abandoned_.load(); }
 
 private:
     struct Request {
@@ -43,7 +46,7 @@ private:
 
     void WorkerLoop(std::stop_token stopToken);
 
-    HWND notifyWindow_ = nullptr;
+    std::atomic<HWND> notifyWindow_{nullptr};
     UINT readyMessage_ = 0;
     std::jthread worker_;
     std::mutex mutex_;
@@ -51,6 +54,10 @@ private:
     std::optional<Request> pending_;
     std::atomic<uint64_t> generation_{0};
     std::atomic<bool> shuttingDown_{false};
+    std::mutex exitMutex_;
+    std::condition_variable exitCondition_;
+    bool exited_ = false;
+    std::atomic<bool> abandoned_{false};
 };
 
 }  // namespace mediapeek

@@ -48,8 +48,22 @@ void MediaSession::PrepareVideoStandby() {
 
 void MediaSession::Shutdown() {
     initialized_ = false;
-    imageLoader_.reset();
-    folderIndex_.reset();
+    // 解码与目录枚举都可能卡在不可取消的文件 I/O；有界等待失败时放弃所有权，
+    // 让后台线程自然结束，避免窗口线程在退出阶段长时间阻塞。
+    if (imageLoader_) {
+        if (!imageLoader_->Shutdown()) {
+            imageLoader_.release();
+        } else {
+            imageLoader_.reset();
+        }
+    }
+    if (folderIndex_) {
+        if (!folderIndex_->Shutdown()) {
+            folderIndex_.release();
+        } else {
+            folderIndex_.reset();
+        }
+    }
     if (videoPresenter_) {
         videoPresenter_->CancelPendingCallbacks();
     }

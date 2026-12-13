@@ -14,10 +14,12 @@
 #include "edit/edit_geometry.h"
 #include "edit/save_pipeline.h"
 #include "image/exif_transform.h"
+#include "image/image_loader.h"
 #include "image/jpeg_header_probe.h"
 #include "image/jpeg_lossless.h"
 #include "image/metadata_fixer.h"
 #include "image/wic_transform.h"
+#include "media/folder_index.h"
 #include "media/media_list.h"
 #include "platform/file_commit.h"
 #include "platform/path_utils.h"
@@ -1736,6 +1738,16 @@ void TestVideoExportPlan() {
 
 }  // namespace
 
+void TestBackgroundServiceShutdown() {
+    mediapeek::ImageLoader loader(nullptr, WM_APP + 40);
+    Expect(loader.Shutdown(), "image loader bounded shutdown");
+    Expect(!loader.abandoned(), "image loader joined");
+
+    mediapeek::FolderIndex index(nullptr, WM_APP + 41);
+    Expect(index.Shutdown(), "folder index bounded shutdown");
+    Expect(!index.abandoned(), "folder index joined");
+}
+
 int RunAssociationTests();
 
 int main() {
@@ -1779,6 +1791,7 @@ int main() {
     TestWicTransform();
     TestJpegReencodeColors();
     TestFileCommit();
+    TestBackgroundServiceShutdown();
     TestVideoEditStateGeometry();
     TestVideoExportPlan();
     failures += RunAssociationTests();

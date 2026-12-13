@@ -265,6 +265,8 @@ add_executable(MediaPeekTests
     tests/test_main.cpp
     tests/association_tests.cpp
     src/ui/edit_overlay_layout.cpp
+    src/image/image_loader.cpp
+    src/media/folder_index.cpp
 )
 target_include_directories(MediaPeekTests PRIVATE src)
 target_link_libraries(MediaPeekTests PRIVATE
@@ -276,6 +278,7 @@ target_link_libraries(MediaPeekTests PRIVATE
     d2d1
     d3d11
     dxgi
+    shlwapi
 )
 target_compile_options(MediaPeekTests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8 /EHsc)
 target_link_options(MediaPeekTests PRIVATE ${FFMPEG_DELAYLOAD_OPTIONS})

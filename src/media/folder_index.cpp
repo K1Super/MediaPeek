@@ -3,6 +3,7 @@
 #include <shlwapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 #include "platform/path_utils.h"
@@ -10,6 +11,8 @@
 
 namespace mediapeek {
 namespace {
+
+constexpr auto kShutdownJoinTimeout = std::chrono::milliseconds(250);
 
 std::wstring JoinPath(const std::wstring& directory, const wchar_t* name) {
     std::wstring result = directory;
@@ -28,11 +31,33 @@ FolderIndex::FolderIndex(HWND notifyWindow, UINT readyMessage)
 }
 
 FolderIndex::~FolderIndex() {
-    worker_.request_stop();
-    condition_.notify_all();
-    if (worker_.joinable()) {
-        worker_.join();
+    Shutdown();
+}
+
+bool FolderIndex::Shutdown() {
+    if (abandoned_.load()) {
+        return false;
     }
+    notifyWindow_.store(nullptr);
+    condition_.notify_all();
+    worker_.request_stop();
+    if (!worker_.joinable()) {
+        return true;
+    }
+    bool exited = false;
+    {
+        std::unique_lock lock(exitMutex_);
+        exited = exitCondition_.wait_for(lock, kShutdownJoinTimeout,
+                                         [this] { return exited_; });
+    }
+    if (exited) {
+        worker_.join();
+        return true;
+    }
+    // 网络枚举不可取消：为避免窗口线程长时间阻塞，放弃所有权并泄漏对象。
+    abandoned_ = true;
+    worker_.detach();
+    return false;
 }
 
 void FolderIndex::Open(const std::wstring& filePath) {
@@ -49,6 +74,13 @@ void FolderIndex::Open(const std::wstring& filePath) {
 }
 
 void FolderIndex::WorkerLoop(std::stop_token stopToken) {
+    const auto markExited = [this] {
+        {
+            std::lock_guard lock(exitMutex_);
+            exited_ = true;
+        }
+        exitCondition_.notify_all();
+    };
     for (;;) {
         ScanRequest request;
         {
@@ -84,6 +116,9 @@ void FolderIndex::WorkerLoop(std::stop_token stopToken) {
             }
         } else {
             for (;;) {
+                if (stopToken.stop_requested()) {
+                    break;
+                }
                 if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
                     (data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) == 0) {
                     const MediaKind kind = ClassifyMediaExtension(data.cFileName);
@@ -105,6 +140,9 @@ void FolderIndex::WorkerLoop(std::stop_token stopToken) {
             }
             FindClose(handle);
         }
+        if (stopToken.stop_requested()) {
+            break;
+        }
         result->error = std::move(scanError);
 
         std::sort(result->items.begin(), result->items.end(),
@@ -115,11 +153,16 @@ void FolderIndex::WorkerLoop(std::stop_token stopToken) {
         if (request.generation != latestGeneration_) {
             continue;
         }
-        if (PostMessageW(notifyWindow_, readyMessage_, 0,
+        const HWND notifyWindow = notifyWindow_.load();
+        if (notifyWindow == nullptr) {
+            continue;
+        }
+        if (PostMessageW(notifyWindow, readyMessage_, 0,
                          reinterpret_cast<LPARAM>(result.get()))) {
             result.release();
         }
     }
+    markExited();
 }
 
 bool FolderIndex::ApplyScanResult(std::unique_ptr<ScanResult> result) {

@@ -48,6 +48,11 @@ bool FingerprintMatches(const FileFingerprint& expected, const FileFingerprint& 
 bool BackupStillMatches(const std::wstring& backupPath, const FileFingerprint& original,
                         std::wstring& error);
 
+// 判断两个路径是否指向同一文件：先比较规范化路径，再比较卷序列号与文件 ID。
+// 任一侧不存在时返回成功且 same=false；无法读取标识时返回 false 并给出 error。
+bool SameFileIdentity(const std::wstring& left, const std::wstring& right, bool& same,
+                      std::wstring& error);
+
 // 生成同目录临时路径；不创建文件。
 std::wstring MakeSiblingTempPath(const std::wstring& sourcePath, const wchar_t* tag,
                                  const wchar_t* extension);

@@ -192,10 +192,29 @@ bool WriteMessageWithTimeout(HANDLE pipe, const void* data, DWORD size, DWORD ti
     return success && written == size;
 }
 
+void PostOpenRequest(HWND target, std::wstring path) {
+    if (target == nullptr) {
+        return;
+    }
+    if (path.empty()) {
+        PostMessageW(target, WM_APP_OPEN_PATH, 0, 0);
+        return;
+    }
+    auto* payload = new std::wstring(std::move(path));
+    if (!PostMessageW(target, WM_APP_OPEN_PATH, 0, reinterpret_cast<LPARAM>(payload))) {
+        delete payload;
+    }
+}
+
 }  // namespace
 
 SingleInstance::~SingleInstance() {
     stopping_ = true;
+    {
+        std::lock_guard lock(pendingMutex_);
+        notifyWindow_ = nullptr;
+        pendingPaths_.clear();
+    }
     if (stopEvent_ != nullptr) {
         SetEvent(stopEvent_);
     }
@@ -235,17 +254,44 @@ bool SingleInstance::Initialize() {
 }
 
 bool SingleInstance::StartServer(HWND notifyWindow) {
-    if (!primary_ || notifyWindow == nullptr || server_.joinable()) {
+    if (!primary_ || server_.joinable()) {
         return false;
+    }
+    {
+        std::lock_guard lock(pendingMutex_);
+        notifyWindow_ = notifyWindow;
     }
     stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (stopEvent_ == nullptr) {
         return false;
     }
     stopping_ = false;
-    server_ = std::jthread(
-        [this, notifyWindow](std::stop_token stopToken) { ServerLoop(notifyWindow, stopToken); });
+    server_ = std::jthread([this](std::stop_token stopToken) { ServerLoop(stopToken); });
     return true;
+}
+
+void SingleInstance::SetNotifyWindow(HWND notifyWindow) {
+    std::lock_guard lock(pendingMutex_);
+    notifyWindow_ = notifyWindow;
+    if (notifyWindow == nullptr) {
+        // 窗口销毁后不再保留请求，避免迟到投递到已释放的 HWND。
+        pendingPaths_.clear();
+        return;
+    }
+    // 持有锁补投，保证早到请求与随后到达的请求顺序一致。
+    for (std::wstring& path : pendingPaths_) {
+        PostOpenRequest(notifyWindow, std::move(path));
+    }
+    pendingPaths_.clear();
+}
+
+void SingleInstance::DeliverOpenRequest(std::wstring path) {
+    std::lock_guard lock(pendingMutex_);
+    if (notifyWindow_ == nullptr) {
+        pendingPaths_.push_back(std::move(path));
+        return;
+    }
+    PostOpenRequest(notifyWindow_, std::move(path));
 }
 
 std::wstring SingleInstance::PipeName() {
@@ -257,7 +303,9 @@ std::wstring SingleInstance::PipeName() {
 bool SingleInstance::SendOpenRequest(const std::wstring& path) const {
     const std::wstring pipeName = PipeName();
     HANDLE pipe = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 20; ++attempt) {
+    // 主实例的管道服务在窗口重初始化之前启动；这里仍保留约 3 秒退避，
+    // 覆盖服务线程调度、杀软扫描或极慢启动，避免副实例过早放弃。
+    for (int attempt = 0; attempt < 60; ++attempt) {
         pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (pipe != INVALID_HANDLE_VALUE) {
@@ -300,7 +348,7 @@ bool SingleInstance::SendOpenRequest(const std::wstring& path) const {
     return true;
 }
 
-void SingleInstance::ServerLoop(HWND notifyWindow, std::stop_token stopToken) {
+void SingleInstance::ServerLoop(std::stop_token stopToken) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!BuildCurrentUserSecurityDescriptor(descriptor)) {
         return;
@@ -407,15 +455,8 @@ void SingleInstance::ServerLoop(HWND notifyWindow, std::stop_token stopToken) {
             continue;
         }
 
-        if (path.empty()) {
-            PostMessageW(notifyWindow, WM_APP_OPEN_PATH, 0, 0);
-        } else {
-            auto* payload = new std::wstring(std::move(path));
-            if (!PostMessageW(notifyWindow, WM_APP_OPEN_PATH, 0,
-                              reinterpret_cast<LPARAM>(payload))) {
-                delete payload;
-            }
-        }
+        // 窗口可能尚未创建：先在对象内缓存，SetNotifyWindow 后按顺序补投。
+        DeliverOpenRequest(std::move(path));
     }
     LocalFree(descriptor);
 }

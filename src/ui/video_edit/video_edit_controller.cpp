@@ -31,15 +31,6 @@ std::wstring StemOf(const std::wstring& path) {
     return dot == std::wstring::npos ? name : name.substr(0, dot);
 }
 
-std::wstring EnsureMp4Extension(const std::wstring& path) {
-    if (_wcsicmp(GetExtension(path).c_str(), L".mp4") == 0) {
-        return path;
-    }
-    const std::wstring parent = GetParentDirectory(path);
-    const std::wstring name = StemOf(path) + L".mp4";
-    return parent.empty() ? name : parent + L"\\" + name;
-}
-
 // 未导出确认卡片的按钮顺序与结果索引一一对应。
 enum UnsavedDialogChoice {
     kUnsavedSave = 0,
@@ -532,7 +523,12 @@ void VideoEditController::RequestSaveAsExport(std::function<void()> afterExport)
     if (!path) {
         return;
     }
-    const std::wstring target = EnsureMp4Extension(*path);
+    // 必须让保存框的覆盖确认与实际写入目标完全一致；不接受非 .mp4 名称后静默改名。
+    if (_wcsicmp(GetExtension(*path).c_str(), L".mp4") != 0) {
+        SetStatus(L"请使用 .mp4 扩展名保存视频", true);
+        return;
+    }
+    const std::wstring& target = *path;
     if (!DroppedContentSummary().empty()) {
         afterExportAction_ = std::move(afterExport);
         pendingExportTarget_ = target;

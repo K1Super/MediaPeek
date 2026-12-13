@@ -158,8 +158,12 @@ void VideoPresenter::RetireEngine(std::unique_ptr<MpvVideoEngine> engine) {
         return;
     }
     assert(uiThreadId_ == 0 || GetCurrentThreadId() == uiThreadId_);
-    // D3D 渲染上下文必须在 UI 渲染线程释放；后台线程只负责 mpv 核心拆除。
+    // 渲染上下文只能在创建它的渲染所有权线程同步释放；先让核心停止播放，
+    // 再把已摘除上下文的核心交给后台销毁，降低窗口线程等待核心卸载的概率。
+    Stopwatch freeStopwatch;
+    engine->Stop();
     engine->DetachRenderContext();
+    PerfLogEvent("video_render_context_free_ms", freeStopwatch.ElapsedMs());
     EnqueueBackgroundJob(
         std::make_unique<RetireEngineJob>(notifyWindow_, std::move(engine), 0));
 }
@@ -1343,13 +1347,15 @@ bool VideoPresenter::RetireCurrentEngine(ReleaseCallback done) {
             return;
         }
         ++pending;
-        // 渲染上下文必须在窗口线程摘除，后台只做 mpv 核心拆除并回投完成事件。
+        // 渲染上下文只能在窗口线程同步释放；先停止核心，再把剩余对象交后台拆除。
+        // 同步释放是 mpv 的线程亲和性要求，耗时通过 PerfLog 记录以便评估卡顿。
+        Stopwatch freeStopwatch;
+        engine->Stop();
         engine->DetachRenderContext();
+        PerfLogEvent("video_render_context_free_ms", freeStopwatch.ElapsedMs());
         EnqueueBackgroundJob(
             std::make_unique<RetireEngineJob>(notifyWindow_, std::move(engine), token));
     };
-    // 引擎整体移交后台销毁；render context 释放可能等待播放核心卸载，
-    // 不能放在窗口线程上阻塞输入。
     retire(std::move(engine_));
     const std::wstring deletedPath = currentPath_;
     for (size_t index = 0; index < kSlotCount; ++index) {

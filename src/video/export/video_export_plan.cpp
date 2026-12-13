@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "platform/file_commit.h"
 #include "platform/path_utils.h"
 #include "platform/win32_error.h"
 
@@ -30,88 +31,12 @@ private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 };
 
-bool NormalizeFullPath(const std::wstring& path, std::wstring& normalized,
-                       std::wstring& error) {
-    const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
-    if (needed == 0) {
-        error = L"无法解析路径（" + FormatWin32Error(GetLastError()) + L"）";
-        return false;
-    }
-    std::wstring buffer(static_cast<size_t>(needed), L'\0');
-    const DWORD written = GetFullPathNameW(path.c_str(), needed, buffer.data(), nullptr);
-    if (written == 0 || written >= needed) {
-        error = L"无法解析路径（" + FormatWin32Error(GetLastError()) + L"）";
-        return false;
-    }
-    buffer.resize(static_cast<size_t>(written));
-    normalized = std::move(buffer);
-    return true;
-}
-
-struct FileIdentity {
-    uint64_t volumeSerial = 0;
-    uint64_t fileId = 0;
-};
-
-bool QueryFileIdentity(const std::wstring& path, FileIdentity& identity,
-                       std::wstring& error) {
-    ScopedHandle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!file.valid()) {
-        error = L"无法打开文件（" + FormatWin32Error(GetLastError()) + L"）";
-        return false;
-    }
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file.get(), &info)) {
-        error = L"无法读取文件标识（" + FormatWin32Error(GetLastError()) + L"）";
-        return false;
-    }
-    identity.volumeSerial = info.dwVolumeSerialNumber;
-    identity.fileId = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) |
-                      static_cast<uint64_t>(info.nFileIndexLow);
-    return true;
-}
-
 std::wstring FormatMegabytes(uint64_t bytes) {
     const uint64_t megabytes = (bytes + kMiB - 1) / kMiB;
     return std::to_wstring(megabytes);
 }
 
 }  // namespace
-
-bool SameFileIdentity(const std::wstring& left, const std::wstring& right, bool& same,
-                      std::wstring& error) {
-    same = false;
-    if (left.empty() || right.empty()) {
-        error = L"路径为空";
-        return false;
-    }
-    std::wstring normalizedLeft;
-    std::wstring normalizedRight;
-    if (!NormalizeFullPath(left, normalizedLeft, error) ||
-        !NormalizeFullPath(right, normalizedRight, error)) {
-        return false;
-    }
-    if (_wcsicmp(normalizedLeft.c_str(), normalizedRight.c_str()) == 0) {
-        same = true;
-        return true;
-    }
-    // 任一侧不存在时不可能是同一文件；路径本身的有效性由后续流程校验。
-    if (GetFileAttributesW(normalizedLeft.c_str()) == INVALID_FILE_ATTRIBUTES ||
-        GetFileAttributesW(normalizedRight.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        return true;
-    }
-    FileIdentity leftIdentity;
-    FileIdentity rightIdentity;
-    if (!QueryFileIdentity(normalizedLeft, leftIdentity, error) ||
-        !QueryFileIdentity(normalizedRight, rightIdentity, error)) {
-        return false;
-    }
-    same = leftIdentity.volumeSerial == rightIdentity.volumeSerial &&
-           leftIdentity.fileId == rightIdentity.fileId;
-    return true;
-}
 
 bool EnsureOverwriteSupported(const std::wstring& sourcePath, std::wstring& error) {
     if (sourcePath.empty()) {

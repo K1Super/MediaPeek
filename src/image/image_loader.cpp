@@ -2,12 +2,18 @@
 
 #include <objbase.h>
 
+#include <chrono>
 #include <utility>
 
 #include "diagnostics/perf.h"
 #include "image/wic_decoder.h"
 
 namespace mediapeek {
+namespace {
+
+constexpr auto kShutdownJoinTimeout = std::chrono::milliseconds(250);
+
+}  // namespace
 
 ImageLoader::ImageLoader(HWND notifyWindow, UINT readyMessage)
     : notifyWindow_(notifyWindow), readyMessage_(readyMessage) {
@@ -28,20 +34,43 @@ uint64_t ImageLoader::Load(const std::wstring& path) {
     return generation;
 }
 
-void ImageLoader::Shutdown() {
+bool ImageLoader::Shutdown() {
     if (shuttingDown_.exchange(true)) {
-        return;
+        return !abandoned_.load();
     }
-    worker_.request_stop();
+    notifyWindow_.store(nullptr);
     condition_.notify_all();
-    if (worker_.joinable()) {
-        worker_.join();
+    worker_.request_stop();
+    if (!worker_.joinable()) {
+        return true;
     }
+    bool exited = false;
+    {
+        std::unique_lock lock(exitMutex_);
+        exited = exitCondition_.wait_for(lock, kShutdownJoinTimeout,
+                                         [this] { return exited_; });
+    }
+    if (exited) {
+        worker_.join();
+        return true;
+    }
+    // WIC 解码不可取消：为避免窗口线程长时间阻塞，放弃所有权并泄漏对象。
+    abandoned_ = true;
+    worker_.detach();
+    return false;
 }
 
 void ImageLoader::WorkerLoop(std::stop_token stopToken) {
+    const auto markExited = [this] {
+        {
+            std::lock_guard lock(exitMutex_);
+            exited_ = true;
+        }
+        exitCondition_.notify_all();
+    };
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(comResult)) {
+        markExited();
         return;
     }
     for (;;) {
@@ -66,15 +95,23 @@ void ImageLoader::WorkerLoop(std::stop_token stopToken) {
         }
         result->totalMs = stopwatch.ElapsedMs();
 
+        if (stopToken.stop_requested()) {
+            break;
+        }
         if (request.generation != generation_.load()) {
             continue;
         }
-        if (PostMessageW(notifyWindow_, readyMessage_, 0,
+        const HWND notifyWindow = notifyWindow_.load();
+        if (notifyWindow == nullptr) {
+            continue;
+        }
+        if (PostMessageW(notifyWindow, readyMessage_, 0,
                          reinterpret_cast<LPARAM>(result.get()))) {
             result.release();
         }
     }
     CoUninitialize();
+    markExited();
 }
 
 }  // namespace mediapeek

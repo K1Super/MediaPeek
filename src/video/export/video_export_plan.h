@@ -30,10 +30,6 @@ struct VideoExportOutcome {
 
 using VideoExportProgress = std::function<void(int percent)>;
 
-// 判断两个路径是否指向同一文件：先比较规范化路径，再比较卷序列号与文件 ID。
-bool SameFileIdentity(const std::wstring& left, const std::wstring& right, bool& same,
-                      std::wstring& error);
-
 // 覆盖前预检，与 CommitOverwrite 的能力保持一致：本地固定磁盘、NTFS、非只读、
 // 无硬链接、非重解析点。
 bool EnsureOverwriteSupported(const std::wstring& sourcePath, std::wstring& error);

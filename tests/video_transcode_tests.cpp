@@ -498,6 +498,125 @@ bool ReadVideoPacketPts(const std::wstring& path, std::vector<int64_t>& millisec
     return !milliseconds.empty();
 }
 
+bool ReadFirstAudibleAudioMs(const std::wstring& path, int64_t& audibleMilliseconds,
+                             std::wstring& error) {
+    audibleMilliseconds = -1;
+    AVFormatContext* input = nullptr;
+    if (avformat_open_input(&input, ToUtf8(path).c_str(), nullptr, nullptr) < 0 ||
+        input == nullptr) {
+        error = L"cannot open audio output";
+        return false;
+    }
+    if (avformat_find_stream_info(input, nullptr) < 0) {
+        avformat_close_input(&input);
+        error = L"cannot read audio output info";
+        return false;
+    }
+    const int index = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (index < 0) {
+        avformat_close_input(&input);
+        error = L"no output audio stream";
+        return false;
+    }
+    const AVCodec* codec = avcodec_find_decoder(input->streams[index]->codecpar->codec_id);
+    AVCodecContext* decoder = codec != nullptr ? avcodec_alloc_context3(codec) : nullptr;
+    if (decoder == nullptr ||
+        avcodec_parameters_to_context(decoder, input->streams[index]->codecpar) < 0 ||
+        avcodec_open2(decoder, codec, nullptr) < 0) {
+        avcodec_free_context(&decoder);
+        avformat_close_input(&input);
+        error = L"cannot open audio decoder";
+        return false;
+    }
+    AVPacket* packet = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    if (packet == nullptr || frame == nullptr) {
+        av_packet_free(&packet);
+        av_frame_free(&frame);
+        avcodec_free_context(&decoder);
+        avformat_close_input(&input);
+        error = L"cannot allocate audio buffers";
+        return false;
+    }
+    const AVRational timeBase = input->streams[index]->time_base;
+    const auto sampleValue = [](const AVFrame* audio, int channel, int sample) {
+        const int bytes = av_get_bytes_per_sample(static_cast<AVSampleFormat>(audio->format));
+        const bool planar = av_sample_fmt_is_planar(static_cast<AVSampleFormat>(audio->format));
+        const uint8_t* data =
+            planar ? audio->extended_data[channel]
+                   : audio->extended_data[0] +
+                         static_cast<size_t>(sample) * audio->ch_layout.nb_channels * bytes;
+        if (planar) {
+            data += static_cast<size_t>(sample) * bytes;
+        }
+        switch (audio->format) {
+            case AV_SAMPLE_FMT_FLT:
+            case AV_SAMPLE_FMT_FLTP: {
+                float value = 0.0f;
+                std::memcpy(&value, data, sizeof(value));
+                return static_cast<double>(value);
+            }
+            case AV_SAMPLE_FMT_S16:
+            case AV_SAMPLE_FMT_S16P: {
+                int16_t value = 0;
+                std::memcpy(&value, data, sizeof(value));
+                return static_cast<double>(value) / 32768.0;
+            }
+            case AV_SAMPLE_FMT_S32:
+            case AV_SAMPLE_FMT_S32P: {
+                int32_t value = 0;
+                std::memcpy(&value, data, sizeof(value));
+                return static_cast<double>(value) / 2147483648.0;
+            }
+            case AV_SAMPLE_FMT_U8:
+            case AV_SAMPLE_FMT_U8P: {
+                return (static_cast<int>(*data) - 128) / 128.0;
+            }
+            default:
+                return 0.0;
+        }
+    };
+    while (audibleMilliseconds < 0 && av_read_frame(input, packet) >= 0) {
+        if (packet->stream_index == index && avcodec_send_packet(decoder, packet) >= 0) {
+            while (avcodec_receive_frame(decoder, frame) == 0) {
+                const int64_t pts = frame->best_effort_timestamp != AV_NOPTS_VALUE
+                                        ? frame->best_effort_timestamp
+                                        : frame->pts;
+                if (pts != AV_NOPTS_VALUE && frame->sample_rate > 0) {
+                    for (int sample = 0; sample < frame->nb_samples; ++sample) {
+                        bool audible = false;
+                        for (int channel = 0; channel < frame->ch_layout.nb_channels; ++channel) {
+                            if (std::abs(sampleValue(frame, channel, sample)) > 0.01) {
+                                audible = true;
+                                break;
+                            }
+                        }
+                        if (audible) {
+                            const double seconds = pts * av_q2d(timeBase) +
+                                                   static_cast<double>(sample) /
+                                                       frame->sample_rate;
+                            audibleMilliseconds =
+                                static_cast<int64_t>(std::llround(seconds * 1000.0));
+                            break;
+                        }
+                    }
+                }
+                av_frame_unref(frame);
+            }
+        }
+        av_packet_unref(packet);
+    }
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    avcodec_free_context(&decoder);
+    avformat_close_input(&input);
+    if (audibleMilliseconds < 0) {
+        error = L"no audible audio sample";
+        return false;
+    }
+    return true;
+}
+
 bool ReadFirstPacketPts(const std::wstring& path, int64_t& videoMilliseconds,
                         int64_t& audioMilliseconds, std::wstring& error) {
     AVFormatContext* input = nullptr;
@@ -1012,6 +1131,42 @@ int main() {
     Expect(std::abs(leadAudioOutputProbe.duration - 2.0) < 0.12,
            "lead audio output duration");
 
+    // 视频从 0 开始、音轨从 2 秒开始：导出后音频必须保留 1.5 秒静音，
+    // 不能把本应延迟的声音直接放到时间 0。
+    const std::wstring delayedAudioPath = TestPath(L"delayed-audio.mp4");
+    Expect(GenerateFixture(delayedAudioPath, nullptr, false, error, 0, 2000),
+           "delayed audio fixture generated");
+    mediapeek::VideoProbeInfo delayedAudioProbe;
+    Expect(mediapeek::ProbeVideoFile(delayedAudioPath, 44, delayedAudioProbe, error),
+           "delayed audio probe");
+    mediapeek::VideoEditState delayedAudioState;
+    delayedAudioState.hasTrim = true;
+    delayedAudioState.trimIn = 0.5;
+    delayedAudioState.trimOut = 2.5;
+    const std::wstring delayedAudioOutput = TestPath(L"delayed-audio-out.mp4");
+    mediapeek::VideoExportRequest delayedAudioRequest;
+    Expect(mediapeek::BuildVideoExportRequest(delayedAudioPath, delayedAudioOutput,
+                                              delayedAudioProbe, delayedAudioState,
+                                              delayedAudioRequest, error),
+           "delayed audio request");
+    delayedAudioRequest.tempPath = delayedAudioOutput;
+    mediapeek::VideoExportOutcome delayedAudioOutcome;
+    Expect(mediapeek::ExecuteVideoTranscode(delayedAudioRequest, cancelled, [](int) {},
+                                            delayedAudioOutcome),
+           "delayed audio transcode");
+    mediapeek::VideoProbeInfo delayedAudioOutputProbe;
+    Expect(mediapeek::ProbeVideoFile(delayedAudioOutput, 45, delayedAudioOutputProbe, error),
+           "delayed audio output probe");
+    Expect(std::abs(delayedAudioOutputProbe.duration - 2.0) < 0.12,
+           "delayed audio output duration");
+    int64_t firstAudibleMs = -1;
+    Expect(ReadFirstAudibleAudioMs(delayedAudioOutput, firstAudibleMs, error),
+           "delayed audio decode");
+    std::printf("delayed audio first audible: %lld ms\n",
+                static_cast<long long>(firstAudibleMs));
+    Expect(firstAudibleMs >= 1400 && firstAudibleMs <= 1700,
+           "delayed audio kept silent lead-in");
+
     const std::wstring cancelOutput = TestPath(L"cancel.mp4");
     mediapeek::VideoExportRequest cancelRequest = request;
     cancelRequest.tempPath = cancelOutput;
@@ -1051,6 +1206,8 @@ int main() {
     DeleteFileW(offsetOutput.c_str());
     DeleteFileW(leadAudioPath.c_str());
     DeleteFileW(leadAudioOutput.c_str());
+    DeleteFileW(delayedAudioPath.c_str());
+    DeleteFileW(delayedAudioOutput.c_str());
     if (SUCCEEDED(comResult)) {
         CoUninitialize();
     }

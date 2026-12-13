@@ -33,6 +33,10 @@ public:
     FolderIndex& operator=(const FolderIndex&) = delete;
 
     void Open(const std::wstring& filePath);
+    // 有界等待扫描线程退出；超时则置 abandoned 并 detach。
+    // 返回 false 时调用方必须 release 所有权，不能析构本对象。
+    bool Shutdown();
+    bool abandoned() const { return abandoned_.load(); }
     // 返回 true 表示结果属于最新请求并已应用；过期结果会被丢弃。
     bool ApplyScanResult(std::unique_ptr<ScanResult> result);
 
@@ -67,13 +71,17 @@ private:
 
     void WorkerLoop(std::stop_token stopToken);
 
-    HWND notifyWindow_ = nullptr;
+    std::atomic<HWND> notifyWindow_{nullptr};
     UINT readyMessage_ = 0;
     std::jthread worker_;
     std::mutex mutex_;
     std::condition_variable_any condition_;
     std::optional<ScanRequest> pending_;
     std::atomic<uint64_t> latestGeneration_{0};
+    std::mutex exitMutex_;
+    std::condition_variable exitCondition_;
+    bool exited_ = false;
+    std::atomic<bool> abandoned_{false};
 
     MediaList list_;
 };
