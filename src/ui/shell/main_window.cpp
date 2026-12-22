@@ -18,6 +18,8 @@
 #include "ui/image_edit/edit_controller.h"
 #include "presentation/interaction/video_input.h"
 #include "presentation/design/video_layout.h"
+#include "presentation/design/edit_icons.h"
+#include "presentation/design/media_icons.h"
 #include "ui/video/video_presenter.h"
 #include "presentation/design/window_text.h"
 #include "domain/video/playback/presentation_clock.h"
@@ -464,7 +466,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                         py >= layout.volumePopup.top && py < layout.volumePopup.bottom) {
                         return 0;
                     }
-                    volumePopup_ = false;
+                    SetVideoVolumePopup(false);
                     RequestRender();
                     return 0;
                 }
@@ -781,7 +783,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     if (GetCapture() == hwnd_) {
                         ReleaseCapture();
                     }
-                    volumePopup_ = false;
+                    SetVideoVolumePopup(false);
                     speedPopup_ = false;
                     speedHover_ = -1;
                     RequestRender();
@@ -1057,11 +1059,16 @@ bool MainWindow::VideoBarInteractive() const {
 
 void MainWindow::CloseVideoPopups() {
     videoHint_.SetTarget(-1);
-    if (!volumePopup_ && !speedPopup_ && !volumeDragging_ && speedHover_ < 0 &&
-        videoHover_ == VideoBarHit::None && videoPressed_ == VideoBarHit::None) {
+    if (!volumePopup_ && !volumePopupAnimating_ && !speedPopup_ && !volumeDragging_ &&
+        speedHover_ < 0 && videoHover_ == VideoBarHit::None &&
+        videoPressed_ == VideoBarHit::None) {
         return;
     }
     volumePopup_ = false;
+    volumePopupAnimating_ = false;
+    volumePopupAnim_ = 0.0f;
+    volumePopupAnimFrom_ = 0.0f;
+    volumePopupAnimTo_ = 0.0f;
     speedPopup_ = false;
     speedHover_ = -1;
     volumeDragging_ = false;
@@ -1121,7 +1128,7 @@ void MainWindow::StartVideoBarAnimation(float target) {
     videoBarAnimTo_ = target;
     videoBarAnimStartMs_ = GetTickCount64();
     videoBarAnimating_ = true;
-    RequestVideoBarAnimationFrame();
+    RequestAnimationFrame();
 }
 
 void MainWindow::UpdateVideoBarAnimation() {
@@ -1142,11 +1149,75 @@ void MainWindow::UpdateVideoBarAnimation() {
     }
 }
 
-void MainWindow::RequestVideoBarAnimationFrame() {
+void MainWindow::StartVideoRepeatAnimation() {
+    videoRepeatAnimStartMs_ = GetTickCount64();
+    videoRepeatAnim_ = 0.0f;
+    videoRepeatAnimating_ = true;
+    RequestAnimationFrame();
+}
+
+void MainWindow::UpdateVideoRepeatAnimation() {
+    if (!videoRepeatAnimating_) {
+        return;
+    }
+    const ULONGLONG elapsed = GetTickCount64() - videoRepeatAnimStartMs_;
+    if (elapsed >= media_icons::kPlayModeGlyphAnimMs) {
+        videoRepeatAnim_ = 1.0f;
+        videoRepeatAnimating_ = false;
+        return;
+    }
+    videoRepeatAnim_ = static_cast<float>(elapsed) / media_icons::kPlayModeGlyphAnimMs;
+}
+
+void MainWindow::SetVideoVolumePopup(bool open) {
+    if (volumePopup_ == open) {
+        return;
+    }
+    volumePopup_ = open;
+    StartVideoVolumePopupAnimation(open);
+}
+
+void MainWindow::StartVideoVolumePopupAnimation(bool open) {
+    const float target = open ? 1.0f : 0.0f;
+    if (volumePopupAnimating_ && volumePopupAnimTo_ == target) {
+        return;
+    }
+    if (!volumePopupAnimating_ && volumePopupAnim_ == target) {
+        return;
+    }
+    volumePopupAnimFrom_ = volumePopupAnim_;
+    volumePopupAnimTo_ = target;
+    volumePopupAnimStartMs_ = GetTickCount64();
+    volumePopupAnimating_ = true;
+    RequestAnimationFrame();
+}
+
+void MainWindow::UpdateVideoVolumePopupAnimation() {
+    if (!volumePopupAnimating_) {
+        return;
+    }
+    const float duration = volumePopupAnimTo_ > volumePopupAnimFrom_
+                               ? edit_icons::kVolumePopupOpenMs
+                               : edit_icons::kVolumePopupCloseMs;
+    const float t = std::clamp(
+        static_cast<float>(GetTickCount64() - volumePopupAnimStartMs_) / duration, 0.0f, 1.0f);
+    volumePopupAnim_ = volumePopupAnimFrom_ + (volumePopupAnimTo_ - volumePopupAnimFrom_) * t;
+    if (t >= 1.0f) {
+        volumePopupAnim_ = volumePopupAnimTo_;
+        volumePopupAnimating_ = false;
+    }
+}
+
+void MainWindow::RequestAnimationFrame() {
     const bool editTransition =
         (videoEditController_ && videoEditController_->TransitionActive()) ||
         (editController_ && editController_->TransitionActive());
-    if (!videoBarAnimating_ && !editTransition) {
+    const bool audioTransition =
+        audioController_ &&
+        (audioController_->play_mode_animating() || audioController_->volume_popup_animating() ||
+         audioController_->queue_animating());
+    if (!videoBarAnimating_ && !videoRepeatAnimating_ && !volumePopupAnimating_ &&
+        !editTransition && !audioTransition) {
         return;
     }
     if (presentationClock_ && presentationClock_->running()) {
@@ -1269,7 +1340,7 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
     if (hit == VideoBarHit::VolumeSlider) {
         videoHover_ = hit;
         videoPressed_ = hit;
-        volumePopup_ = true;
+        SetVideoVolumePopup(true);
         SetCapture(hwnd_);
         volumeDragging_ = true;
         video->SetVolume(ComputeVideoVolumeRatio(layout, static_cast<float>(y)) * 100.0);
@@ -1286,7 +1357,7 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
     SetCapture(hwnd_);
     switch (hit) {
         case VideoBarHit::Previous:
-            volumePopup_ = false;
+            SetVideoVolumePopup(false);
             speedPopup_ = false;
             speedHover_ = -1;
             if (mediaSession_) {
@@ -1303,7 +1374,7 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
             SeekVideoRelative(video, 5.0);
             break;
         case VideoBarHit::Next:
-            volumePopup_ = false;
+            SetVideoVolumePopup(false);
             speedPopup_ = false;
             speedHover_ = -1;
             if (mediaSession_) {
@@ -1313,11 +1384,11 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
         case VideoBarHit::Volume:
             speedPopup_ = false;
             speedHover_ = -1;
-            volumePopup_ = !volumePopup_;
+            SetVideoVolumePopup(!volumePopup_);
             break;
         case VideoBarHit::Speed:
             // 两个弹层互斥，避免叠放遮挡。
-            volumePopup_ = false;
+            SetVideoVolumePopup(false);
             speedHover_ = -1;
             speedPopup_ = !speedPopup_;
             break;
@@ -1336,6 +1407,7 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
         }
         case VideoBarHit::Repeat:
             video->ToggleRepeat();
+            StartVideoRepeatAnimation();
             break;
         case VideoBarHit::None:
         case VideoBarHit::SeekBar:

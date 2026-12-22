@@ -12,10 +12,11 @@ namespace {
 
 using mediapeek::AudioAutoAdvance;
 using mediapeek::AudioDurationText;
+using mediapeek::AudioPlayMode;
 using mediapeek::AudioQueue;
-using mediapeek::AudioRepeatMode;
 using mediapeek::AudioTrackInfo;
 using mediapeek::GetFileName;
+using mediapeek::NextAudioPlayMode;
 
 int failures = 0;
 
@@ -51,38 +52,36 @@ int RunAudioQueueTests() {
     Check(queue.playback_order().size() == 3 && queue.playback_order()[0] == 0,
           "queue sequential order");
 
+    Check(queue.play_mode() == AudioPlayMode::Loop, "queue default loop mode");
+    Check(NextAudioPlayMode(AudioPlayMode::Loop) == AudioPlayMode::Shuffle &&
+              NextAudioPlayMode(AudioPlayMode::Shuffle) == AudioPlayMode::Single &&
+              NextAudioPlayMode(AudioPlayMode::Single) == AudioPlayMode::Loop,
+          "queue play mode cycle order");
+
     Check(queue.NextManual() && queue.current()->path == L"C:\\Music\\c.mp3",
           "queue next");
-    Check(!queue.NextManual(), "queue next boundary off");
+    Check(queue.NextManual() && queue.current()->path == L"C:\\Music\\a.mp3",
+          "queue loop wraps next");
+    Check(queue.PreviousManual() && queue.current()->path == L"C:\\Music\\c.mp3",
+          "queue loop wraps previous");
     Check(queue.PreviousManual() && queue.current()->path == L"C:\\Music\\b.mp3",
           "queue previous");
-
-    queue.SetRepeatMode(AudioRepeatMode::All);
-    Check(queue.NextManual() && queue.current()->path == L"C:\\Music\\c.mp3",
-          "queue next repeat all");
-    Check(queue.NextManual() && queue.current()->path == L"C:\\Music\\a.mp3",
-          "queue wrap repeat all");
-    Check(queue.PreviousManual() && queue.current()->path == L"C:\\Music\\c.mp3",
-          "queue wrap previous repeat all");
-
-    queue.SetRepeatMode(AudioRepeatMode::One);
-    queue.SetCurrentIndex(1);
-    Check(queue.NextManual() && queue.current()->path == L"C:\\Music\\c.mp3",
-          "queue manual next in repeat one advances");
-
-    queue.SetRepeatMode(AudioRepeatMode::One);
-    Check(queue.OnTrackEnded() == AudioAutoAdvance::RepeatCurrent,
-          "queue auto repeat current");
-    Check(queue.current()->path == L"C:\\Music\\c.mp3",
-          "queue repeat current keeps track");
-
-    queue.SetRepeatMode(AudioRepeatMode::Off);
-    Check(queue.OnTrackEnded() == AudioAutoAdvance::Stop, "queue auto stop at end");
-
-    queue.SetRepeatMode(AudioRepeatMode::All);
+    Check(queue.OnTrackEnded() == AudioAutoAdvance::PlayNext &&
+              queue.current()->path == L"C:\\Music\\c.mp3",
+          "queue loop auto advance");
     const AudioAutoAdvance wrapped = queue.OnTrackEnded();
     Check(wrapped == AudioAutoAdvance::PlayNext, "queue auto wrap");
     Check(queue.current()->path == L"C:\\Music\\a.mp3", "queue auto wrap first");
+
+    queue.SetCurrentIndex(1);
+    queue.SetPlayMode(AudioPlayMode::Single);
+    Check(queue.NextManual() && queue.current()->path == L"C:\\Music\\c.mp3",
+          "queue manual next in single advances");
+    queue.SetCurrentIndex(1);
+    Check(queue.OnTrackEnded() == AudioAutoAdvance::RepeatCurrent,
+          "queue auto repeat current");
+    Check(queue.current()->path == L"C:\\Music\\b.mp3",
+          "queue repeat current keeps track");
 
     // 随机顺序可复现，且当前曲目固定在新顺序首位。
     AudioQueue shuffled;
@@ -94,20 +93,19 @@ int RunAudioQueueTests() {
     }
     shuffled.SetTracks(std::move(many), L"C:\\Music\\t3.mp3");
     shuffled.SetShuffleSeed(1234);
-    shuffled.SetShuffle(true);
+    shuffled.SetPlayMode(AudioPlayMode::Shuffle);
     Check(shuffled.playback_order().size() == 6, "queue shuffle size");
     Check(shuffled.playback_order().front() == shuffled.current_index(),
           "queue shuffle keeps current first");
     const std::vector<size_t> firstOrder = shuffled.playback_order();
-    shuffled.SetShuffle(false);
+    shuffled.SetPlayMode(AudioPlayMode::Loop);
     Check(shuffled.playback_order()[0] == 0 && shuffled.playback_order()[5] == 5,
           "queue shuffle off restores order");
     shuffled.SetShuffleSeed(1234);
-    shuffled.SetShuffle(true);
+    shuffled.SetPlayMode(AudioPlayMode::Shuffle);
     Check(shuffled.playback_order() == firstOrder, "queue shuffle reproducible");
 
-    // 随机 + 列表循环一轮结束重洗，新首曲不同于上一轮末曲。
-    shuffled.SetRepeatMode(AudioRepeatMode::All);
+    // 随机模式一轮结束重洗，新首曲不同于上一轮末曲。
     size_t last = 0;
     for (int index = 0; index < 6; ++index) {
         last = shuffled.current_index();
@@ -185,7 +183,7 @@ int RunAudioQueueTests() {
         }
         shuffledDelete.SetTracks(std::move(deleteShuffleTracks), L"C:\\Music\\s2.mp3");
         shuffledDelete.SetShuffleSeed(99);
-        shuffledDelete.SetShuffle(true);
+        shuffledDelete.SetPlayMode(AudioPlayMode::Shuffle);
         const std::vector<size_t> beforeOrder = shuffledDelete.playback_order();
         const size_t currentPosition = shuffledDelete.current_position();
         const size_t currentIndex = shuffledDelete.current_index();
@@ -220,7 +218,7 @@ int RunAudioQueueTests() {
         }
         rollbackShuffle.SetTracks(std::move(rollbackShuffleTracks), L"C:\\Music\\r1.mp3");
         rollbackShuffle.SetShuffleSeed(7);
-        rollbackShuffle.SetShuffle(true);
+        rollbackShuffle.SetPlayMode(AudioPlayMode::Shuffle);
         const std::vector<size_t> rollbackOrder = rollbackShuffle.playback_order();
         const uint64_t shuffleRollbackToken = rollbackShuffle.MarkCurrentPendingDelete();
         Check(rollbackShuffle.playback_order().size() == rollbackOrder.size() - 1,

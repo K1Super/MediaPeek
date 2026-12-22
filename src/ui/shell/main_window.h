@@ -116,6 +116,10 @@ private:
     float VideoBarSlidePixels() const;
     // 控制栏只有在已展开且实际可见时才允许命中，避免不可见控件仍响应点击。
     bool VideoBarInteractive() const;
+    // 音量弹层可见状态包含展开与收起过渡帧；命中仍以 volumePopup_ 为准。
+    bool VideoVolumePopupVisible() const {
+        return volumePopup_ || volumePopupAnimating_ || volumePopupAnim_ > 0.001f;
+    }
     VideoBarLayout VideoBarLayoutNow(uint32_t clientWidth, uint32_t clientHeight) const;
     // 控制条指针交互统一入口：按下与双击都只执行一次控件动作，
     // 并持有鼠标捕获保证释放事件必达、按压态必清理。
@@ -149,7 +153,12 @@ private:
     void HideVideoBar();
     void StartVideoBarAnimation(float target);
     void UpdateVideoBarAnimation();
-    void RequestVideoBarAnimationFrame();
+    void StartVideoRepeatAnimation();
+    void UpdateVideoRepeatAnimation();
+    void SetVideoVolumePopup(bool open);
+    void StartVideoVolumePopupAnimation(bool open);
+    void UpdateVideoVolumePopupAnimation();
+    void RequestAnimationFrame();
     void ScheduleVideoBarIdle();
     void OnVideoBarIdle();
 
@@ -198,6 +207,10 @@ private:
     std::vector<uint8_t> audioCoverBytes_;
     uint64_t audioCoverBytesSerial_ = 0;
     bool audioProgressTimerRunning_ = false;
+    // 播放模式切换只改变播放顺序，序号提示需静默对齐基线而不弹出。
+    AudioPlayMode lastAudioPlayMode_ = AudioPlayMode::Loop;
+    bool audioPlayModeCounterSeeded_ = false;
+    bool audioPlayModeCounterPending_ = false;
     bool defaultPlayerChecked_ = false;
     bool defaultPlayerOurs_ = false;
     ULONGLONG defaultPlayerLastCheckMs_ = 0;
@@ -239,6 +252,11 @@ private:
     VideoBarHit videoPressed_ = VideoBarHit::None;
     bool volumePopup_ = false;
     bool volumeDragging_ = false;
+    bool volumePopupAnimating_ = false;
+    float volumePopupAnim_ = 0.0f;
+    float volumePopupAnimFrom_ = 0.0f;
+    float volumePopupAnimTo_ = 0.0f;
+    ULONGLONG volumePopupAnimStartMs_ = 0;
     bool speedPopup_ = false;
     int speedHover_ = -1;
     HoverHintGate videoHint_;
@@ -248,6 +266,9 @@ private:
     float videoBarAnimFrom_ = 0.0f;
     float videoBarAnimTo_ = 0.0f;
     ULONGLONG videoBarAnimStartMs_ = 0;
+    bool videoRepeatAnimating_ = false;
+    ULONGLONG videoRepeatAnimStartMs_ = 0;
+    float videoRepeatAnim_ = 1.0f;
     bool contextMenuOpen_ = false;
     D2D1_POINT_2F contextMenuAnchor_{};
     int contextMenuHover_ = -1;

@@ -9,6 +9,7 @@ mediapeek_layer_library(mediapeek_video
         export/video_transcoder.cpp
         export/video_export_plan.cpp
         playback/presentation_clock.cpp
+        playback/video_seek_state.cpp
         playback/video_switch_gate.cpp
     DEPS
         mediapeek_foundation

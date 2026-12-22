@@ -652,7 +652,7 @@ void UiRenderer::DrawVideoControls(const ChromePaintState& state, float scale) {
         D2D1::RectF(layout.seek.left, seekCenterY - trackHeight * 0.5f, layout.seek.right,
                     seekCenterY + trackHeight * 0.5f);
     if (trackRect.right > trackRect.left) {
-        videoBarBrush_->SetColor(D2D1::ColorF(0x000000, 0.14f));
+        videoBarBrush_->SetColor(D2D1::ColorF(0x000000, kGlassTrackAlpha));
         context_->FillRoundedRectangle(
             D2D1::RoundedRect(trackRect, trackHeight * 0.5f, trackHeight * 0.5f),
             videoBarBrush_.Get());
@@ -677,13 +677,22 @@ void UiRenderer::DrawVideoControls(const ChromePaintState& state, float scale) {
     }
 
     chipFill(layout.volume, VideoBarHit::Volume);
+    if (state.volumePopup) {
+        // 弹层可见期间音量键保持玻璃激活底色，建立按钮与弹层的归属关系。
+        videoBarBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassHoverAlpha));
+        context_->FillRoundedRectangle(
+            D2D1::RoundedRect(layout.volume, chipRadius, chipRadius), videoBarBrush_.Get());
+    }
     edit_icons::DrawVolumeGlyph(context_.Get(), layout.volume, scale, ink,
                                 state.muted || state.volume <= 0.5);
     chipFill(layout.repeat, VideoBarHit::Repeat);
-    media_icons::DrawRepeat(
-        context_.Get(), layout.repeat, scale, ink,
-        state.repeat ? media_icons::RepeatMode::All : media_icons::RepeatMode::Off,
-        playGeometry_.Get());
+    // 循环开关沿用音频播放模式色阶：关闭为常态色，开启或悬停/按压提亮为主文字色。
+    const bool repeatEngaged = state.repeat || state.videoHover == VideoBarHit::Repeat ||
+                               state.videoPressed == VideoBarHit::Repeat;
+    media_icons::DrawPlayModeGlyph(
+        context_.Get(), layout.repeat, scale, repeatEngaged ? ink : secondaryBrush_.Get(),
+        state.repeat ? media_icons::PlayModeGlyph::Loop : media_icons::PlayModeGlyph::LoopOff,
+        state.repeatAnim);
     chipFill(layout.speed, VideoBarHit::Speed);
     if (speedFormat_) {
         // 倍速直接以数值呈现；仅默认 1× 使用次要色，非默认状态回归主文字色。
@@ -696,41 +705,21 @@ void UiRenderer::DrawVideoControls(const ChromePaintState& state, float scale) {
     }
 
     if (state.volumePopup) {
-        videoBarBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassSurfaceAlpha));
+        // 与音频音量弹层共用同一绘制实现：白玻璃面、细描边与竖直音量轨。
+        toastSurfaceBrush_->SetColor(D2D1::ColorF(0xFFFFFF, kGlassSurfaceAlpha));
         toastBorderBrush_->SetColor(D2D1::ColorF(0x000000, kGlassBorderAlpha));
-        context_->FillRoundedRectangle(
-            D2D1::RoundedRect(layout.volumePopup, panelRadius, panelRadius),
-            videoBarBrush_.Get());
-        context_->DrawRoundedRectangle(
-            D2D1::RoundedRect(layout.volumePopup, panelRadius, panelRadius),
-            toastBorderBrush_.Get(), 1.0f);
-
-        // 竖直滑块自弹层底部向顶部增长，底端为 0、顶端为 100。
+        videoBarBrush_->SetColor(D2D1::ColorF(0x000000, kGlassTrackAlpha));
         const float volumeRatio =
             static_cast<float>(std::clamp(state.volume / 100.0, 0.0, 1.0));
-        const D2D1_RECT_F volumeTrack = layout.volumeTrack;
-        if (volumeTrack.bottom > volumeTrack.top) {
-            const float trackRadius = (volumeTrack.right - volumeTrack.left) * 0.5f;
-            videoBarBrush_->SetColor(D2D1::ColorF(0x000000, 0.14f));
-            context_->FillRoundedRectangle(
-                D2D1::RoundedRect(volumeTrack, trackRadius, trackRadius),
-                videoBarBrush_.Get());
-            const float fillTop =
-                volumeTrack.bottom - (volumeTrack.bottom - volumeTrack.top) * volumeRatio;
-            if (fillTop < volumeTrack.bottom) {
-                context_->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(volumeTrack.left, fillTop, volumeTrack.right,
-                                    volumeTrack.bottom),
-                        trackRadius, trackRadius),
-                    ink);
-            }
-            context_->FillEllipse(
-                D2D1::Ellipse(
-                    D2D1::Point2F((volumeTrack.left + volumeTrack.right) * 0.5f, fillTop),
-                    4.2f * scale, 4.2f * scale),
-                ink);
-        }
+        const float volumeEmphasis =
+            (state.videoHover == VideoBarHit::VolumeSlider ||
+             state.videoPressed == VideoBarHit::VolumeSlider)
+                ? 1.0f
+                : 0.0f;
+        edit_icons::DrawVolumePopup(context_.Get(), layout.volumePopup, layout.volumeTrack,
+                                    volumeRatio, scale, toastSurfaceBrush_.Get(),
+                                    toastBorderBrush_.Get(), videoBarBrush_.Get(), ink,
+                                    state.volumePopupAnim, volumeEmphasis);
     }
 
     // 倍速胶囊浮于芯片上方，当前倍速与悬停行以文字色区分。

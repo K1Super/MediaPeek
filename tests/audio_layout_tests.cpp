@@ -5,6 +5,7 @@
 
 #include "presentation/design/audio_layout.h"
 #include "presentation/design/ui_theme.h"
+#include "presentation/design/video_layout.h"
 
 namespace {
 
@@ -60,12 +61,11 @@ int RunAudioLayoutTests() {
     Check(HitTestAudioLayout(wide, CenterX(wide.next), CenterY(wide.next), false) ==
               AudioHit::Next,
           "audio layout next hit");
-    Check(HitTestAudioLayout(wide, CenterX(wide.repeat), CenterY(wide.repeat), false) ==
-              AudioHit::Repeat,
-          "audio layout repeat hit");
-    Check(HitTestAudioLayout(wide, CenterX(wide.shuffle), CenterY(wide.shuffle), false) ==
-              AudioHit::Shuffle,
-          "audio layout shuffle hit");
+    Check(HitTestAudioLayout(wide, CenterX(wide.playMode), CenterY(wide.playMode), false) ==
+              AudioHit::PlayMode,
+          "audio layout play mode hit");
+    Check(wide.playMode.left >= wide.next.right && wide.playMode.right <= wide.queue.left,
+          "audio layout play mode before queue");
     Check(HitTestAudioLayout(wide, CenterX(wide.volume), CenterY(wide.volume), false) ==
               AudioHit::Volume,
           "audio layout volume hit");
@@ -253,6 +253,30 @@ int RunAudioLayoutTests() {
                                  popupHit.volumePopup.top + 4.0f, true) ==
                   AudioHit::VolumeSlider,
               "audio volume capsule corner hit");
+    }
+
+    // 音量弹层几何与视频播放条共用同一套尺寸，避免两处样式漂移。
+    {
+        const mediapeek::VideoBarLayout videoBar =
+            mediapeek::ComputeVideoBarLayout(1100.0f, 760.0f, 1.0f, true);
+        const AudioLayout audioPopup = ComputeAudioLayout(
+            1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, true, true, true, true, true);
+        Check(Near(audioPopup.volumePopup.right - audioPopup.volumePopup.left,
+                   videoBar.volumePopup.right - videoBar.volumePopup.left, 0.01f),
+              "audio volume popup width matches video");
+        Check(Near(audioPopup.volumePopup.bottom - audioPopup.volumePopup.top,
+                   videoBar.volumePopup.bottom - videoBar.volumePopup.top, 0.01f),
+              "audio volume popup height matches video");
+        Check(Near(audioPopup.volumeTrack.right - audioPopup.volumeTrack.left,
+                   videoBar.volumeTrack.right - videoBar.volumeTrack.left, 0.01f),
+              "audio volume track width matches video");
+        Check(Near(audioPopup.volumeTrack.left - audioPopup.volumePopup.left,
+                   videoBar.volumeTrack.left - videoBar.volumePopup.left, 0.01f) &&
+                  Near(audioPopup.volumeTrack.top - audioPopup.volumePopup.top,
+                       videoBar.volumeTrack.top - videoBar.volumePopup.top, 0.01f) &&
+                  Near(audioPopup.volumePopup.bottom - audioPopup.volumeTrack.bottom,
+                       videoBar.volumePopup.bottom - videoBar.volumeTrack.bottom, 0.01f),
+              "audio volume track inset matches video");
     }
 
     // 队列按钮与队列面板几何/行命中/滚动夹取。

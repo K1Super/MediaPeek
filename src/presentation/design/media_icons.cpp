@@ -6,10 +6,43 @@
 #include <algorithm>
 #include <utility>
 
-namespace mediapeek::media_icons {
+namespace mediapeek {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+float CubicBezierComponent(float t, float control1, float control2) {
+    const float inverse = 1.0f - t;
+    return 3.0f * inverse * inverse * t * control1 +
+           3.0f * inverse * t * t * control2 + t * t * t;
+}
+
+// 以二分求值三次贝塞尔缓动，输入输出均为 0..1。
+float CubicBezier(float x, float x1, float y1, float x2, float y2) {
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    if (x >= 1.0f) {
+        return 1.0f;
+    }
+    float low = 0.0f;
+    float high = 1.0f;
+    float t = x;
+    for (int iteration = 0; iteration < 14; ++iteration) {
+        t = (low + high) * 0.5f;
+        if (CubicBezierComponent(t, x1, x2) < x) {
+            low = t;
+        } else {
+            high = t;
+        }
+    }
+    return CubicBezierComponent(t, y1, y2);
+}
+
+}  // namespace
+
+namespace media_icons {
+namespace {
 
 float CenterX(const D2D1_RECT_F& rect) { return (rect.left + rect.right) * 0.5f; }
 float CenterY(const D2D1_RECT_F& rect) { return (rect.top + rect.bottom) * 0.5f; }
@@ -63,32 +96,6 @@ void FillRoundedBar(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float 
         CenterY(rect) + (centerY + height * 0.5f) * scale);
     const float radius = std::min(width, height) * 0.5f * scale;
     context->FillRoundedRectangle(D2D1::RoundedRect(bar, radius, radius), brush);
-}
-
-void StrokeLine(ID2D1DeviceContext* context, D2D1_POINT_2F start, D2D1_POINT_2F end,
-                ID2D1Brush* brush, float width) {
-    context->DrawLine(start, end, brush, width);
-    const float radius = width * 0.5f;
-    context->FillEllipse(D2D1::Ellipse(start, radius, radius), brush);
-    context->FillEllipse(D2D1::Ellipse(end, radius, radius), brush);
-}
-
-void DrawArrowHead(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
-                   ID2D1Brush* brush, float x, float y, float direction) {
-    ComPtr<ID2D1Factory> factory;
-    context->GetFactory(&factory);
-    ComPtr<ID2D1PathGeometry> geometry;
-    ComPtr<ID2D1GeometrySink> sink;
-    if (!factory || FAILED(factory->CreatePathGeometry(&geometry)) ||
-        FAILED(geometry->Open(&sink))) {
-        return;
-    }
-    sink->BeginFigure(Point(rect, x, y - 2.2f, scale), D2D1_FIGURE_BEGIN_FILLED);
-    sink->AddLine(Point(rect, x + 3.0f * direction, y, scale));
-    sink->AddLine(Point(rect, x, y + 2.2f, scale));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-    sink->Close();
-    context->FillGeometry(geometry.Get(), brush);
 }
 
 }  // namespace
@@ -168,42 +175,137 @@ void DrawForward(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float sca
                  brush, triangleGeometry);
 }
 
-void DrawRepeat(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
-                ID2D1Brush* brush, RepeatMode mode, ID2D1PathGeometry* triangleGeometry) {
-    const float centerX = CenterX(rect);
-    const float centerY = CenterY(rect);
-    const D2D1_RECT_F loop =
-        D2D1::RectF(centerX - 7.0f * scale, centerY - 5.2f * scale,
-                    centerX + 7.0f * scale, centerY + 5.2f * scale);
-    context->DrawRoundedRectangle(D2D1::RoundedRect(loop, 4.2f * scale, 4.2f * scale), brush,
-                                  1.4f * scale);
-    DrawTriangle(context, centerX + 4.6f * scale, centerY - 5.2f * scale, 5.2f * scale,
-                 6.4f * scale, false, brush, triangleGeometry);
-    DrawTriangle(context, centerX - 4.6f * scale, centerY + 5.2f * scale, 5.2f * scale,
-                 6.4f * scale, true, brush, triangleGeometry);
-    if (mode == RepeatMode::Off) {
-        // 关闭态与视频播放条一致，在循环图形上加斜线区分。
-        context->DrawLine(D2D1::Point2F(centerX - 7.2f * scale, centerY - 7.2f * scale),
-                          D2D1::Point2F(centerX + 7.2f * scale, centerY + 7.2f * scale), brush,
-                          1.5f * scale);
-    } else if (mode == RepeatMode::One) {
-        FillRoundedBar(context, rect, scale, brush, 0.0f, 0.0f, 1.8f, 6.0f);
+void DrawPlayModeGlyph(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
+                       ID2D1Brush* brush, PlayModeGlyph mode, float animationProgress) {
+    if (context == nullptr || brush == nullptr) {
+        return;
     }
-}
-
-void DrawShuffle(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
-                 ID2D1Brush* brush, bool active) {
-    const float width = (active ? 1.8f : 1.1f) * scale;
-    StrokeLine(context, Point(rect, -7.0f, -4.5f, scale), Point(rect, 5.0f, 4.5f, scale),
-               brush, width);
-    StrokeLine(context, Point(rect, -7.0f, 4.5f, scale), Point(rect, 5.0f, -4.5f, scale),
-               brush, width);
-    if (active) {
-        StrokeLine(context, Point(rect, -1.0f, 0.0f, scale), Point(rect, 5.5f, 4.5f, scale),
-                   brush, width);
+    float glyphScale = 1.0f;
+    float rotation = 0.0f;
+    float offsetY = 0.0f;
+    float opacity = 1.0f;
+    const float progress = std::clamp(animationProgress, 0.0f, 1.0f);
+    if (progress < 1.0f) {
+        // 播放模式切换的 420ms 弹跳曲线：0% 收缩微倾 -> 65% 过冲 -> 100% 落位。
+        const auto ease = [](float value) {
+            return CubicBezier(value, 0.16f, 1.0f, 0.3f, 1.0f);
+        };
+        if (progress <= 0.65f) {
+            const float u = ease(progress / 0.65f);
+            glyphScale = 0.84f + (1.10f - 0.84f) * u;
+            rotation = -18.0f + (4.0f - (-18.0f)) * u;
+            offsetY = 3.0f + (-1.0f - 3.0f) * u;
+            opacity = 0.4f + (1.0f - 0.4f) * u;
+        } else {
+            const float u = ease((progress - 0.65f) / 0.35f);
+            glyphScale = 1.10f + (1.0f - 1.10f) * u;
+            rotation = 4.0f + (0.0f - 4.0f) * u;
+            offsetY = -1.0f + (0.0f - (-1.0f)) * u;
+        }
     }
-    DrawArrowHead(context, rect, scale, brush, 6.2f, 4.5f, 1.0f);
-    DrawArrowHead(context, rect, scale, brush, 6.2f, -4.5f, 1.0f);
+    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+    context->GetFactory(&factory);
+    if (!factory) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
+    if (FAILED(factory->CreatePathGeometry(&geometry))) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geometry->Open(&sink))) {
+        return;
+    }
+    const auto begin = [&sink](float x, float y) {
+        sink->BeginFigure(D2D1::Point2F(x, y), D2D1_FIGURE_BEGIN_HOLLOW);
+    };
+    const auto line = [&sink](float x, float y) {
+        sink->AddLine(D2D1::Point2F(x, y));
+    };
+    const auto end = [&sink] { sink->EndFigure(D2D1_FIGURE_END_OPEN); };
+    const auto arc = [&sink](float x, float y) {
+        D2D1_ARC_SEGMENT segment{};
+        segment.point = D2D1::Point2F(x, y);
+        segment.size = D2D1::SizeF(4.0f, 4.0f);
+        segment.rotationAngle = 0.0f;
+        segment.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+        segment.arcSize = D2D1_ARC_SIZE_SMALL;
+        sink->AddArc(segment);
+    };
+    if (mode == PlayModeGlyph::Shuffle) {
+        begin(16.0f, 3.0f);
+        line(21.0f, 3.0f);
+        line(21.0f, 8.0f);
+        end();
+        begin(4.0f, 20.0f);
+        line(21.0f, 3.0f);
+        end();
+        begin(21.0f, 16.0f);
+        line(21.0f, 21.0f);
+        line(16.0f, 21.0f);
+        end();
+        begin(15.0f, 15.0f);
+        line(21.0f, 21.0f);
+        end();
+        begin(4.0f, 4.0f);
+        line(9.0f, 9.0f);
+        end();
+    } else {
+        begin(3.0f, 11.0f);
+        line(3.0f, 9.0f);
+        arc(7.0f, 5.0f);
+        line(21.0f, 5.0f);
+        end();
+        begin(17.0f, 2.0f);
+        line(21.0f, 6.0f);
+        line(17.0f, 10.0f);
+        end();
+        begin(21.0f, 13.0f);
+        line(21.0f, 15.0f);
+        arc(17.0f, 19.0f);
+        line(3.0f, 19.0f);
+        end();
+        begin(7.0f, 22.0f);
+        line(3.0f, 18.0f);
+        line(7.0f, 14.0f);
+        end();
+        if (mode == PlayModeGlyph::Single) {
+            // 数字 1 由竖干与左上斜旗构成并整体居中，对称折角会被读成上箭头。
+            begin(12.5f, 9.4f);
+            line(12.5f, 14.6f);
+            end();
+            begin(10.75f, 10.95f);
+            line(12.5f, 9.4f);
+            end();
+        } else if (mode == PlayModeGlyph::LoopOff) {
+            // 关闭循环：斜线止于循环外框内，避免端点与外框折角粘连。
+            begin(5.4f, 5.4f);
+            line(18.6f, 18.6f);
+            end();
+        }
+    }
+    sink->Close();
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> strokeStyle;
+    if (FAILED(factory->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                        D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
+            nullptr, 0, &strokeStyle)) ||
+        !strokeStyle) {
+        return;
+    }
+    const float unit = 19.0f * scale * glyphScale / 24.0f;
+    const D2D1_MATRIX_3X2_F transform =
+        D2D1::Matrix3x2F::Translation(-12.0f, -12.0f) *
+        D2D1::Matrix3x2F::Scale(unit, unit) *
+        D2D1::Matrix3x2F::Rotation(rotation) *
+        D2D1::Matrix3x2F::Translation(CenterX(rect),
+                                      CenterY(rect) + offsetY * scale);
+    context->SetTransform(transform);
+    const float previousOpacity = brush->GetOpacity();
+    brush->SetOpacity(previousOpacity * opacity);
+    context->DrawGeometry(geometry.Get(), brush, 2.0f, strokeStyle.Get());
+    brush->SetOpacity(previousOpacity);
+    context->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
 void DrawQueue(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
@@ -216,4 +318,5 @@ void DrawQueue(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale
     }
 }
 
-}  // namespace mediapeek::media_icons
+}  // namespace media_icons
+}  // namespace mediapeek

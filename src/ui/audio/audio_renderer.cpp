@@ -68,6 +68,9 @@ void AudioRenderer::Shutdown() {
     primaryHoverBrush_.Reset();
     primaryPressedBrush_.Reset();
     secondaryHoverBrush_.Reset();
+    volumeSurfaceBrush_.Reset();
+    volumeBorderBrush_.Reset();
+    volumeTrackBrush_.Reset();
     dwriteFactory_.Reset();
     context_ = nullptr;
 }
@@ -82,6 +85,10 @@ bool AudioRenderer::CreateDeviceResources() {
                                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>& brush) {
         return SUCCEEDED(context_->CreateSolidColorBrush(D2D1::ColorF(color), &brush));
     };
+    const auto createAlpha = [this](uint32_t color, float alpha,
+                                    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>& brush) {
+        return SUCCEEDED(context_->CreateSolidColorBrush(D2D1::ColorF(color, alpha), &brush));
+    };
     if (!create(kTextColor, textBrush_) || !create(kSecondaryTextColor, secondaryBrush_) ||
         !create(kMutedTextColor, mutedBrush_) || !create(kHairlineColor, hairlineBrush_) ||
         !create(kHoverFillColor, hoverBrush_) || !create(kPressedFillColor, pressedBrush_) ||
@@ -91,7 +98,10 @@ bool AudioRenderer::CreateDeviceResources() {
         !create(kButtonPrimaryColor, primaryButtonBrush_) ||
         !create(kButtonPrimaryHoverColor, primaryHoverBrush_) ||
         !create(kButtonPrimaryPressedColor, primaryPressedBrush_) ||
-        !create(kButtonSecondaryHoverColor, secondaryHoverBrush_)) {
+        !create(kButtonSecondaryHoverColor, secondaryHoverBrush_) ||
+        !createAlpha(0xFFFFFF, kGlassSurfaceAlpha, volumeSurfaceBrush_) ||
+        !createAlpha(0x000000, kGlassBorderAlpha, volumeBorderBrush_) ||
+        !createAlpha(0x000000, kGlassTrackAlpha, volumeTrackBrush_)) {
         return false;
     }
     return true;
@@ -175,7 +185,8 @@ bool AudioRenderer::Ready() const {
            hairlineBrush_ && hoverBrush_ && pressedBrush_ && surfaceBrush_ && borderBrush_ &&
            progressBrush_ && trackBrush_ && dangerBrush_ && iconBrush_ &&
            primaryButtonBrush_ && primaryHoverBrush_ && primaryPressedBrush_ &&
-           secondaryHoverBrush_ && titleFormat_ && titleNarrowFormat_ && artistFormat_ &&
+           secondaryHoverBrush_ && volumeSurfaceBrush_ && volumeBorderBrush_ &&
+           volumeTrackBrush_ && titleFormat_ && titleNarrowFormat_ && artistFormat_ &&
            smallFormat_ && tinyFormat_ && timeStartFormat_ && timeEndFormat_ &&
            emptyTitleFormat_ && emptySubtitleFormat_ && buttonFormat_ && hintFormat_ &&
            queueTitleFormat_ && queueTitleBoldFormat_;
@@ -210,7 +221,7 @@ bool AudioRenderer::Draw(const AudioRenderState& state) {
     if (state.showDefaultPlayerPrompt) {
         DrawDefaultPlayerPrompt(state, scale);
     }
-    if (state.queuePanelOpen) {
+    if (state.queuePanelAnim > 0.001f) {
         DrawQueuePanel(state, scale);
     }
     DrawHoverHint(state, scale);
@@ -388,8 +399,7 @@ void AudioRenderer::DrawControls(const AudioRenderState& state, float scale) {
     const bool enabled = !deleting && layout.hasTrack;
     const bool previousEnabled = enabled && state.canPrevious;
     const bool nextEnabled = enabled && state.canNext;
-    const bool repeatEnabled = enabled && !errorState;
-    const bool shuffleEnabled = enabled && !errorState;
+    const bool playModeEnabled = enabled && !errorState;
     const bool volumeEnabled = enabled;
 
     iconBrush_->SetColor(D2D1::ColorF(previousEnabled ? kTextColor : kDisabledTextColor));
@@ -408,18 +418,23 @@ void AudioRenderer::DrawControls(const AudioRenderState& state, float scale) {
     FillControl(layout.next, scale, AudioHit::Next, state, nextEnabled);
     media_icons::DrawNext(context_, layout.next, scale, iconBrush_.Get());
 
-    iconBrush_->SetColor(D2D1::ColorF(repeatEnabled ? kTextColor : kDisabledTextColor));
-    FillControl(layout.repeat, scale, AudioHit::Repeat, state, repeatEnabled);
-    const media_icons::RepeatMode repeatMode =
-        state.repeat == AudioRepeatMode::All   ? media_icons::RepeatMode::All
-        : state.repeat == AudioRepeatMode::One ? media_icons::RepeatMode::One
-                                               : media_icons::RepeatMode::Off;
-    media_icons::DrawRepeat(context_, layout.repeat, scale, iconBrush_.Get(), repeatMode);
-
-    iconBrush_->SetColor(D2D1::ColorF(shuffleEnabled ? kTextColor : kDisabledTextColor));
-    FillControl(layout.shuffle, scale, AudioHit::Shuffle, state, shuffleEnabled);
-    media_icons::DrawShuffle(context_, layout.shuffle, scale, iconBrush_.Get(),
-                             state.shuffle);
+    // 播放模式单按钮三态循环：顺序循环为常态色阶，随机与单曲循环提亮为主文字色。
+    const bool playModeEngaged =
+        state.playMode != AudioPlayMode::Loop || state.hover == AudioHit::PlayMode ||
+        state.pressed == AudioHit::PlayMode;
+    const uint32_t playModeColor =
+        !playModeEnabled ? kDisabledTextColor
+                         : (playModeEngaged ? kTextColor : kSecondaryTextColor);
+    iconBrush_->SetColor(D2D1::ColorF(playModeColor));
+    FillControl(layout.playMode, scale, AudioHit::PlayMode, state, playModeEnabled);
+    const media_icons::PlayModeGlyph playModeGlyph =
+        state.playMode == AudioPlayMode::Shuffle
+            ? media_icons::PlayModeGlyph::Shuffle
+            : (state.playMode == AudioPlayMode::Single
+                   ? media_icons::PlayModeGlyph::Single
+                   : media_icons::PlayModeGlyph::Loop);
+    media_icons::DrawPlayModeGlyph(context_, layout.playMode, scale, iconBrush_.Get(),
+                                   playModeGlyph, state.playModeAnim);
 
     const bool queueEnabled = enabled && state.state != AudioPlaybackState::OutputUnavailable;
     if (queueEnabled && state.queuePanelOpen) {
@@ -430,6 +445,10 @@ void AudioRenderer::DrawControls(const AudioRenderState& state, float scale) {
     media_icons::DrawQueue(context_, layout.queue, scale, iconBrush_.Get());
 
     iconBrush_->SetColor(D2D1::ColorF(volumeEnabled ? kTextColor : kDisabledTextColor));
+    if (volumeEnabled && state.volumePopup) {
+        // 弹层展开期间音量键保持激活底色，建立按钮与弹层的归属关系。
+        edit_icons::DrawHoverFill(context_, layout.volume, scale, hoverBrush_.Get(), true);
+    }
     FillControl(layout.volume, scale, AudioHit::Volume, state, volumeEnabled);
     edit_icons::DrawVolumeGlyph(context_, layout.volume, scale, iconBrush_.Get(),
                                 state.muted || state.volume <= 0.5);
@@ -440,27 +459,16 @@ void AudioRenderer::DrawVolumePopup(const AudioRenderState& state, float scale) 
     if (layout.volumePopup.right <= layout.volumePopup.left) {
         return;
     }
-    edit_icons::DrawSurface(context_, layout.volumePopup, scale, surfaceBrush_.Get(),
-                            borderBrush_.Get());
     const float ratio = std::clamp(static_cast<float>(state.volume / 100.0), 0.0f, 1.0f);
-    const D2D1_RECT_F track = layout.volumeTrack;
-    const float capsuleWidth = track.right - track.left;
-    const float capsuleRadius = capsuleWidth * 0.5f;
-    context_->FillRoundedRectangle(
-        D2D1::RoundedRect(track, capsuleRadius, capsuleRadius), trackBrush_.Get());
-    const float filledTop = track.bottom - (track.bottom - track.top) * ratio;
-    if (filledTop < track.bottom) {
-        context_->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(track.left, filledTop, track.right, track.bottom),
-                              capsuleRadius, capsuleRadius),
-            progressBrush_.Get());
-    }
-    // 滑块圆点沿用视频音量弹层的圆形样式。
-    const float knobRadius = 4.2f * scale;
-    const float centerX = (track.left + track.right) * 0.5f;
-    context_->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(centerX, filledTop), knobRadius, knobRadius),
-        progressBrush_.Get());
+    const float emphasis =
+        (state.hover == AudioHit::VolumeSlider || state.pressed == AudioHit::VolumeSlider)
+            ? 1.0f
+            : 0.0f;
+    // 与视频播放条音量弹层共用同一绘制实现，保证两处样式与动效一致。
+    edit_icons::DrawVolumePopup(context_, layout.volumePopup, layout.volumeTrack, ratio, scale,
+                                volumeSurfaceBrush_.Get(), volumeBorderBrush_.Get(),
+                                volumeTrackBrush_.Get(), progressBrush_.Get(),
+                                state.volumePopupAnim, emphasis);
 }
 
 void AudioRenderer::DrawErrorState(const AudioRenderState& state, float scale) {
@@ -533,96 +541,128 @@ void AudioRenderer::DrawQueuePanel(const AudioRenderState& state, float scale) {
         queueTitleBoldFormat_ == nullptr || smallFormat_ == nullptr) {
         return;
     }
+    const float progress = std::clamp(state.queuePanelAnim, 0.0f, 1.0f);
+    if (progress <= 0.001f) {
+        return;
+    }
     const AudioQueuePanelLayout panel =
         ComputeAudioQueuePanelLayout(state.width, state.height, state.dpiScale);
     if (!panel.visible) {
         return;
     }
-    edit_icons::DrawSurface(context_, panel.panel, scale, surfaceBrush_.Get(),
+    // 自右侧滑入并同步淡入；收起沿同一曲线反向滑出淡出，命中区域由 Controller 按同一偏移换算。
+    const float eased = EaseAudioQueueMotion(progress);
+    const float offsetX = (1.0f - eased) * kAudioQueuePanelSlideDip * scale;
+    const D2D1_RECT_F panelRect =
+        D2D1::RectF(panel.panel.left + offsetX, panel.panel.top, panel.panel.right + offsetX,
+                    panel.panel.bottom);
+    const D2D1_RECT_F listRect =
+        D2D1::RectF(panel.list.left + offsetX, panel.list.top, panel.list.right + offsetX,
+                    panel.list.bottom);
+    const bool transitioning = progress < 0.999f;
+    ID2D1Brush* brushes[] = {surfaceBrush_.Get(),   borderBrush_.Get(),
+                             textBrush_.Get(),      mutedBrush_.Get(),
+                             hoverBrush_.Get(),     pressedBrush_.Get()};
+    float previousOpacities[6] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    if (transitioning) {
+        for (int index = 0; index < 6; ++index) {
+            previousOpacities[index] = brushes[index]->GetOpacity();
+            brushes[index]->SetOpacity(previousOpacities[index] * eased);
+        }
+    }
+    edit_icons::DrawSurface(context_, panelRect, scale, surfaceBrush_.Get(),
                             borderBrush_.Get());
     const std::vector<size_t>& order = state.queue->playback_order();
     const size_t rowCount = order.size();
-    if (rowCount == 0 || panel.rowHeight <= 0.0f) {
-        return;
-    }
-    const float scrollPixels = std::max(0.0f, state.queueScrollPx);
-    context_->PushAxisAlignedClip(panel.list, D2D1_ANTIALIAS_MODE_ALIASED);
-    const size_t firstRow = static_cast<size_t>(scrollPixels / panel.rowHeight);
-    for (size_t row = firstRow; row < rowCount; ++row) {
-        const float rowTop =
-            panel.list.top - scrollPixels + static_cast<float>(row) * panel.rowHeight;
-        const float rowBottom = rowTop + panel.rowHeight;
-        if (rowBottom <= panel.list.top) {
-            continue;
-        }
-        if (rowTop >= panel.list.bottom) {
-            break;
-        }
-        const D2D1_RECT_F rowRect =
-            D2D1::RectF(panel.list.left, rowTop, panel.list.right, rowBottom);
-        const bool selected = row == state.queueSelected;
-        const bool hovered = static_cast<int>(row) == state.queueHoverRow;
-        if (selected || hovered) {
-            const D2D1_RECT_F fillRect =
-                D2D1::RectF(rowRect.left + 4.0f * scale, rowRect.top + 2.0f * scale,
-                            rowRect.right - 4.0f * scale, rowRect.bottom - 2.0f * scale);
-            edit_icons::DrawHoverFill(context_, fillRect, scale, hoverBrush_.Get(), true);
-        }
-        const AudioTrackInfo* track = state.queue->track_at(order[row]);
-        if (track == nullptr) {
-            continue;
-        }
-        const bool current = order[row] == state.queue->current_index();
-        const float indexLeft = panel.list.left + 14.0f * scale;
-        const float indexWidth = 22.0f * scale;
-        const float durationWidth = 48.0f * scale;
-        const float contentRight = panel.list.right - 12.0f * scale;
-        const float durationLeft = contentRight - durationWidth;
-        const float remaining =
-            std::max(0.0f, durationLeft - (indexLeft + indexWidth + 8.0f * scale));
-        const float artistWidth = std::min(96.0f * scale, remaining * 0.35f);
-        const float artistLeft = durationLeft - 6.0f * scale - artistWidth;
-        const float titleLeft = indexLeft + indexWidth + 8.0f * scale;
-        const float titleRight = std::max(titleLeft, artistLeft - 6.0f * scale);
-        const float textTop = rowTop + 11.0f * scale;
-        const float textBottom = rowBottom - 4.0f * scale;
-        const D2D1_RECT_F indexRect =
-            D2D1::RectF(indexLeft, textTop, indexLeft + indexWidth, textBottom);
-        const D2D1_RECT_F titleRect =
-            D2D1::RectF(titleLeft, textTop, titleRight, textBottom);
-        const D2D1_RECT_F artistRect =
-            D2D1::RectF(artistLeft, textTop, artistLeft + artistWidth, textBottom);
-        const D2D1_RECT_F durationRect =
-            D2D1::RectF(durationLeft, textTop, durationLeft + durationWidth, textBottom);
+    if (rowCount > 0 && panel.rowHeight > 0.0f) {
+        const float scrollPixels = std::max(0.0f, state.queueScrollPx);
+        context_->PushAxisAlignedClip(listRect, D2D1_ANTIALIAS_MODE_ALIASED);
+        const size_t firstRow = static_cast<size_t>(scrollPixels / panel.rowHeight);
+        for (size_t row = firstRow; row < rowCount; ++row) {
+            const float rowTop =
+                listRect.top - scrollPixels + static_cast<float>(row) * panel.rowHeight;
+            const float rowBottom = rowTop + panel.rowHeight;
+            if (rowBottom <= listRect.top) {
+                continue;
+            }
+            if (rowTop >= listRect.bottom) {
+                break;
+            }
+            const D2D1_RECT_F rowRect =
+                D2D1::RectF(listRect.left, rowTop, listRect.right, rowBottom);
+            const bool selected = row == state.queueSelected;
+            const bool hovered = static_cast<int>(row) == state.queueHoverRow;
+            const bool pressed = static_cast<int>(row) == state.queuePressedRow;
+            if (selected || hovered || pressed) {
+                const D2D1_RECT_F fillRect =
+                    D2D1::RectF(rowRect.left + 4.0f * scale, rowRect.top + 2.0f * scale,
+                                rowRect.right - 4.0f * scale, rowRect.bottom - 2.0f * scale);
+                edit_icons::DrawHoverFill(context_, fillRect, scale,
+                                          pressed ? pressedBrush_.Get() : hoverBrush_.Get(),
+                                          true);
+            }
+            const AudioTrackInfo* track = state.queue->track_at(order[row]);
+            if (track == nullptr) {
+                continue;
+            }
+            const bool current = order[row] == state.queue->current_index();
+            const float indexLeft = listRect.left + 14.0f * scale;
+            const float indexWidth = 22.0f * scale;
+            const float durationWidth = 48.0f * scale;
+            const float contentRight = listRect.right - 12.0f * scale;
+            const float durationLeft = contentRight - durationWidth;
+            const float remaining =
+                std::max(0.0f, durationLeft - (indexLeft + indexWidth + 8.0f * scale));
+            const float artistWidth = std::min(96.0f * scale, remaining * 0.35f);
+            const float artistLeft = durationLeft - 6.0f * scale - artistWidth;
+            const float titleLeft = indexLeft + indexWidth + 8.0f * scale;
+            const float titleRight = std::max(titleLeft, artistLeft - 6.0f * scale);
+            const float textTop = rowTop + 11.0f * scale;
+            const float textBottom = rowBottom - 4.0f * scale;
+            const D2D1_RECT_F indexRect =
+                D2D1::RectF(indexLeft, textTop, indexLeft + indexWidth, textBottom);
+            const D2D1_RECT_F titleRect =
+                D2D1::RectF(titleLeft, textTop, titleRight, textBottom);
+            const D2D1_RECT_F artistRect =
+                D2D1::RectF(artistLeft, textTop, artistLeft + artistWidth, textBottom);
+            const D2D1_RECT_F durationRect =
+                D2D1::RectF(durationLeft, textTop, durationLeft + durationWidth, textBottom);
 
-        smallFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        const std::wstring indexText = std::to_wstring(row + 1);
-        context_->DrawText(indexText.c_str(), static_cast<UINT32>(indexText.size()),
-                           smallFormat_.Get(), indexRect,
-                           current ? textBrush_.Get() : mutedBrush_.Get(),
-                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-        const std::wstring titleText = AudioDisplayTitle(*track);
-        IDWriteTextFormat* titleFormat =
-            current ? queueTitleBoldFormat_.Get() : queueTitleFormat_.Get();
-        context_->DrawText(titleText.c_str(), static_cast<UINT32>(titleText.size()),
-                           titleFormat, titleRect, textBrush_.Get(),
-                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-        if (artistWidth > 1.0f && !track->tags.artist.empty()) {
+            smallFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            const std::wstring indexText = std::to_wstring(row + 1);
+            context_->DrawText(indexText.c_str(), static_cast<UINT32>(indexText.size()),
+                               smallFormat_.Get(), indexRect,
+                               current ? textBrush_.Get() : mutedBrush_.Get(),
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            const std::wstring titleText = AudioDisplayTitle(*track);
+            IDWriteTextFormat* titleFormat =
+                current ? queueTitleBoldFormat_.Get() : queueTitleFormat_.Get();
+            context_->DrawText(titleText.c_str(), static_cast<UINT32>(titleText.size()),
+                               titleFormat, titleRect, textBrush_.Get(),
+                               D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            if (artistWidth > 1.0f && !track->tags.artist.empty()) {
+                smallFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                context_->DrawText(track->tags.artist.c_str(),
+                                   static_cast<UINT32>(track->tags.artist.size()),
+                                   smallFormat_.Get(), artistRect, mutedBrush_.Get(),
+                                   D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            }
             smallFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            context_->DrawText(track->tags.artist.c_str(),
-                               static_cast<UINT32>(track->tags.artist.size()),
-                               smallFormat_.Get(), artistRect, mutedBrush_.Get(),
+            const std::wstring durationText =
+                track->durationSeconds > 0.0 ? AudioDurationText(track->durationSeconds)
+                                             : L"--:--";
+            context_->DrawText(durationText.c_str(),
+                               static_cast<UINT32>(durationText.size()),
+                               smallFormat_.Get(), durationRect, mutedBrush_.Get(),
                                D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
-        smallFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-        const std::wstring durationText =
-            track->durationSeconds > 0.0 ? AudioDurationText(track->durationSeconds)
-                                         : L"--:--";
-        context_->DrawText(durationText.c_str(), static_cast<UINT32>(durationText.size()),
-                           smallFormat_.Get(), durationRect, mutedBrush_.Get(),
-                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        context_->PopAxisAlignedClip();
     }
-    context_->PopAxisAlignedClip();
+    if (transitioning) {
+        for (int index = 0; index < 6; ++index) {
+            brushes[index]->SetOpacity(previousOpacities[index]);
+        }
+    }
 }
 
 void AudioRenderer::DrawHoverHint(const AudioRenderState& state, float scale) {
@@ -645,13 +685,9 @@ void AudioRenderer::DrawHoverHint(const AudioRenderState& state, float scale) {
             anchor = &state.layout.next;
             label = L"下一首";
             break;
-        case AudioHit::Repeat:
-            anchor = &state.layout.repeat;
-            label = L"循环播放";
-            break;
-        case AudioHit::Shuffle:
-            anchor = &state.layout.shuffle;
-            label = L"随机播放";
+        case AudioHit::PlayMode:
+            anchor = &state.layout.playMode;
+            label = AudioPlayModeLabel(state.playMode);
             break;
         case AudioHit::Queue:
             anchor = &state.layout.queue;

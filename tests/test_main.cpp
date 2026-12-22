@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,6 +38,7 @@
 #include "domain/video/export/video_export_plan.h"
 #include "domain/video/playback/playback_render_gate.h"
 #include "domain/video/playback/video_command_timeout.h"
+#include "domain/video/playback/video_seek_state.h"
 #include "domain/video/playback/video_switch_gate.h"
 
 namespace {
@@ -676,6 +678,52 @@ void TestVideoSwitchGate() {
     renderGate.SetIntentPaused(true);
     renderGate.Reset();
     Expect(!renderGate.intent_paused(), "render gate reset");
+}
+
+void TestVideoSeekState() {
+    using mediapeek::kVideoSeekCommandFlags;
+    using mediapeek::ResolveRelativeSeekTarget;
+    using mediapeek::VideoSeekState;
+    Expect(std::string(kVideoSeekCommandFlags) == "absolute+exact",
+           "video seek flags are exact absolute");
+    Expect(std::abs(ResolveRelativeSeekTarget(10.0, 60.0, 5.0) - 15.0) < 1e-6,
+           "relative seek forward target");
+    Expect(std::abs(ResolveRelativeSeekTarget(2.0, 60.0, -5.0) - 0.0) < 1e-6,
+           "relative seek clamps at start");
+    Expect(std::abs(ResolveRelativeSeekTarget(58.0, 60.0, 5.0) - 60.0) < 1e-6,
+           "relative seek clamps at end");
+    Expect(std::abs(ResolveRelativeSeekTarget(10.0, 0.0, 5.0) - 15.0) < 1e-6,
+           "relative seek without known duration");
+    const double nanDelta =
+        ResolveRelativeSeekTarget(10.0, 60.0, std::numeric_limits<double>::quiet_NaN());
+    Expect(std::abs(nanDelta - 10.0) < 1e-6, "relative seek ignores non-finite delta");
+
+    VideoSeekState state;
+    state.Begin(15.0);
+    Expect(state.pending(), "seek pending after begin");
+    Expect(std::abs(state.EffectivePosition(10.0) - 15.0) < 1e-6,
+           "pending target overrides stale engine position");
+    Expect(!state.ObserveEnginePosition(10.0),
+           "stale engine position does not settle pending seek");
+    Expect(state.pending(), "pending seek survives stale engine position");
+    const double accumulated =
+        ResolveRelativeSeekTarget(state.EffectivePosition(10.0), 60.0, 5.0);
+    Expect(std::abs(accumulated - 20.0) < 1e-6,
+           "rapid seek accumulates from optimistic target");
+    state.Begin(accumulated);
+    Expect(state.ObserveEnginePosition(19.8), "engine position settles pending seek");
+    Expect(!state.pending(), "seek settled after convergence");
+    Expect(std::abs(state.EffectivePosition(19.8) - 19.8) < 1e-6,
+           "effective position follows settled engine position");
+    state.Begin(40.0);
+    state.Cancel();
+    Expect(!state.pending(), "seek cancel clears pending state");
+    Expect(std::abs(state.EffectivePosition(19.8) - 19.8) < 1e-6,
+           "seek cancel restores confirmed position");
+    state.Begin(std::numeric_limits<double>::quiet_NaN());
+    Expect(std::abs(state.target()) < 1e-6, "non-finite seek target is sanitized");
+    Expect(!state.ObserveEnginePosition(std::numeric_limits<double>::quiet_NaN()),
+           "non-finite engine position never settles pending seek");
 }
 
 void TestVideoBarHitTest() {
@@ -1818,6 +1866,7 @@ int main() {
     TestMediaListPendingAcrossRescan();
     TestVideoSeekRatio();
     TestVideoSwitchGate();
+    TestVideoSeekState();
     TestVideoBarHitTest();
     TestNavigationCoalescer();
     TestMediaContextMenu();

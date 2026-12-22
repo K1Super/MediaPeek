@@ -43,8 +43,16 @@ constexpr float kGlassHoverAlpha = 0.75f;
 constexpr float kGlassStrongAlpha = 0.92f;
 constexpr float kGlassBorderAlpha = 0.08f;
 constexpr float kGlassBorderStrongAlpha = 0.20f;
+constexpr float kGlassTrackAlpha = 0.14f;
 constexpr float kGlassPanelRadiusDip = 12.0f;
 constexpr float kGlassChipRadiusDip = 8.0f;
+// 音量弹层：音频与视频共用同一胶囊尺寸、竖直轨宽度与滑块半径。
+constexpr float kVolumePopupWidthDip = 44.0f;
+constexpr float kVolumePopupHeightDip = 120.0f;
+constexpr float kVolumePopupGapDip = 8.0f;
+constexpr float kVolumePopupInsetDip = 14.0f;
+constexpr float kVolumeTrackWidthDip = 3.2f;
+constexpr float kVolumeKnobRadiusDip = 4.2f;
 
 // 右侧竖向导航栏布局常量：照片编辑与视频编辑共用同一几何骨架。
 constexpr float kDockWidthDip = 48.0f;

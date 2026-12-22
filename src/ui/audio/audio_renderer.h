@@ -29,8 +29,8 @@ struct AudioRenderState {
     float progress = 0.0f;
     double volume = 100.0;
     bool muted = false;
-    bool shuffle = false;
-    AudioRepeatMode repeat = AudioRepeatMode::Off;
+    AudioPlayMode playMode = AudioPlayMode::Loop;
+    float playModeAnim = 1.0f;
     AudioPlaybackState state = AudioPlaybackState::Empty;
     bool hasCover = false;
     ID2D1Bitmap1* cover = nullptr;
@@ -41,15 +41,18 @@ struct AudioRenderState {
     bool canNext = true;
     bool canPrevious = true;
     bool volumePopup = false;
+    float volumePopupAnim = 1.0f;
     bool volumeDragging = false;
     bool hintVisible = false;
     int hintTarget = -1;
     bool showDefaultPlayerPrompt = false;
     bool queuePanelOpen = false;
+    float queuePanelAnim = 0.0f;
     const AudioQueue* queue = nullptr;
     size_t queueSelected = 0;
     float queueScrollPx = 0.0f;
     int queueHoverRow = -1;
+    int queuePressedRow = -1;
 };
 
 // 音频界面 D2D 绘制：纯白画布、灰阶文字、无阴影/渐变，全部控件使用原创单色路径。
@@ -100,6 +103,9 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primaryHoverBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primaryPressedBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secondaryHoverBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> volumeSurfaceBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> volumeBorderBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> volumeTrackBrush_;
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleNarrowFormat_;

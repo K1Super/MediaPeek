@@ -16,6 +16,9 @@ namespace mediapeek {
 
 namespace {
 
+// 未决定位超时上限：超过后放弃乐观目标并回滚到引擎回读位置。
+constexpr double kVideoSeekSettleTimeoutMs = 2000.0;
+
 // 纯拆除任务：引擎的渲染上下文已在 UI 线程摘除，这里只做 mpv 核心销毁。
 class RetireEngineJob final : public VideoEngineBackgroundJob {
 public:
@@ -221,6 +224,7 @@ bool VideoPresenter::Open(const std::wstring& path, VideoRequestId requestId) {
     pendingPauseIntentValid_ = false;
     forceFrameAfterSeek_ = false;
     seekFramePending_ = false;
+    seekState_.Cancel();
     faulted_ = false;
 
     // 切换视频时保留上一帧作为占位，等新视频首帧就绪后再交换，避免白屏或黑屏闪烁。
@@ -571,8 +575,7 @@ void VideoPresenter::OnStandbyFrameMessage(size_t index) {
             return;
         }
     }
-    slot.engine->RenderFrame(slot.bitmap->texture.Get(), !slot.frameRendered);
-    if (slot.engine->HasRenderedFrame()) {
+    if (slot.engine->RenderFrame(slot.bitmap->texture.Get(), !slot.frameRendered)) {
         slot.frameRendered = true;
         slot.ready = true;
         slot.loading = false;
@@ -699,6 +702,7 @@ bool VideoPresenter::PromoteSlot(size_t index, const std::wstring& path,
     pendingPauseIntentValid_ = false;
     forceFrameAfterSeek_ = false;
     seekFramePending_ = false;
+    seekState_.Cancel();
     engine_->RetagRequest(requestId);
     RefreshSourceDisplaySizeFromEngine();
     ApplyPlaybackPreferences();
@@ -733,6 +737,7 @@ void VideoPresenter::Stop() {
     pendingPauseIntentValid_ = false;
     forceFrameAfterSeek_ = false;
     seekFramePending_ = false;
+    seekState_.Cancel();
     sourceDisplayWidth_ = 0;
     sourceDisplayHeight_ = 0;
     currentPath_.clear();
@@ -768,6 +773,9 @@ void VideoPresenter::ResetForDeviceLost() {
     awaitingFirstFrame_ = false;
     // 导出冻结状态跨设备丢失保留，由导出完成回调重新打开视频。
     bitmapErrorReported_ = false;
+    forceFrameAfterSeek_ = false;
+    seekFramePending_ = false;
+    seekState_.Cancel();
 }
 
 bool VideoPresenter::ReopenAfterDeviceLost(VideoRequestId requestId) {
@@ -784,9 +792,63 @@ bool VideoPresenter::Switching() const {
 
 bool VideoPresenter::Paused() const { return cachedPaused_; }
 
-double VideoPresenter::Position() const { return cachedPosition_; }
+double VideoPresenter::Position() const { return EffectivePosition(); }
 
 double VideoPresenter::Duration() const { return cachedDuration_; }
+
+double VideoPresenter::EffectivePosition() const {
+    if (seekState_.pending() && seekFrameStopwatch_.ElapsedMs() <= kVideoSeekSettleTimeoutMs) {
+        return seekState_.target();
+    }
+    if (engine_ != nullptr) {
+        return std::max(0.0, engine_->PositionSeconds());
+    }
+    return cachedPosition_;
+}
+
+void VideoPresenter::SyncSeekPosition() {
+    if (engine_ == nullptr) {
+        seekState_.Cancel();
+        forceFrameAfterSeek_ = false;
+        seekFramePending_ = false;
+        return;
+    }
+    if (!seekState_.pending()) {
+        if (seekFramePending_ && seekFrameStopwatch_.ElapsedMs() > kVideoSeekSettleTimeoutMs) {
+            seekFramePending_ = false;
+        }
+        return;
+    }
+    const double enginePosition = engine_->PositionSeconds();
+    if (seekState_.ObserveEnginePosition(enginePosition)) {
+        if (seekFramePending_) {
+            PerfRecordSample("seek_input_to_frame_ready_ms", seekFrameStopwatch_.ElapsedMs());
+            seekFramePending_ = false;
+        }
+        return;
+    }
+    if (seekFrameStopwatch_.ElapsedMs() > kVideoSeekSettleTimeoutMs) {
+        // 定位超时未收敛：回滚乐观目标并回到引擎回读位置。
+        seekState_.Cancel();
+        forceFrameAfterSeek_ = false;
+        seekFramePending_ = false;
+    }
+}
+
+void VideoPresenter::SeekToTarget(double target) {
+    if (engine_ == nullptr) {
+        return;
+    }
+    const double normalized = std::isfinite(target) ? std::max(0.0, target) : 0.0;
+    forceFrameAfterSeek_ = true;
+    seekState_.Begin(normalized);
+    seekFramePending_ = true;
+    seekFrameStopwatch_ = Stopwatch{};
+    engine_->SeekAbsolute(normalized);
+    if (renderCallback_) {
+        renderCallback_();
+    }
+}
 
 void VideoPresenter::RefreshPlaybackCache() {
     if (engine_ == nullptr) {
@@ -794,6 +856,7 @@ void VideoPresenter::RefreshPlaybackCache() {
     }
     cachedPosition_ = engine_->PositionSeconds();
     cachedDuration_ = engine_->DurationSeconds();
+    SyncSeekPosition();
     // 播放/暂停状态由界面侧命令与 END_FILE 事件维护，避免异步属性事件回写造成回跳。
 }
 
@@ -819,14 +882,15 @@ VideoPresenter::PlaybackState VideoPresenter::GetPlaybackState() const {
         if (seeking_) {
             state.position = state.duration * std::clamp(seekPreviewRatio_, 0.0, 1.0);
         } else {
-            state.position = std::clamp(cachedPosition_ - range_.in, 0.0, state.duration);
+            state.position =
+                std::clamp(EffectivePosition() - range_.in, 0.0, state.duration);
         }
     } else {
         state.duration = cachedDuration_;
         if (seeking_) {
             state.position = state.duration * std::clamp(seekPreviewRatio_, 0.0, 1.0);
         } else {
-            state.position = cachedPosition_;
+            state.position = EffectivePosition();
         }
     }
     state.positionText = MpvVideoEngine::FormatSecondsText(state.position);
@@ -903,10 +967,10 @@ void VideoPresenter::PrepareFrame(uint32_t width, uint32_t height, uint32_t topB
             bitmapErrorReported_ = false;
         }
         // 新文件尚未 START_FILE 时渲染上下文处于重配态，禁止在 UI 线程触碰。
-        if (engine_->FileStarted()) {
+        const bool newFrame =
+            engine_->FileStarted() &&
             engine_->RenderFrame(spareBitmap_->texture.Get(), false);
-        }
-        if (engine_->HasRenderedFrame()) {
+        if (newFrame) {
             std::swap(bitmap_, spareBitmap_);
             awaitingFirstFrame_ = false;
             forceFrameAfterSeek_ = false;
@@ -930,6 +994,7 @@ void VideoPresenter::PrepareFrame(uint32_t width, uint32_t height, uint32_t topB
         return;
     }
 
+    bool newFrame = false;
     if (!bitmap_ || bitmap_->width != width || bitmap_->height != contentHeight) {
         std::wstring error;
         std::unique_ptr<ImageBitmap> bitmap =
@@ -944,14 +1009,15 @@ void VideoPresenter::PrepareFrame(uint32_t width, uint32_t height, uint32_t topB
         }
         bitmap_ = std::move(bitmap);
         bitmapErrorReported_ = false;
-        engine_->RenderFrame(bitmap_->texture.Get(), true);
+        newFrame = engine_->RenderFrame(bitmap_->texture.Get(), true);
     } else {
-        engine_->RenderFrame(bitmap_->texture.Get(), false);
+        newFrame = engine_->RenderFrame(bitmap_->texture.Get(), false);
     }
-    if (engine_->HasRenderedFrame()) {
+    // 定位帧拉取必须等到未决目标收敛且本次确实渲染出新帧，避免暂停态下被旧帧状态提前清除。
+    if (newFrame && !seekState_.pending()) {
         forceFrameAfterSeek_ = false;
     }
-    if (!firstFrameLogged_ && engine_->HasRenderedFrame()) {
+    if (!firstFrameLogged_ && newFrame) {
         firstFrameLogged_ = true;
         firstFramePresentedPending_ = true;
         switchGate_.MarkFirstFrame();
@@ -1097,21 +1163,11 @@ void VideoPresenter::OnFrameMessage(VideoRequestId requestId) {
         if (range_.active && range_.out > range_.in) {
             const double position = cachedPosition_;
             if (position >= range_.out - 0.001 && !cachedPaused_) {
-                engine_->SeekAbsolute(range_.out, true);
                 engine_->SetPaused(true);
-                cachedPosition_ = range_.out;
+                playbackGate_.SetIntentPaused(true);
                 cachedPaused_ = true;
+                SeekToTarget(range_.out);
             }
-        }
-    }
-    if (seekFramePending_) {
-        const double actual = engine_ ? engine_->PositionSeconds() : 0.0;
-        if (engine_ != nullptr &&
-            std::abs(actual - seekMetricTargetSeconds_) <= 0.5) {
-            PerfRecordSample("seek_input_to_frame_ready_ms", seekFrameStopwatch_.ElapsedMs());
-            seekFramePending_ = false;
-        } else if (seekFrameStopwatch_.ElapsedMs() > 2000.0) {
-            seekFramePending_ = false;
         }
     }
     if (frameCallback_) {
@@ -1147,12 +1203,26 @@ void VideoPresenter::OnEventMessage(const VideoEngineEvent& event) {
         return;
     }
     const int eventId = event.eventId;
+    if (eventId == kVideoSeekFailedEvent) {
+        // 定位被播放核心拒绝或超时：回滚乐观目标，界面时间回到引擎回读位置。
+        seekState_.Cancel();
+        forceFrameAfterSeek_ = false;
+        seekFramePending_ = false;
+        RefreshPlaybackCache();
+        if (renderCallback_) {
+            renderCallback_();
+        }
+        return;
+    }
     if (eventId == kVideoCommandTimeoutEvent) {
         active_ = false;
         faulted_ = true;
         awaitingFirstFrame_ = false;
         cachedPaused_ = true;
         playbackGate_.SetIntentPaused(true);
+        seekState_.Cancel();
+        forceFrameAfterSeek_ = false;
+        seekFramePending_ = false;
         FinishResume(false);
         bitmap_.reset();
         spareBitmap_.reset();
@@ -1175,6 +1245,9 @@ void VideoPresenter::OnEventMessage(const VideoEngineEvent& event) {
             cachedPaused_ = true;
             playbackGate_.SetIntentPaused(true);
             cachedPosition_ = 0.0;
+            seekState_.Cancel();
+            forceFrameAfterSeek_ = false;
+            seekFramePending_ = false;
             FinishResume(false);
             bitmap_.reset();
             spareBitmap_.reset();
@@ -1192,11 +1265,10 @@ void VideoPresenter::OnEventMessage(const VideoEngineEvent& event) {
         if (pendingResume_) {
             pendingResume_ = false;
             const double target = std::max(0.0, pendingResumeSeconds_);
-            cachedPosition_ = target;
             cachedPaused_ = !pendingResumePlaying_;
             if (target > 0.001) {
                 engine_->SetPaused(true);
-                engine_->SeekAbsolute(target, true);
+                SeekToTarget(target);
                 if (pendingResumePlaying_) {
                     engine_->SetPaused(false);
                 }
@@ -1207,17 +1279,23 @@ void VideoPresenter::OnEventMessage(const VideoEngineEvent& event) {
             }
         }
         FinishResume(true);
+    } else if (eventId == MPV_EVENT_PLAYBACK_RESTART) {
+        // 定位完成信号：同步引擎已确认位置，新帧随后或已由帧消息拉取。
+        RefreshSourceDisplaySizeFromEngine();
+        RefreshPlaybackCache();
     } else if (eventId == MPV_EVENT_END_FILE) {
         if (repeat_ && active_ && !frozen_) {
-            engine_->SeekAbsolute(0.0, true);
+            SeekToTarget(0.0);
             engine_->SetPaused(false);
-            cachedPosition_ = 0.0;
             cachedPaused_ = false;
             if (renderCallback_) {
                 renderCallback_();
             }
             return;
         }
+        seekState_.Cancel();
+        forceFrameAfterSeek_ = false;
+        seekFramePending_ = false;
         RefreshPlaybackCache();
         cachedPaused_ = true;
         playbackGate_.SetIntentPaused(true);
@@ -1235,17 +1313,15 @@ void VideoPresenter::TogglePause() {
         return;
     }
     if (range_.active && range_.out > range_.in && cachedPaused_) {
-        const double position = cachedPosition_;
+        const double position = EffectivePosition();
         if (position >= range_.out - 0.001 || position < range_.in - 0.001) {
-            engine_->SeekAbsolute(range_.in, true);
-            cachedPosition_ = range_.in;
+            SeekToTarget(range_.in);
         }
     }
     if (engine_->IsEofReached()) {
-        // 先解除暂停，再定位到开头；0 秒本身是关键帧，无需精确 seek。
+        // 先解除暂停，再定位到开头。
         SetPaused(false);
-        engine_->SeekAbsolute(0.0, false);
-        cachedPosition_ = 0.0;
+        SeekToTarget(0.0);
         return;
     }
     SetPaused(!cachedPaused_);
@@ -1271,18 +1347,14 @@ void VideoPresenter::SetPaused(bool paused) {
     }
 }
 
-void VideoPresenter::SeekTo(double seconds, bool exact) {
+void VideoPresenter::SeekTo(double seconds) {
     if (engine_ && active_ && !frozen_ && !Switching()) {
-        const double target = std::max(0.0, seconds);
-        forceFrameAfterSeek_ = true;
-        seekFramePending_ = true;
-        seekFrameStopwatch_ = Stopwatch{};
-        seekMetricTargetSeconds_ = target;
-        engine_->SeekAbsolute(target, exact);
-        cachedPosition_ = target;
-        if (renderCallback_) {
-            renderCallback_();
+        const double duration = engine_->DurationSeconds();
+        double target = std::isfinite(seconds) ? std::max(0.0, seconds) : 0.0;
+        if (std::isfinite(duration) && duration > 0.0) {
+            target = std::min(target, duration);
         }
+        SeekToTarget(target);
     }
 }
 
@@ -1439,6 +1511,7 @@ bool VideoPresenter::RequestResumeAfterExport(bool reopenNewSource, double secon
     bitmapErrorReported_ = false;
     forceFrameAfterSeek_ = false;
     seekFramePending_ = false;
+    seekState_.Cancel();
     pendingPauseIntentValid_ = false;
     // 文件尚未加载完成时 seek 可能被忽略；挂起到 FILE_LOADED 后再定位。
     // 此处不能提前暂停：0 秒 seek 对尚未出帧的暂停核心是空操作，会导致恢复后永久白屏。
@@ -1446,7 +1519,6 @@ bool VideoPresenter::RequestResumeAfterExport(bool reopenNewSource, double secon
     pendingResumeSeconds_ = reopenNewSource ? 0.0 : std::max(0.0, seconds);
     pendingResumePlaying_ = resumePlaying;
     cachedPaused_ = !resumePlaying;
-    cachedPosition_ = pendingResumeSeconds_;
     // 冻结期间目标可能已更新；恢复时重新按目标装载预载核心。
     ApplyPreloadTargets();
     if (renderCallback_) {
@@ -1482,23 +1554,10 @@ void VideoPresenter::FinishResume(bool ok) {
 
 void VideoPresenter::SeekRelative(double seconds) {
     if (engine_ && active_ && !Switching() && !frozen_) {
-        const double duration = cachedDuration_;
-        double target = cachedPosition_ + seconds;
-        if (duration > 0.0) {
-            target = std::clamp(target, 0.0, duration);
-        } else {
-            target = std::max(0.0, target);
-        }
         // 连续按键按乐观位置累积，引擎侧只保留最新目标，避免多个 seek 串行排队。
-        forceFrameAfterSeek_ = true;
-        seekFramePending_ = true;
-        seekFrameStopwatch_ = Stopwatch{};
-        seekMetricTargetSeconds_ = target;
-        engine_->SeekAbsolute(target, false);
-        cachedPosition_ = target;
-        if (renderCallback_) {
-            renderCallback_();
-        }
+        const double base = EffectivePosition();
+        const double duration = engine_->DurationSeconds();
+        SeekToTarget(ResolveRelativeSeekTarget(base, duration, seconds));
     }
 }
 
@@ -1541,7 +1600,7 @@ void VideoPresenter::ToggleRepeat() {
     }
 }
 
-void VideoPresenter::SeekAt(double ratio, bool exact) {
+void VideoPresenter::SeekAt(double ratio) {
     if (!active_ || !engine_ || frozen_) {
         return;
     }
@@ -1551,20 +1610,12 @@ void VideoPresenter::SeekAt(double ratio, bool exact) {
         target = range_.in + (range_.out - range_.in) * clamped;
     } else {
         const double duration = engine_->DurationSeconds();
-        if (duration <= 0.0) {
+        if (!(std::isfinite(duration) && duration > 0.0)) {
             return;
         }
         target = duration * clamped;
     }
-    forceFrameAfterSeek_ = true;
-    seekFramePending_ = true;
-    seekFrameStopwatch_ = Stopwatch{};
-    seekMetricTargetSeconds_ = target;
-    engine_->SeekAbsolute(target, exact);
-    cachedPosition_ = target;
-    if (renderCallback_) {
-        renderCallback_();
-    }
+    SeekToTarget(target);
 }
 
 void VideoPresenter::BeginSeek(double ratio) {
@@ -1597,8 +1648,7 @@ void VideoPresenter::EndSeek(double ratio) {
         return;
     }
     seeking_ = false;
-    // 普通播放定位使用关键帧 seek，避免精确 seek 阻塞暂停/播放命令。
-    SeekAt(ratio, false);
+    SeekAt(ratio);
 }
 
 void VideoPresenter::CancelSeek() {

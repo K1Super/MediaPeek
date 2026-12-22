@@ -40,6 +40,17 @@ void MediaCounter::SetText(std::wstring text) {
     Schedule(kHoldMs);
 }
 
+void MediaCounter::SetTextSilently(std::wstring text) {
+    if (text == text_ && phase_ == Phase::Hidden) {
+        return;
+    }
+    text_ = std::move(text);
+    phase_ = Phase::Hidden;
+    if (hwnd_ != nullptr) {
+        KillTimer(hwnd_, timerId_);
+    }
+}
+
 void MediaCounter::OnTimer() {
     if (phase_ == Phase::Hidden) {
         return;

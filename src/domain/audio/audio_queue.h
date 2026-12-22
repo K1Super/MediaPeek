@@ -10,18 +10,43 @@
 
 namespace mediapeek {
 
-enum class AudioRepeatMode {
-    Off,
-    All,
-    One,
+// 播放模式：界面只暴露单按钮三态循环，顺序固定为 顺序循环 -> 随机播放 -> 单曲循环。
+enum class AudioPlayMode {
+    Loop,
+    Shuffle,
+    Single,
 };
+
+inline AudioPlayMode NextAudioPlayMode(AudioPlayMode mode) {
+    switch (mode) {
+        case AudioPlayMode::Loop:
+            return AudioPlayMode::Shuffle;
+        case AudioPlayMode::Shuffle:
+            return AudioPlayMode::Single;
+        case AudioPlayMode::Single:
+            return AudioPlayMode::Loop;
+    }
+    return AudioPlayMode::Loop;
+}
+
+inline const wchar_t* AudioPlayModeLabel(AudioPlayMode mode) {
+    switch (mode) {
+        case AudioPlayMode::Loop:
+            return L"顺序循环";
+        case AudioPlayMode::Shuffle:
+            return L"随机播放";
+        case AudioPlayMode::Single:
+            return L"单曲循环";
+    }
+    return L"顺序循环";
+}
 
 // 曲目自然结束后的推进结论；队列在返回前已按结论更新 current。
 enum class AudioAutoAdvance {
-    Stop,                 // 播完停在当前曲（Idle）
+    Stop,                 // 队列为空，停在当前状态
     PlayNext,             // 前进到顺序中的下一项
     RepeatCurrent,        // 单曲循环：seek 0 继续
-    ReshuffleAndRestart,  // 随机 + 列表循环一轮结束：重洗并从头播放
+    ReshuffleAndRestart,  // 随机一轮结束：重洗并从头播放
 };
 
 // 队列是播放顺序与当前曲目的唯一真源：mpv 播放列表只是它派生出的副本。
@@ -52,17 +77,15 @@ public:
     bool SetCurrentPath(const std::wstring& path);
     bool SetCurrentIndex(size_t index);
 
-    // 手动上一首/下一首：Off 模式到边界返回 false，其余模式循环。
+    // 手动上一首/下一首：三种播放模式均在队列两端回绕。
     bool NextManual();
     bool PreviousManual();
 
-    // 自然结束：按循环与随机规则更新 current 并返回处置方式。
+    // 自然结束：按播放模式更新 current 并返回处置方式。
     AudioAutoAdvance OnTrackEnded();
 
-    void SetRepeatMode(AudioRepeatMode mode) { repeatMode_ = mode; }
-    AudioRepeatMode repeat_mode() const { return repeatMode_; }
-    void SetShuffle(bool shuffle);
-    bool shuffle() const { return shuffle_; }
+    void SetPlayMode(AudioPlayMode mode);
+    AudioPlayMode play_mode() const { return playMode_; }
     // 仅用于单测复现随机顺序；生产使用默认种子。
     void SetShuffleSeed(uint64_t seed) { shuffleSeed_ = seed; }
     void RebuildOrder();
@@ -94,8 +117,7 @@ private:
     size_t current_ = 0;
     uint64_t nextDeleteToken_ = 1;
     std::unordered_map<uint64_t, PendingDeleteRecord> pendingDeletes_;
-    AudioRepeatMode repeatMode_ = AudioRepeatMode::Off;
-    bool shuffle_ = false;
+    AudioPlayMode playMode_ = AudioPlayMode::Loop;
     uint64_t shuffleSeed_ = 0x9E3779B97F4A7C15ull;
 };
 

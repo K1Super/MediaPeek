@@ -6,6 +6,8 @@
 #include <cmath>
 
 #include "domain/audio/audio_format.h"
+#include "presentation/design/edit_icons.h"
+#include "presentation/design/media_icons.h"
 
 namespace mediapeek {
 namespace {
@@ -48,7 +50,60 @@ void AudioController::BeginFrame(float width, float height, float topBar, float 
     dpiScale_ = std::max(1.0f, dpiScale);
     margin_ = margin;
     hasCover_ = hasCover;
+    UpdatePlayModeAnimation();
+    UpdateVolumePopupAnimation();
+    UpdateQueuePanelAnimation();
+    UpdateQueueScrollAnimation();
     RefreshLayout();
+}
+
+void AudioController::StartPlayModeAnimation() {
+    playModeAnimStartMs_ = GetTickCount64();
+    playModeAnim_ = 0.0f;
+    playModeAnimating_ = true;
+}
+
+void AudioController::UpdatePlayModeAnimation() {
+    if (!playModeAnimating_) {
+        return;
+    }
+    const ULONGLONG elapsed = GetTickCount64() - playModeAnimStartMs_;
+    if (elapsed >= media_icons::kPlayModeGlyphAnimMs) {
+        playModeAnim_ = 1.0f;
+        playModeAnimating_ = false;
+        return;
+    }
+    playModeAnim_ = static_cast<float>(elapsed) / media_icons::kPlayModeGlyphAnimMs;
+}
+
+void AudioController::StartVolumePopupAnimation(bool open) {
+    const float target = open ? 1.0f : 0.0f;
+    if (volumePopupAnimating_ && volumePopupAnimTo_ == target) {
+        return;
+    }
+    if (!volumePopupAnimating_ && volumePopupAnim_ == target) {
+        return;
+    }
+    volumePopupAnimFrom_ = volumePopupAnim_;
+    volumePopupAnimTo_ = target;
+    volumePopupAnimStartMs_ = GetTickCount64();
+    volumePopupAnimating_ = true;
+}
+
+void AudioController::UpdateVolumePopupAnimation() {
+    if (!volumePopupAnimating_) {
+        return;
+    }
+    const float duration = volumePopupAnimTo_ > volumePopupAnimFrom_
+                               ? edit_icons::kVolumePopupOpenMs
+                               : edit_icons::kVolumePopupCloseMs;
+    const float t = std::clamp(
+        static_cast<float>(GetTickCount64() - volumePopupAnimStartMs_) / duration, 0.0f, 1.0f);
+    volumePopupAnim_ = volumePopupAnimFrom_ + (volumePopupAnimTo_ - volumePopupAnimFrom_) * t;
+    if (t >= 1.0f) {
+        volumePopupAnim_ = volumePopupAnimTo_;
+        volumePopupAnimating_ = false;
+    }
 }
 
 void AudioController::RefreshLayout() {
@@ -60,21 +115,35 @@ void AudioController::RefreshLayout() {
     const bool hasFormat = hasTrack && !AudioCodecLine(*track).empty();
     if (DeletingState(state) || !hasTrack) {
         volumePopup_ = false;
+        volumePopupAnimating_ = false;
+        volumePopupAnim_ = 0.0f;
         seeking_ = false;
         volumeDragging_ = false;
     }
     if (!CanShowQueueButton()) {
+        if (queuePanelOpen_ || queuePanelAnimating_ || queuePanelAnim_ > 0.001f) {
+            StartQueuePanelAnimation(false);
+        }
         queuePanelOpen_ = false;
         queueHoverRow_ = -1;
+        CancelQueuePress();
         queueSelected_ = 0;
         queueScrollPx_ = 0.0f;
+        queueScrollTargetPx_ = 0.0f;
+        queueScrollAnimating_ = false;
         queueScrollRemainder_ = 0;
     } else {
         const size_t count = session_.visible_count();
         if (count == 0) {
+            if (queuePanelOpen_ || queuePanelAnimating_ || queuePanelAnim_ > 0.001f) {
+                StartQueuePanelAnimation(false);
+            }
             queuePanelOpen_ = false;
+            CancelQueuePress();
             queueSelected_ = 0;
             queueScrollPx_ = 0.0f;
+            queueScrollTargetPx_ = 0.0f;
+            queueScrollAnimating_ = false;
         } else if (queueSelected_ >= count) {
             queueSelected_ = count - 1;
         }
@@ -82,9 +151,9 @@ void AudioController::RefreshLayout() {
     const bool showDefaultPrompt =
         defaultPlayerPrompt_ && !DeletingState(state);
     layout_ = ComputeAudioLayout(width_, height_, topBar_, dpiScale_, margin_, hasTrack,
-                                 volumePopup_, hasArtist, hasAlbum, hasFormat, hasCover_,
-                                 ErrorState(state), session_.can_go_next(), showDefaultPrompt,
-                                 !session_.error_text().empty());
+                                 volume_popup_visible(), hasArtist, hasAlbum, hasFormat,
+                                 hasCover_, ErrorState(state), session_.can_go_next(),
+                                 showDefaultPrompt, !session_.error_text().empty());
     queuePanelLayout_ = ComputeAudioQueuePanelLayout(width_, height_, dpiScale_);
     if (queuePanelOpen_) {
         EnsureQueueSelectionVisible();
@@ -114,8 +183,18 @@ void AudioController::LeaveAudioMode() {
     pressed_ = AudioHit::None;
     volumePopup_ = false;
     volumeDragging_ = false;
+    volumePopupAnimating_ = false;
+    volumePopupAnim_ = 0.0f;
     queuePanelOpen_ = false;
+    queuePanelAnimating_ = false;
+    queuePanelAnim_ = 0.0f;
+    queuePanelAnimFrom_ = 0.0f;
+    queuePanelAnimTo_ = 0.0f;
     queueHoverRow_ = -1;
+    queuePressedRow_ = -1;
+    queueScrollPx_ = 0.0f;
+    queueScrollTargetPx_ = 0.0f;
+    queueScrollAnimating_ = false;
     queueScrollRemainder_ = 0;
     if (GetCapture() == hwnd_) {
         ReleaseCapture();
@@ -123,6 +202,8 @@ void AudioController::LeaveAudioMode() {
     hintTarget_ = -1;
     hintGate_.SetTarget(-1);
     hover_ = AudioHit::None;
+    playModeAnimating_ = false;
+    playModeAnim_ = 1.0f;
 }
 
 int AudioController::HintKeyFor(AudioHit hit) const {
@@ -130,8 +211,7 @@ int AudioController::HintKeyFor(AudioHit hit) const {
         case AudioHit::PlayPause:
         case AudioHit::Previous:
         case AudioHit::Next:
-        case AudioHit::Repeat:
-        case AudioHit::Shuffle:
+        case AudioHit::PlayMode:
         case AudioHit::Queue:
         case AudioHit::Volume:
         case AudioHit::DefaultPlayerLink:
@@ -150,8 +230,7 @@ bool AudioController::InteractiveHit(AudioHit hit) const {
         case AudioHit::PlayPause:
         case AudioHit::Previous:
         case AudioHit::Next:
-        case AudioHit::Repeat:
-        case AudioHit::Shuffle:
+        case AudioHit::PlayMode:
         case AudioHit::Queue:
         case AudioHit::Volume:
         case AudioHit::SeekBar:
@@ -178,8 +257,7 @@ bool AudioController::ControlEnabled(AudioHit hit) const {
             return hasTrack && !deleting && session_.can_go_previous();
         case AudioHit::Next:
             return hasTrack && !deleting && session_.can_go_next();
-        case AudioHit::Repeat:
-        case AudioHit::Shuffle:
+        case AudioHit::PlayMode:
             return hasTrack && !deleting && !errorState;
         case AudioHit::Queue:
             return CanShowQueueButton();
@@ -232,19 +310,27 @@ void AudioController::ClearHover() {
     SetHover(AudioHit::None);
 }
 
-void AudioController::CloseVolumePopup() {
-    if (!volumePopup_ && !volumeDragging_) {
+void AudioController::SetVolumePopupOpen(bool open) {
+    if (volumePopup_ == open) {
         return;
     }
-    volumePopup_ = false;
-    if (volumeDragging_) {
+    volumePopup_ = open;
+    if (!open && volumeDragging_) {
         volumeDragging_ = false;
         pressed_ = AudioHit::None;
         if (GetCapture() == hwnd_) {
             ReleaseCapture();
         }
     }
+    StartVolumePopupAnimation(open);
     RefreshLayout();
+}
+
+void AudioController::CloseVolumePopup() {
+    if (!volumePopup_ && !volumePopupAnimating_) {
+        return;
+    }
+    SetVolumePopupOpen(false);
     if (renderCallback_) {
         renderCallback_();
     }
@@ -265,18 +351,15 @@ void AudioController::Activate(AudioHit hit, int x, int y) {
         case AudioHit::NextTrack:
             session_.Next();
             break;
-        case AudioHit::Repeat:
-            session_.CycleRepeatMode();
-            break;
-        case AudioHit::Shuffle:
-            session_.ToggleShuffle();
+        case AudioHit::PlayMode:
+            session_.CyclePlayMode();
+            StartPlayModeAnimation();
             break;
         case AudioHit::Queue:
             ToggleQueuePanel();
             break;
         case AudioHit::Volume:
-            volumePopup_ = !volumePopup_;
-            RefreshLayout();
+            SetVolumePopupOpen(!volumePopup_);
             break;
         case AudioHit::DefaultPlayerLink:
             if (defaultPlayerCallback_) {
@@ -298,7 +381,7 @@ void AudioController::Activate(AudioHit hit, int x, int y) {
             SetCapture(hwnd_);
             break;
         case AudioHit::VolumeSlider:
-            volumePopup_ = true;
+            SetVolumePopupOpen(true);
             volumeDragging_ = true;
             pressed_ = AudioHit::VolumeSlider;
             session_.SetVolume(
@@ -320,10 +403,7 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
     switch (message) {
         case WM_MOUSEMOVE: {
             if (queuePanelOpen_) {
-                const int row =
-                    HitTestAudioQueueRow(queuePanelLayout_, static_cast<float>(x),
-                                         static_cast<float>(y), queueScrollPx_,
-                                         session_.visible_count());
+                const int row = QueueRowAt(x, y);
                 if (row != queueHoverRow_) {
                     queueHoverRow_ = row;
                     if (renderCallback_) {
@@ -358,13 +438,12 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
         case WM_LBUTTONDOWN: {
             SetFocus(hwnd_);
             if (queuePanelOpen_) {
-                const int row =
-                    HitTestAudioQueueRow(queuePanelLayout_, static_cast<float>(x),
-                                         static_cast<float>(y), queueScrollPx_,
-                                         session_.visible_count());
+                const int row = QueueRowAt(x, y);
                 if (row >= 0) {
                     queueSelected_ = static_cast<size_t>(row);
                     queueScrollRemainder_ = 0;
+                    queuePressedRow_ = row;
+                    SetCapture(hwnd_);
                     session_.PlayQueuePosition(queueSelected_);
                     queueHoverRow_ = row;
                     EnsureQueueSelectionVisible();
@@ -400,6 +479,12 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
         }
         case WM_LBUTTONUP: {
             if (queuePanelOpen_) {
+                if (queuePressedRow_ != -1) {
+                    CancelQueuePress();
+                    if (renderCallback_) {
+                        renderCallback_();
+                    }
+                }
                 return true;
             }
             if (seeking_) {
@@ -489,6 +574,7 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
             seeking_ = false;
             volumeDragging_ = false;
             pressed_ = AudioHit::None;
+            queuePressedRow_ = -1;
             if (renderCallback_) {
                 renderCallback_();
             }
@@ -537,13 +623,9 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
                     }
                     return true;
                 case 'R':
-                    if (ControlEnabled(AudioHit::Repeat)) {
-                        session_.CycleRepeatMode();
-                    }
-                    return true;
-                case 'S':
-                    if (ControlEnabled(AudioHit::Shuffle)) {
-                        session_.ToggleShuffle();
+                    if (ControlEnabled(AudioHit::PlayMode)) {
+                        session_.CyclePlayMode();
+                        StartPlayModeAnimation();
                     }
                     return true;
                 case VK_PRIOR:
@@ -619,10 +701,7 @@ bool AudioController::UpdateCursor() {
     GetCursorPos(&cursor);
     ScreenToClient(hwnd_, &cursor);
     if (queuePanelOpen_) {
-        const int row =
-            HitTestAudioQueueRow(queuePanelLayout_, static_cast<float>(cursor.x),
-                                 static_cast<float>(cursor.y), queueScrollPx_,
-                                 session_.visible_count());
+        const int row = QueueRowAt(cursor.x, cursor.y);
         SetCursor(LoadCursorW(nullptr, row >= 0 ? IDC_HAND : IDC_ARROW));
         return true;
     }

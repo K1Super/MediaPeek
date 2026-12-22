@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "presentation/design/ui_theme.h"
+
 namespace mediapeek {
 namespace {
 
@@ -173,8 +175,8 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
             const float mainGap = 12.0f * scale;
             const float groupGap = 24.0f * scale;
             const float sideGap = 6.0f * scale;
-            const float total = sideSize * 6.0f + playSize + mainGap * 2.0f + groupGap +
-                                sideGap * 3.0f;
+            const float total = sideSize * 5.0f + playSize + mainGap * 2.0f + groupGap +
+                                sideGap * 2.0f;
             float controlsLeft = columnLeft + std::max(0.0f, (columnWidth - total) * 0.5f);
             const float centerY = cursor + controlsHeight * 0.5f;
             result.previous = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
@@ -187,11 +189,9 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
             result.next = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                       controlsLeft + sideSize, centerY + sideSize * 0.5f);
             controlsLeft += sideSize + groupGap;
-            result.repeat = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
-                                        controlsLeft + sideSize, centerY + sideSize * 0.5f);
-            controlsLeft += sideSize + sideGap;
-            result.shuffle = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
-                                         controlsLeft + sideSize, centerY + sideSize * 0.5f);
+            result.playMode = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
+                                          controlsLeft + sideSize,
+                                          centerY + sideSize * 0.5f);
             controlsLeft += sideSize + sideGap;
             result.queue = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                        controlsLeft + sideSize, centerY + sideSize * 0.5f);
@@ -268,8 +268,8 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
         const float mainGap = 10.0f * scale;
         const float groupGap = 18.0f * scale;
         const float sideGap = 6.0f * scale;
-        const float total = sideSize * 6.0f + playSize + mainGap * 2.0f + groupGap +
-                            sideGap * 3.0f;
+        const float total = sideSize * 5.0f + playSize + mainGap * 2.0f + groupGap +
+                            sideGap * 2.0f;
         float controlsLeft = columnLeft + std::max(0.0f, (columnWidth - total) * 0.5f);
         const float centerY = cursor + playSize * 0.5f;
         layout.previous = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
@@ -281,11 +281,8 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
         layout.next = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                   controlsLeft + sideSize, centerY + sideSize * 0.5f);
         controlsLeft += sideSize + groupGap;
-        layout.repeat = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
-                                    controlsLeft + sideSize, centerY + sideSize * 0.5f);
-        controlsLeft += sideSize + sideGap;
-        layout.shuffle = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
-                                     controlsLeft + sideSize, centerY + sideSize * 0.5f);
+        layout.playMode = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
+                                      controlsLeft + sideSize, centerY + sideSize * 0.5f);
         controlsLeft += sideSize + sideGap;
         layout.queue = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                    controlsLeft + sideSize, centerY + sideSize * 0.5f);
@@ -302,21 +299,22 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
     }
 
     if (volumePopup) {
-        const float popupWidth = 44.0f * scale;
-        const float popupHeight = 120.0f * scale;
+        const float popupHeight = kVolumePopupHeightDip * scale;
         const float centerX = (layout.volume.left + layout.volume.right) * 0.5f;
-        float popupBottom = layout.volume.top - 8.0f * scale;
+        float popupBottom = layout.volume.top - kVolumePopupGapDip * scale;
         float popupTop = popupBottom - popupHeight;
         if (popupTop < top) {
             popupTop = top;
             popupBottom = popupTop + popupHeight;
         }
         layout.volumePopup =
-            D2D1::RectF(centerX - popupWidth * 0.5f, popupTop,
-                        centerX + popupWidth * 0.5f, popupBottom);
+            D2D1::RectF(centerX - kVolumePopupWidthDip * 0.5f * scale, popupTop,
+                        centerX + kVolumePopupWidthDip * 0.5f * scale, popupBottom);
         layout.volumeTrack =
-            D2D1::RectF(centerX - 3.0f * scale, popupTop + 14.0f * scale,
-                        centerX + 3.0f * scale, popupBottom - 14.0f * scale);
+            D2D1::RectF(centerX - kVolumeTrackWidthDip * 0.5f * scale,
+                        popupTop + kVolumePopupInsetDip * scale,
+                        centerX + kVolumeTrackWidthDip * 0.5f * scale,
+                        popupBottom - kVolumePopupInsetDip * scale);
     }
     return layout;
 }
@@ -337,11 +335,8 @@ AudioHit HitTestAudioLayout(const AudioLayout& layout, float x, float y, bool vo
     if (Contains(layout.next, x, y)) {
         return AudioHit::Next;
     }
-    if (Contains(layout.repeat, x, y)) {
-        return AudioHit::Repeat;
-    }
-    if (Contains(layout.shuffle, x, y)) {
-        return AudioHit::Shuffle;
+    if (Contains(layout.playMode, x, y)) {
+        return AudioHit::PlayMode;
     }
     if (Contains(layout.queue, x, y)) {
         return AudioHit::Queue;

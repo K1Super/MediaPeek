@@ -17,9 +17,10 @@
 
 namespace mediapeek {
 
-// 自定义事件：mpv 的 END_FILE 只携带原因，加载失败与命令超时需要显式事件通知界面。
+// 自定义事件：mpv 的 END_FILE 只携带原因，加载失败、命令超时与定位失败需要显式事件通知界面。
 constexpr int kVideoLoadErrorEvent = 1000;
 constexpr int kVideoCommandTimeoutEvent = 1001;
+constexpr int kVideoSeekFailedEvent = 1002;
 
 // 倍速下发区间：覆盖慢放与快速浏览，超出范围按边界值下发，避免非预期速率。
 constexpr double kVideoSpeedMin = 0.25;
@@ -56,19 +57,19 @@ public:
     // 由容器 coded size 与 rotate 推导显示尺寸；未知时返回 false。
     bool GetDisplaySize(int& width, int& height) const;
 
-    void RenderFrame(ID3D11Texture2D* texture, bool force);
+    // 返回本次调用是否真正渲染出新的视频帧；仅 force 渲染旧帧时返回 false。
+    bool RenderFrame(ID3D11Texture2D* texture, bool force);
     void ReportSwap();
     void ConsumeFrameNotification();
     bool IsActive() const { return active_; }
     // 新文件是否已进入 START_FILE；未启动前禁止触碰渲染上下文。
     bool FileStarted() const { return fileStarted_.load(std::memory_order_relaxed); }
     bool IsEofReached() const;
-    bool HasRenderedFrame() const { return renderedFrame_; }
     bool ConsumeLoadError(std::wstring& error);
 
     void SetPaused(bool paused);
-    void SeekRelative(double seconds);
-    void SeekAbsolute(double seconds, bool exact);
+    // 统一精确绝对定位；连续调用由单飞机制合并，只保留最新目标。
+    void SeekAbsolute(double seconds);
     void ChangeVolume(double delta);
     void ToggleMute();
     void SetVolume(double volume);
@@ -117,7 +118,6 @@ private:
     std::atomic<bool> eofReached_{false};
     // 新文件开始加载前不接受渲染帧，避免把上一段视频的迟到帧误判为当前首帧。
     std::atomic<bool> fileStarted_{false};
-    std::atomic<bool> renderedFrame_{false};
     std::atomic<int64_t> currentEntryId_{-1};
     std::atomic<bool> loadFailed_{false};
     std::atomic<int> loadErrorCode_{0};
@@ -142,7 +142,6 @@ private:
     uint64_t seekCommandId_ = 0;
     uint64_t seekDeadlineMs_ = 0;
     double pendingSeekTarget_ = 0.0;
-    bool pendingSeekExact_ = false;
     // 加载看门狗：只有加载超时视为核心故障；seek 超时只丢弃当前命令。
     std::atomic<uint64_t> loadDeadlineMs_{0};
     std::atomic<VideoRequestId> loadWatchdogRequestId_{kInvalidVideoRequestId};

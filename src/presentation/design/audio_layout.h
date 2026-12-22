@@ -10,8 +10,7 @@ enum class AudioHit {
     PlayPause,
     Previous,
     Next,
-    Repeat,
-    Shuffle,
+    PlayMode,
     Queue,
     Volume,
     SeekBar,
@@ -44,8 +43,7 @@ struct AudioLayout {
     D2D1_RECT_F play{};
     D2D1_RECT_F previous{};
     D2D1_RECT_F next{};
-    D2D1_RECT_F repeat{};
-    D2D1_RECT_F shuffle{};
+    D2D1_RECT_F playMode{};
     D2D1_RECT_F queue{};
     D2D1_RECT_F volume{};
     D2D1_RECT_F volumePopup{};
@@ -72,6 +70,17 @@ AudioHit HitTestAudioLayout(const AudioLayout& layout, float x, float y, bool vo
 // 进度轨与音量胶囊的比例换算：结果夹在 0..1。
 float ComputeAudioSeekRatio(const AudioLayout& layout, float x);
 float ComputeAudioVolumeRatio(const AudioLayout& layout, float y);
+
+// 队列面板展开/收起与滚动动效：时长（毫秒）、右侧滑入距离与共用的缓出曲线。
+constexpr float kAudioQueuePanelOpenMs = 200.0f;
+constexpr float kAudioQueuePanelCloseMs = 160.0f;
+constexpr float kAudioQueuePanelSlideDip = 24.0f;
+constexpr float kAudioQueueScrollAnimMs = 150.0f;
+inline float EaseAudioQueueMotion(float progress) {
+    const float clamped = progress < 0.0f ? 0.0f : (progress > 1.0f ? 1.0f : progress);
+    const float inverse = 1.0f - clamped;
+    return 1.0f - inverse * inverse * inverse;
+}
 
 // 右侧浮层队列面板几何：宽 380、右 16、上 54、下 16，行高 44 DIP。
 struct AudioQueuePanelLayout {

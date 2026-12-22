@@ -482,10 +482,15 @@ void MainWindow::OnSessionEvent(MediaSession::Event event) {
                 if (audioController_) {
                     audioController_->LeaveAudioMode();
                 }
+                audioPlayModeCounterSeeded_ = false;
+                audioPlayModeCounterPending_ = false;
                 UpdateAudioProgressTimer();
             }
             ClosePropertyPanel();
             CloseVideoPopups();
+            // 媒体已切换，循环开关的弹跳进度不跨文件延续。
+            videoRepeatAnimating_ = false;
+            videoRepeatAnim_ = 1.0f;
             // 媒体已切换，未决的关闭确认失去上下文，按取消收起。
             if (modalDialog_ && modalDialog_->active()) {
                 modalDialog_->End();

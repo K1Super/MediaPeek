@@ -8,6 +8,8 @@
 
 #include <d2d1helper.h>
 
+#include "presentation/design/ui_theme.h"
+
 namespace mediapeek {
 
 // 视频控制条使用 DIP 布局，渲染与命中测试共用同一组常量。
@@ -126,18 +128,17 @@ inline VideoBarLayout ComputeVideoBarLayout(float width, float height, float dpi
 
     if (volumePopup) {
         // 竖直玻璃胶囊：底端紧贴音量图标上方，自下而上增长，滑块底端为 0、顶端为 100。
-        const float popupWidth = 44.0f * scale;
-        const float popupHeight = 120.0f * scale;
+        const float popupHeight = kVolumePopupHeightDip * scale;
         const float centerX = (layout.volume.left + layout.volume.right) * 0.5f;
-        const float bottom = layout.volume.top - 8.0f * scale;
-        layout.volumePopup = D2D1::RectF(centerX - popupWidth * 0.5f,
-                                         bottom - popupHeight,
-                                         centerX + popupWidth * 0.5f, bottom);
-        const float trackWidth = 3.2f * scale;
-        layout.volumeTrack = D2D1::RectF(centerX - trackWidth * 0.5f,
-                                         layout.volumePopup.top + 14.0f * scale,
-                                         centerX + trackWidth * 0.5f,
-                                         layout.volumePopup.bottom - 14.0f * scale);
+        const float bottom = layout.volume.top - kVolumePopupGapDip * scale;
+        layout.volumePopup =
+            D2D1::RectF(centerX - kVolumePopupWidthDip * 0.5f * scale, bottom - popupHeight,
+                        centerX + kVolumePopupWidthDip * 0.5f * scale, bottom);
+        layout.volumeTrack =
+            D2D1::RectF(centerX - kVolumeTrackWidthDip * 0.5f * scale,
+                        layout.volumePopup.top + kVolumePopupInsetDip * scale,
+                        centerX + kVolumeTrackWidthDip * 0.5f * scale,
+                        layout.volumePopup.bottom - kVolumePopupInsetDip * scale);
     }
     if (speedPopup) {
         // 倍速胶囊与音量弹层同源：底端紧贴倍速芯片上方，预设行自上而下排列。

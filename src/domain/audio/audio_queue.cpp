@@ -128,9 +128,6 @@ bool AudioQueue::NextManual() {
         current_ = playbackOrder_[position + 1];
         return true;
     }
-    if (repeatMode_ == AudioRepeatMode::Off) {
-        return false;
-    }
     current_ = playbackOrder_.front();
     return true;
 }
@@ -144,9 +141,6 @@ bool AudioQueue::PreviousManual() {
         current_ = playbackOrder_[position - 1];
         return true;
     }
-    if (repeatMode_ == AudioRepeatMode::Off) {
-        return false;
-    }
     current_ = playbackOrder_.back();
     return true;
 }
@@ -155,7 +149,7 @@ AudioAutoAdvance AudioQueue::OnTrackEnded() {
     if (playbackOrder_.empty()) {
         return AudioAutoAdvance::Stop;
     }
-    if (repeatMode_ == AudioRepeatMode::One) {
+    if (playMode_ == AudioPlayMode::Single) {
         return AudioAutoAdvance::RepeatCurrent;
     }
     const size_t position = current_position();
@@ -163,10 +157,7 @@ AudioAutoAdvance AudioQueue::OnTrackEnded() {
         current_ = playbackOrder_[position + 1];
         return AudioAutoAdvance::PlayNext;
     }
-    if (repeatMode_ == AudioRepeatMode::Off) {
-        return AudioAutoAdvance::Stop;
-    }
-    if (!shuffle_) {
+    if (playMode_ == AudioPlayMode::Loop) {
         current_ = playbackOrder_.front();
         return AudioAutoAdvance::PlayNext;
     }
@@ -181,15 +172,19 @@ AudioAutoAdvance AudioQueue::OnTrackEnded() {
     return AudioAutoAdvance::ReshuffleAndRestart;
 }
 
-void AudioQueue::SetShuffle(bool shuffle) {
-    if (shuffle_ == shuffle) {
+void AudioQueue::SetPlayMode(AudioPlayMode mode) {
+    if (playMode_ == mode) {
         return;
     }
-    shuffle_ = shuffle;
-    if (shuffle) {
+    const bool wasShuffle = playMode_ == AudioPlayMode::Shuffle;
+    playMode_ = mode;
+    if (mode == AudioPlayMode::Shuffle) {
         ++shuffleSeed_;
     }
-    RebuildOrder();
+    // 进出随机播放都需要重建播放顺序；顺序循环与单曲循环共用文件名顺序。
+    if (wasShuffle || mode == AudioPlayMode::Shuffle) {
+        RebuildOrder();
+    }
 }
 
 void AudioQueue::RebuildOrder() {
@@ -208,7 +203,7 @@ void AudioQueue::RebuildOrderInternal() {
     if (playbackOrder_.empty()) {
         current_ = 0;
     } else {
-        if (shuffle_) {
+        if (playMode_ == AudioPlayMode::Shuffle) {
             // 当前曲目固定在顺序首位，保证切换随机时正在播放的曲目不中断。
             const auto currentIt =
                 std::find(playbackOrder_.begin(), playbackOrder_.end(), current_);

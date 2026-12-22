@@ -481,7 +481,7 @@ bool VideoEditController::HandleTrimMessage(UINT message, WPARAM wParam, LPARAM 
             if (part == TrimPart::Play && video != nullptr) {
                 const double position = video->Position();
                 if (position >= trimOut_ - 0.001) {
-                    video->SeekTo(trimIn_, true);
+                    video->SeekTo(trimIn_);
                 }
                 video->TogglePause();
                 return true;
@@ -504,7 +504,7 @@ bool VideoEditController::HandleTrimMessage(UINT message, WPARAM wParam, LPARAM 
             }
             if (part == TrimPart::Track && video != nullptr) {
                 const double time = std::clamp(timeAt(x), trimIn_, trimOut_);
-                video->SeekTo(time, true);
+                video->SeekTo(time);
                 return true;
             }
             RECT client{};
@@ -512,7 +512,7 @@ bool VideoEditController::HandleTrimMessage(UINT message, WPARAM wParam, LPARAM 
             if (y < layout.bar.top && y > topBarHeight_ && video != nullptr) {
                 const double position = video->Position();
                 if (position >= trimOut_ - 0.001) {
-                    video->SeekTo(trimIn_, true);
+                    video->SeekTo(trimIn_);
                 }
                 video->TogglePause();
                 return true;
@@ -528,7 +528,7 @@ bool VideoEditController::HandleTrimMessage(UINT message, WPARAM wParam, LPARAM 
             if (trimDragging_) {
                 trimDragging_ = false;
                 if (video != nullptr) {
-                    video->SeekTo(trimInDragging_ ? trimIn_ : trimOut_, true);
+                    video->SeekTo(trimInDragging_ ? trimIn_ : trimOut_);
                 }
                 ReleaseCapture();
             }
@@ -558,7 +558,7 @@ bool VideoEditController::HandleTrimMessage(UINT message, WPARAM wParam, LPARAM 
             }
             if (wParam == VK_SPACE && video != nullptr) {
                 if (video->Position() >= trimOut_ - 0.001) {
-                    video->SeekTo(trimIn_, true);
+                    video->SeekTo(trimIn_);
                 }
                 video->TogglePause();
                 return true;
@@ -574,7 +574,7 @@ bool VideoEditController::HandleTrimMessage(UINT message, WPARAM wParam, LPARAM 
                                           duration);
                 }
                 if (video != nullptr) {
-                    video->SeekTo(trimInDragging_ ? trimIn_ : trimOut_, true);
+                    video->SeekTo(trimInDragging_ ? trimIn_ : trimOut_);
                 }
                 RequestRender();
                 return true;

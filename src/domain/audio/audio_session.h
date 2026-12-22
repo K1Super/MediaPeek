@@ -67,8 +67,7 @@ public:
     void SetVolume(double volume);
     void AdjustVolume(double delta);
     void ToggleMute();
-    void CycleRepeatMode();
-    void ToggleShuffle();
+    void CyclePlayMode();
     void DeleteCurrent(bool permanent);
     // 队列面板按可见行下标播放或删除；删除非当前曲不打断当前播放。
     void PlayQueuePosition(size_t position);
@@ -96,8 +95,7 @@ public:
     double duration() const;
     double volume() const { return volume_; }
     bool muted() const { return muted_; }
-    AudioRepeatMode repeat_mode() const { return queue_.repeat_mode(); }
-    bool shuffle() const { return queue_.shuffle(); }
+    AudioPlayMode play_mode() const { return queue_.play_mode(); }
     size_t visible_ordinal() const { return queue_.visible_ordinal(); }
     size_t visible_count() const { return queue_.visible_count(); }
     uint64_t generation() const { return generation_; }
@@ -109,7 +107,7 @@ public:
     bool playing() const { return state_ == AudioPlaybackState::Playing; }
     bool paused() const { return state_ == AudioPlaybackState::Paused; }
     bool loading() const { return state_ == AudioPlaybackState::Loading; }
-    // 边界禁用：Off 模式首/末曲不可再前后移动；循环模式恒可用。
+    // 三种播放模式均在队列两端回绕，有曲目即可前后移动。
     bool can_go_next() const;
     bool can_go_previous() const;
 
@@ -170,6 +168,7 @@ private:
     void SetOpenError(std::wstring text);
     void RequestCover();
     void HandleTrackEnded();
+    void ApplyPlayMode(AudioPlayMode mode);
     void HandlePlaybackFailure();
     void CheckConvergence();
     void BeginDeleteRequest();

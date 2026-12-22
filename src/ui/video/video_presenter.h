@@ -18,6 +18,7 @@
 #include "playback/video/mpv_video_engine.h"
 #include "domain/video/playback/playback_render_gate.h"
 #include "domain/video/playback/video_request.h"
+#include "domain/video/playback/video_seek_state.h"
 #include "domain/video/playback/video_switch_gate.h"
 
 namespace mediapeek {
@@ -123,7 +124,7 @@ public:
     void SetCropCanvas(bool whiteCanvas);
     void TogglePause();
     void SetPaused(bool paused);
-    void SeekTo(double seconds, bool exact);
+    void SeekTo(double seconds);
     void SeekRelative(double seconds);
     void ChangeVolume(double delta);
     void ToggleMute();
@@ -194,7 +195,13 @@ private:
     void ApplyPlaybackPreferences();
     void FinishResume(bool ok);
     void RefreshSourceDisplaySizeFromEngine();
-    void SeekAt(double ratio, bool exact);
+    // 提交一次定位：登记乐观目标并等待引擎回读位置收敛。
+    void SeekToTarget(double target);
+    // 未决定位与引擎回读位置的收敛同步，处理收敛、取消与超时回滚。
+    void SyncSeekPosition();
+    // 有效位置：未决定位期间为乐观目标，否则为引擎已确认位置。
+    double EffectivePosition() const;
+    void SeekAt(double ratio);
     void RefreshPlaybackCache();
     void ApplyPreloadTargets();
     void StartSlotLoad(size_t index);
@@ -269,11 +276,11 @@ private:
     bool cachedPaused_ = true;
     bool pendingPauseIntentValid_ = false;
     bool pendingPauseIntent_ = false;
-    // 暂停状态下 seek 也必须拉取目标帧，不能停留在旧画面。
+    // 暂停状态下定位也必须拉取目标帧，且只在新帧真正渲染后清除，不能停留在旧画面。
     bool forceFrameAfterSeek_ = false;
     bool seekFramePending_ = false;
     Stopwatch seekFrameStopwatch_;
-    double seekMetricTargetSeconds_ = 0.0;
+    VideoSeekState seekState_;
     ReleaseCallback resumeCallback_;
     // 预载初始化与非渲染核心拆除共用的单后台队列；析构时先停止并等待队列结束。
     std::deque<std::unique_ptr<VideoEngineBackgroundJob>> backgroundJobs_;

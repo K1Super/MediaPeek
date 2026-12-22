@@ -137,25 +137,9 @@ double AudioSession::engineDuration() const {
 
 double AudioSession::duration() const { return engineDuration(); }
 
-bool AudioSession::can_go_next() const {
-    if (queue_.empty()) {
-        return false;
-    }
-    if (queue_.repeat_mode() != AudioRepeatMode::Off) {
-        return true;
-    }
-    return queue_.current_position() + 1 < queue_.visible_count();
-}
+bool AudioSession::can_go_next() const { return !queue_.empty(); }
 
-bool AudioSession::can_go_previous() const {
-    if (queue_.empty()) {
-        return false;
-    }
-    if (queue_.repeat_mode() != AudioRepeatMode::Off) {
-        return true;
-    }
-    return queue_.current_position() > 0;
-}
+bool AudioSession::can_go_previous() const { return !queue_.empty(); }
 
 void AudioSession::OpenPath(const std::wstring& path) {
     if (state_ == AudioPlaybackState::Deleting ||
@@ -569,28 +553,29 @@ void AudioSession::ToggleMute() {
     Notify(Event::StateChanged);
 }
 
-void AudioSession::CycleRepeatMode() {
-    AudioRepeatMode next = AudioRepeatMode::All;
-    if (queue_.repeat_mode() == AudioRepeatMode::Off) {
-        next = AudioRepeatMode::All;
-    } else if (queue_.repeat_mode() == AudioRepeatMode::All) {
-        next = AudioRepeatMode::One;
-    } else {
-        next = AudioRepeatMode::Off;
-    }
-    queue_.SetRepeatMode(next);
-    Notify(Event::StateChanged);
-}
-
-void AudioSession::ToggleShuffle() {
+void AudioSession::CyclePlayMode() {
     if (state_ == AudioPlaybackState::Deleting ||
         state_ == AudioPlaybackState::AwaitingDeleteConfirm ||
         state_ == AudioPlaybackState::Error ||
         state_ == AudioPlaybackState::OutputUnavailable) {
         return;
     }
-    if (queue_.empty()) {
-        queue_.SetShuffle(!queue_.shuffle());
+    const AudioPlayMode next = NextAudioPlayMode(queue_.play_mode());
+    // 先提示模式再执行可能同步失败的重排：若重排失败，随后发出的错误提示会覆盖成功提示。
+    Status(std::wstring(L"播放模式：") + AudioPlayModeLabel(next), false);
+    ApplyPlayMode(next);
+}
+
+void AudioSession::ApplyPlayMode(AudioPlayMode mode) {
+    const AudioPlayMode priorMode = queue_.play_mode();
+    if (priorMode == mode) {
+        Notify(Event::StateChanged);
+        return;
+    }
+    const bool orderChanges =
+        (priorMode == AudioPlayMode::Shuffle) != (mode == AudioPlayMode::Shuffle);
+    if (!orderChanges || queue_.empty()) {
+        queue_.SetPlayMode(mode);
         Notify(Event::StateChanged);
         return;
     }
@@ -605,7 +590,7 @@ void AudioSession::ToggleShuffle() {
         static_cast<int64_t>(queue_.current_position()) == engine_->playlistPos() &&
         (prior == AudioPlaybackState::Playing || prior == AudioPlaybackState::Paused ||
          prior == AudioPlaybackState::Idle);
-    queue_.SetShuffle(!queue_.shuffle());
+    queue_.SetPlayMode(mode);
     Notify(Event::StateChanged);
     if (canReorderInPlace) {
         const std::vector<size_t> newOrder = queue_.playback_order();

@@ -14,8 +14,8 @@
 namespace {
 
 using mediapeek::AudioEngineEvent;
+using mediapeek::AudioPlayMode;
 using mediapeek::AudioPlaybackState;
-using mediapeek::AudioRepeatMode;
 using mediapeek::AudioScanBatch;
 using mediapeek::AudioSession;
 using mediapeek::AudioTagBatch;
@@ -50,6 +50,9 @@ public:
 
     bool SetPlaylist(const std::vector<std::wstring>& paths, size_t startIndex,
                      uint64_t commandId, uint64_t generation, bool autoplay) override {
+        if (!setPlaylistOk) {
+            return false;
+        }
         playlist = paths;
         startPosition = startIndex;
         ++setPlaylistCalls;
@@ -156,6 +159,7 @@ public:
     int insertCalls = 0;
     bool insertOk = true;
     bool reorderOk = true;
+    bool setPlaylistOk = true;
     bool lastAutoplay = true;
     uint64_t lastReorderCommandId = 0;
     size_t lastPlayIndex = 0;
@@ -337,9 +341,8 @@ int RunAudioSessionTests() {
         harness.session->ToggleMute();
         Check(harness.engine->muted, "audio session mute");
 
-        harness.session->CycleRepeatMode();
-        Check(harness.session->repeat_mode() == AudioRepeatMode::All,
-              "audio session repeat all");
+        Check(harness.session->play_mode() == AudioPlayMode::Loop,
+              "audio session default loop mode");
         harness.session->Next();
         Check(harness.session->current_path() == L"C:\\Music\\c.flac",
               "audio session next track");
@@ -349,12 +352,9 @@ int RunAudioSessionTests() {
         SendEngine(*harness.session, AudioEngineEvent::Type::StartFile,
                    harness.generation());
         harness.session->SetVolume(50.0);
-        harness.session->CycleRepeatMode();  // All -> One
-        harness.session->CycleRepeatMode();  // One -> Off
-        SendEngine(*harness.session, AudioEngineEvent::Type::EndFile,
-                   harness.generation(), 0);
+        harness.session->StopPlayback();
         Check(harness.session->state() == AudioPlaybackState::Idle,
-              "audio session idle at end");
+              "audio session idle after stop");
         const size_t seeksBeforeReplay = harness.engine->seeks.size();
         harness.session->Play();
         Check(harness.session->state() == AudioPlaybackState::Playing,
@@ -364,6 +364,54 @@ int RunAudioSessionTests() {
               "audio session replay seeks zero");
     }
 
+    // 播放模式单按钮三态循环：顺序循环 -> 随机播放 -> 单曲循环 -> 顺序循环。
+    {
+        Harness harness;
+        harness.Build();
+        OpenThreeTracks(harness);
+        SendEngine(*harness.session, AudioEngineEvent::Type::StartFile,
+                   harness.generation());
+        const int reorderBefore = harness.engine->reorderCalls;
+        harness.session->CyclePlayMode();  // Loop -> Shuffle
+        Check(harness.session->play_mode() == AudioPlayMode::Shuffle,
+              "audio session cycle to shuffle");
+        Check(harness.engine->reorderCalls == reorderBefore + 1,
+              "audio session shuffle reorders in place");
+        Check(harness.session->current_path() == L"C:\\Music\\b.flac",
+              "audio session shuffle keeps current track");
+        Check(!harness.statuses.empty() && harness.statuses.back() == L"播放模式：随机播放",
+              "audio session shuffle toast");
+        SendEngine(*harness.session, AudioEngineEvent::Type::CommandReply,
+                   harness.generation(), 0, 0,
+                   harness.engine->lastReorderCommandId);
+        SendEngine(*harness.session, AudioEngineEvent::Type::StateChanged,
+                   harness.generation());
+
+        harness.session->CyclePlayMode();  // Shuffle -> Single
+        Check(harness.session->play_mode() == AudioPlayMode::Single,
+              "audio session cycle to single");
+        Check(harness.engine->reorderCalls == reorderBefore + 2,
+              "audio session single restores order in place");
+        Check(harness.session->current_path() == L"C:\\Music\\b.flac",
+              "audio session single keeps current track");
+        Check(harness.statuses.back() == L"播放模式：单曲循环",
+              "audio session single toast");
+        SendEngine(*harness.session, AudioEngineEvent::Type::CommandReply,
+                   harness.generation(), 0, 0,
+                   harness.engine->lastReorderCommandId);
+        SendEngine(*harness.session, AudioEngineEvent::Type::StateChanged,
+                   harness.generation());
+
+        const int reorderAtSingle = harness.engine->reorderCalls;
+        harness.session->CyclePlayMode();  // Single -> Loop
+        Check(harness.session->play_mode() == AudioPlayMode::Loop,
+              "audio session cycle back to loop");
+        Check(harness.engine->reorderCalls == reorderAtSingle,
+              "audio session loop cycle keeps order");
+        Check(harness.statuses.back() == L"播放模式：顺序循环",
+              "audio session loop toast");
+    }
+
     // 单曲循环与自动下一首。
     {
         Harness harness;
@@ -371,8 +419,20 @@ int RunAudioSessionTests() {
         OpenThreeTracks(harness);
         SendEngine(*harness.session, AudioEngineEvent::Type::StartFile,
                    harness.generation());
-        harness.session->CycleRepeatMode();  // All
-        harness.session->CycleRepeatMode();  // One
+        harness.session->CyclePlayMode();  // Loop -> Shuffle
+        SendEngine(*harness.session, AudioEngineEvent::Type::CommandReply,
+                   harness.generation(), 0, 0,
+                   harness.engine->lastReorderCommandId);
+        SendEngine(*harness.session, AudioEngineEvent::Type::StateChanged,
+                   harness.generation());
+        harness.session->CyclePlayMode();  // Shuffle -> Single
+        SendEngine(*harness.session, AudioEngineEvent::Type::CommandReply,
+                   harness.generation(), 0, 0,
+                   harness.engine->lastReorderCommandId);
+        SendEngine(*harness.session, AudioEngineEvent::Type::StateChanged,
+                   harness.generation());
+        Check(harness.session->play_mode() == AudioPlayMode::Single,
+              "audio session single setup");
         const size_t seeksBefore = harness.engine->seeks.size();
         SendEngine(*harness.session, AudioEngineEvent::Type::EndFile,
                    harness.generation(), 0);
@@ -382,7 +442,7 @@ int RunAudioSessionTests() {
                   harness.engine->seeks.back() == 0.0,
               "audio session repeat one seeks zero");
 
-        harness.session->CycleRepeatMode();  // One -> Off
+        harness.session->CyclePlayMode();  // Single -> Loop
         SendEngine(*harness.session, AudioEngineEvent::Type::EndFile,
                    harness.generation(), 0);
         Check(harness.session->current_path() == L"C:\\Music\\c.flac",
@@ -433,8 +493,8 @@ int RunAudioSessionTests() {
         SendEngine(*harness.session, AudioEngineEvent::Type::StartFile,
                    harness.generation());
         harness.session->Skip(2);
-        Check(harness.session->current_path() == L"C:\\Music\\c.flac",
-              "audio session skip lands on final target");
+        Check(harness.session->current_path() == L"C:\\Music\\a.flac",
+              "audio session skip wraps to final target");
         Check(harness.engine->playIndexCalls == 1,
               "audio session skip loads only final target");
         Check(harness.session->state() == AudioPlaybackState::Loading,
@@ -447,22 +507,21 @@ int RunAudioSessionTests() {
               "audio session pause for video");
     }
 
-    // 列表循环边界回绕与删除最后一首。
+    // 顺序循环默认在列表边界回绕与删除最后一首。
     {
         Harness harness;
         harness.Build();
         OpenThreeTracks(harness, L"C:\\Music\\c.flac");
         SendEngine(*harness.session, AudioEngineEvent::Type::StartFile,
                    harness.generation());
-        harness.session->CycleRepeatMode();  // All
         SendEngine(*harness.session, AudioEngineEvent::Type::EndFile,
                    harness.generation(), 0);
         Check(harness.session->current_path() == L"C:\\Music\\a.flac",
-              "audio session repeat all wraps");
+              "audio session loop mode wraps");
         Check(harness.engine->playIndexCalls == 1,
-              "audio session repeat all reloads first");
+              "audio session loop mode reloads first");
         Check(harness.session->state() == AudioPlaybackState::Loading,
-              "audio session repeat all awaits start");
+              "audio session loop mode awaits start");
     }
     {
         Harness harness;
@@ -680,8 +739,9 @@ int RunAudioSessionTests() {
                    harness.generation());
         harness.engine->positionValue = 42.0;
         const int setPlaylistBefore = harness.engine->setPlaylistCalls;
-        harness.session->ToggleShuffle();
-        Check(harness.session->shuffle(), "audio shuffle toggles on");
+        harness.session->CyclePlayMode();  // Loop -> Shuffle
+        Check(harness.session->play_mode() == AudioPlayMode::Shuffle,
+              "audio shuffle mode selected");
         Check(harness.engine->reorderCalls == 1,
               "audio shuffle reorders playlist in place");
         Check(harness.engine->setPlaylistCalls == setPlaylistBefore,
@@ -701,10 +761,10 @@ int RunAudioSessionTests() {
                   harness.engine->paused(),
               "audio pause before shuffle");
         const int reorderBefore = harness.engine->reorderCalls;
-        harness.session->ToggleShuffle();
+        harness.session->CyclePlayMode();  // Shuffle -> Single
         Check(harness.engine->reorderCalls == reorderBefore + 1 &&
                   harness.engine->setPlaylistCalls == setPlaylistBefore,
-              "audio paused shuffle reorders in place");
+              "audio paused shuffle exit reorders in place");
         Check(harness.session->state() == AudioPlaybackState::Paused &&
                   harness.engine->paused(),
               "audio shuffle while paused stays paused");
@@ -720,7 +780,7 @@ int RunAudioSessionTests() {
         harness.session->TogglePlayPause();
         harness.engine->reorderOk = false;
         const int setPlaylistBefore = harness.engine->setPlaylistCalls;
-        harness.session->ToggleShuffle();
+        harness.session->CyclePlayMode();
         Check(harness.engine->setPlaylistCalls == setPlaylistBefore + 1,
               "audio shuffle fallback rebuilds playlist");
         Check(!harness.engine->lastAutoplay, "audio shuffle fallback starts paused");
@@ -730,6 +790,25 @@ int RunAudioSessionTests() {
         Check(harness.session->state() == AudioPlaybackState::Paused &&
                   harness.engine->paused(),
               "audio shuffle fallback restores paused state");
+    }
+
+    // 重排回退重建同步失败时，错误提示不能被播放模式成功提示覆盖。
+    {
+        Harness harness;
+        harness.Build();
+        OpenThreeTracks(harness);
+        SendEngine(*harness.session, AudioEngineEvent::Type::StartFile,
+                   harness.generation());
+        harness.engine->reorderOk = false;
+        harness.engine->setPlaylistOk = false;
+        harness.session->CyclePlayMode();
+        Check(harness.session->state() == AudioPlaybackState::Error,
+              "audio play mode rebuild failure enters error");
+        Check(harness.session->error_text() == L"播放列表初始化失败",
+              "audio play mode rebuild failure keeps error text");
+        Check(!harness.statuses.empty() &&
+                  harness.statuses.back() == L"播放列表初始化失败",
+              "audio play mode rebuild failure keeps error toast");
     }
 
     // 暂停态删除成功后重建必须保持暂停，不在 StartFile 前恢复出声。
@@ -803,7 +882,6 @@ int RunAudioSessionTests() {
         OpenThreeTracks(harness, L"C:\\Music\\a.flac");
         SendEngine(*harness.session, AudioEngineEvent::Type::StartFile,
                    harness.generation());
-        harness.session->CycleRepeatMode();  // All
         for (int cycle = 0; cycle < 3; ++cycle) {
             SendEngine(*harness.session, AudioEngineEvent::Type::EndFile,
                        harness.generation(), 4);
@@ -841,10 +919,12 @@ int RunAudioSessionTests() {
         Check(harness.session->state() == AudioPlaybackState::OutputUnavailable,
               "audio error state setup");
         const int setPlaylistBefore = harness.engine->setPlaylistCalls;
-        harness.session->ToggleShuffle();
+        const AudioPlayMode modeBefore = harness.session->play_mode();
+        harness.session->CyclePlayMode();
         Check(harness.engine->setPlaylistCalls == setPlaylistBefore &&
-                  harness.session->state() == AudioPlaybackState::OutputUnavailable,
-              "audio error state ignores shuffle rebuild");
+                  harness.session->state() == AudioPlaybackState::OutputUnavailable &&
+                  harness.session->play_mode() == modeBefore,
+              "audio error state ignores play mode cycle");
     }
 
     // 打开不存在的单文件与扫描未命中目标都必须进入明确错误态。

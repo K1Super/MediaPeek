@@ -46,13 +46,24 @@ public:
     bool seeking() const { return seeking_; }
     float seek_preview() const { return seekPreview_; }
     bool volume_popup() const { return volumePopup_; }
+    // 弹层可见状态包含展开与收起过渡帧，绘制使用该状态；命中仍以 volume_popup() 为准。
+    bool volume_popup_visible() const {
+        return volumePopup_ || volumePopupAnimating_ || volumePopupAnim_ > 0.001f;
+    }
+    float volume_popup_anim() const { return volumePopupAnim_; }
+    bool volume_popup_animating() const { return volumePopupAnimating_; }
     bool volume_dragging() const { return volumeDragging_; }
     int hint_target() const { return hintTarget_; }
     bool hint_visible() const { return hintGate_.Visible(); }
+    float play_mode_anim() const { return playModeAnim_; }
+    bool play_mode_animating() const { return playModeAnimating_; }
     bool queue_panel_open() const { return queuePanelOpen_; }
+    float queue_panel_anim() const { return queuePanelAnim_; }
+    bool queue_animating() const { return queuePanelAnimating_ || queueScrollAnimating_; }
     size_t queue_selected() const { return queueSelected_; }
     float queue_scroll_px() const { return queueScrollPx_; }
     int queue_hover_row() const { return queueHoverRow_; }
+    int queue_pressed_row() const { return queuePressedRow_; }
     bool default_player_prompt_visible() const {
         return layout_.defaultPlayerLine.right > layout_.defaultPlayerLine.left;
     }
@@ -73,6 +84,13 @@ private:
     bool CanShowQueueButton() const;
     void ToggleQueuePanel();
     void CloseQueuePanel();
+    void CancelQueuePress();
+    void StartQueuePanelAnimation(bool open);
+    void UpdateQueuePanelAnimation();
+    void SetQueueScrollTarget(float target);
+    void UpdateQueueScrollAnimation();
+    float QueuePanelOffsetX() const;
+    int QueueRowAt(int x, int y) const;
     void EnsureQueueSelectionVisible();
     int QueueHoverRowFromCursor() const;
     void MoveQueueSelection(int delta);
@@ -84,6 +102,11 @@ private:
     void HandleWheel(short delta);
     void ApplyPendingWheel();
     void CloseVolumePopup();
+    void SetVolumePopupOpen(bool open);
+    void StartVolumePopupAnimation(bool open);
+    void UpdateVolumePopupAnimation();
+    void StartPlayModeAnimation();
+    void UpdatePlayModeAnimation();
 
     HWND hwnd_ = nullptr;
     AudioSession& session_;
@@ -106,16 +129,34 @@ private:
     float seekPreview_ = 0.0f;
     bool volumePopup_ = false;
     bool volumeDragging_ = false;
+    bool volumePopupAnimating_ = false;
+    float volumePopupAnim_ = 0.0f;
+    float volumePopupAnimFrom_ = 0.0f;
+    float volumePopupAnimTo_ = 0.0f;
+    ULONGLONG volumePopupAnimStartMs_ = 0;
     bool defaultPlayerPrompt_ = false;
     bool queuePanelOpen_ = false;
+    bool queuePanelAnimating_ = false;
+    float queuePanelAnim_ = 0.0f;
+    float queuePanelAnimFrom_ = 0.0f;
+    float queuePanelAnimTo_ = 0.0f;
+    ULONGLONG queuePanelAnimStartMs_ = 0;
     size_t queueSelected_ = 0;
     float queueScrollPx_ = 0.0f;
+    float queueScrollTargetPx_ = 0.0f;
+    bool queueScrollAnimating_ = false;
+    float queueScrollAnimFrom_ = 0.0f;
+    ULONGLONG queueScrollAnimStartMs_ = 0;
     int queueHoverRow_ = -1;
+    int queuePressedRow_ = -1;
     int queueScrollRemainder_ = 0;
     AudioQueuePanelLayout queuePanelLayout_;
     int hintTarget_ = -1;
     HoverHintGate hintGate_;
     NavigationCoalescer wheel_;
+    bool playModeAnimating_ = false;
+    ULONGLONG playModeAnimStartMs_ = 0;
+    float playModeAnim_ = 1.0f;
 };
 
 }  // namespace mediapeek

@@ -28,6 +28,8 @@ void MainWindow::Render() {
         return;
     }
     UpdateVideoBarAnimation();
+    UpdateVideoRepeatAnimation();
+    UpdateVideoVolumePopupAnimation();
     if (videoEditController_) {
         videoEditController_->UpdateTransition();
     }
@@ -79,10 +81,12 @@ void MainWindow::Render() {
             audioState.pressed = audioController_->pressed();
             audioState.seeking = audioController_->seeking();
             audioState.seekProgress = audioController_->seek_preview();
-            audioState.volumePopup = audioController_->volume_popup();
+            audioState.volumePopup = audioController_->volume_popup_visible();
+            audioState.volumePopupAnim = audioController_->volume_popup_anim();
             audioState.volumeDragging = audioController_->volume_dragging();
             audioState.hintVisible = audioController_->hint_visible();
             audioState.hintTarget = audioController_->hint_target();
+            audioState.playModeAnim = audioController_->play_mode_anim();
         }
         if (audioSession_) {
             const AudioTrackInfo* track = audioSession_->current_track();
@@ -108,8 +112,7 @@ void MainWindow::Render() {
                     : 0.0f;
             audioState.volume = audioSession_->volume();
             audioState.muted = audioSession_->muted();
-            audioState.shuffle = audioSession_->shuffle();
-            audioState.repeat = audioSession_->repeat_mode();
+            audioState.playMode = audioSession_->play_mode();
             audioState.state = audioSession_->state();
             audioState.errorText = audioSession_->error_text();
             audioState.canNext = audioSession_->can_go_next();
@@ -119,9 +122,11 @@ void MainWindow::Render() {
             audioState.showDefaultPlayerPrompt =
                 audioController_->default_player_prompt_visible();
             audioState.queuePanelOpen = audioController_->queue_panel_open();
+            audioState.queuePanelAnim = audioController_->queue_panel_anim();
             audioState.queueSelected = audioController_->queue_selected();
             audioState.queueScrollPx = audioController_->queue_scroll_px();
             audioState.queueHoverRow = audioController_->queue_hover_row();
+            audioState.queuePressedRow = audioController_->queue_pressed_row();
         }
         audioState.queue = audioSession_ ? &audioSession_->queue() : nullptr;
         audioState.hasCover = audioCoverBitmap_ != nullptr;
@@ -237,6 +242,8 @@ void MainWindow::Render() {
         // 编辑底栏接管底部区域时清空标准栏交互状态，视觉沿用既有收起动画滑出，
         // 避免底栏在进入编辑的瞬间整条消失。
         volumePopup_ = false;
+        volumePopupAnimating_ = false;
+        volumePopupAnim_ = 0.0f;
         volumeDragging_ = false;
         speedPopup_ = false;
         speedHover_ = -1;
@@ -257,21 +264,46 @@ void MainWindow::Render() {
         !audioMode && editController_ &&
         (editController_->cropping() || editController_->saving());
     std::wstring counterText;
+    bool silentCounterUpdate = false;
     if (!editOverlayBusy) {
         if (audioMode) {
             const AudioPlaybackState audioState =
                 audioSession_ ? audioSession_->state() : AudioPlaybackState::Empty;
+            const AudioPlayMode playMode =
+                audioSession_ ? audioSession_->play_mode() : AudioPlayMode::Loop;
+            if (!audioPlayModeCounterSeeded_) {
+                audioPlayModeCounterSeeded_ = true;
+                lastAudioPlayMode_ = playMode;
+            } else if (playMode != lastAudioPlayMode_) {
+                lastAudioPlayMode_ = playMode;
+                audioPlayModeCounterPending_ = true;
+            }
+            const bool transacting =
+                audioState == AudioPlaybackState::Loading ||
+                audioState == AudioPlaybackState::Deleting ||
+                audioState == AudioPlaybackState::AwaitingDeleteConfirm;
+            const bool modeAnimating =
+                audioController_ && audioController_->play_mode_animating();
+            if (audioPlayModeCounterPending_ || modeAnimating) {
+                silentCounterUpdate = true;
+                // 待动效与重建都结束后用当帧序号静默对齐基线，下次真实切曲才会重新提示。
+                if (audioPlayModeCounterPending_ && !modeAnimating && !transacting) {
+                    audioPlayModeCounterPending_ = false;
+                }
+            }
             // 删除/加载期间隐藏计数器，避免序号在事务中跳变。
-            if (audioState != AudioPlaybackState::Loading &&
-                audioState != AudioPlaybackState::Deleting &&
-                audioState != AudioPlaybackState::AwaitingDeleteConfirm) {
+            if (!transacting) {
                 counterText = AudioIndexText();
             }
         } else {
             counterText = IndexText();
         }
     }
-    counter_.SetText(std::move(counterText));
+    if (silentCounterUpdate) {
+        counter_.SetTextSilently(std::move(counterText));
+    } else {
+        counter_.SetText(std::move(counterText));
+    }
     chrome.counter = counter_.text();
     chrome.counterOpacity = counter_.opacity();
     chrome.status = status_.text();
@@ -282,7 +314,8 @@ void MainWindow::Render() {
     chrome.pressed = chrome_.pressed();
     chrome.videoHover = videoHover_;
     chrome.videoPressed = videoPressed_;
-    chrome.volumePopup = volumePopup_;
+    chrome.volumePopup = VideoVolumePopupVisible();
+    chrome.volumePopupAnim = volumePopupAnim_;
     chrome.speedPopup = speedPopup_;
     chrome.speedHover = speedHover_;
     chrome.videoBarOpacity = videoBarOpacity_;
@@ -306,6 +339,7 @@ void MainWindow::Render() {
         chrome.volume = video->Volume();
         chrome.muted = video->Muted();
         chrome.repeat = video->RepeatEnabled();
+        chrome.repeatAnim = videoRepeatAnim_;
         chrome.speed = video->Speed();
     }
     chromePainted_ = uiRenderer_.DrawChrome(chrome);
@@ -366,7 +400,7 @@ void MainWindow::Render() {
         }
     }
     // 动画未结束时链接下一帧，形成与呈现节拍同步的连续动画。
-    RequestVideoBarAnimationFrame();
+    RequestAnimationFrame();
 }
 
 std::wstring MainWindow::IndexText() const {

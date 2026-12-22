@@ -12,6 +12,8 @@ class MediaCounter {
 public:
     void Attach(HWND hwnd, UINT timerId, std::function<void()> onChanged);
     void SetText(std::wstring text);
+    // 静默同步文本：不触发显示，若正在显示则立即收起。
+    void SetTextSilently(std::wstring text);
     void OnTimer();
 
     const std::wstring& text() const { return text_; }

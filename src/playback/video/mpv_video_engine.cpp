@@ -11,6 +11,7 @@
 #include "foundation/diagnostics/perf_log.h"
 #include "foundation/platform/win32_error.h"
 #include "domain/video/playback/video_command_timeout.h"
+#include "domain/video/playback/video_seek_state.h"
 
 namespace mediapeek {
 namespace {
@@ -244,7 +245,6 @@ bool MpvVideoEngine::Open(const std::wstring& path, VideoRequestId requestId,
     eofReached_ = false;
     eofNotified_ = false;
     fileStarted_ = false;
-    renderedFrame_ = false;
     framePending_ = false;
     loadFailed_ = false;
     loadErrorCode_ = 0;
@@ -254,6 +254,11 @@ bool MpvVideoEngine::Open(const std::wstring& path, VideoRequestId requestId,
     videoHeight_ = 0;
     videoRotation_ = 0;
     requestId_ = requestId;
+    // 新文件不继承旧文件尚未执行的定位目标，避免迟到回复把旧目标下发到新视频。
+    {
+        std::lock_guard<std::mutex> seekLock(seekMutex_);
+        ClearSeekStateLocked();
+    }
     bool issueLoad = false;
     {
         std::lock_guard<std::mutex> lock(loadMutex_);
@@ -291,7 +296,6 @@ void MpvVideoEngine::Stop() {
     eofReached_ = false;
     eofNotified_ = false;
     fileStarted_ = false;
-    renderedFrame_ = false;
     framePending_ = true;
     loadFailed_ = false;
     loadErrorCode_ = 0;
@@ -323,7 +327,6 @@ void MpvVideoEngine::Stop() {
 void MpvVideoEngine::DetachRenderContext() {
     active_ = false;
     fileStarted_ = false;
-    renderedFrame_ = false;
     framePending_ = false;
     if (renderContext_ != nullptr) {
         assert(renderThreadId_ == 0 || GetCurrentThreadId() == renderThreadId_);
@@ -354,22 +357,19 @@ void MpvVideoEngine::RetagRequest(VideoRequestId requestId) {
     }
 }
 
-void MpvVideoEngine::RenderFrame(ID3D11Texture2D* texture, bool force) {
+bool MpvVideoEngine::RenderFrame(ID3D11Texture2D* texture, bool force) {
     if (renderContext_ == nullptr || texture == nullptr) {
-        return;
+        return false;
     }
     assert(renderThreadId_ == 0 || GetCurrentThreadId() == renderThreadId_);
     // 新文件尚未 START_FILE 时不得触碰 mpv 渲染上下文：加载期间的重配可能阻塞 UI 线程。
     if (!active_ || faulted_ || !fileStarted_) {
-        return;
+        return false;
     }
     const uint64_t updateFlags = api_.render_context_update(renderContext_);
-    if ((updateFlags & MPV_RENDER_UPDATE_FRAME) == 0 && !force) {
-        return;
-    }
-    // 不等待 FILE_LOADED，否则会阻塞 mpv 的渲染推进并放大切换延迟。
-    if (!fileStarted_) {
-        return;
+    const bool hasNewFrame = (updateFlags & MPV_RENDER_UPDATE_FRAME) != 0;
+    if (!hasNewFrame && !force) {
+        return false;
     }
     mpv_d3d11_fbo fbo{};
     fbo.tex = texture;
@@ -381,9 +381,7 @@ void MpvVideoEngine::RenderFrame(ID3D11Texture2D* texture, bool force) {
         {MPV_RENDER_PARAM_INVALID, nullptr},
     };
     const int renderResult = api_.render_context_render(renderContext_, params);
-    if (renderResult >= 0 && (updateFlags & MPV_RENDER_UPDATE_FRAME) != 0) {
-        renderedFrame_ = true;
-    }
+    return renderResult >= 0 && hasNewFrame;
 }
 
 void MpvVideoEngine::ReportSwap() {
@@ -402,7 +400,6 @@ void MpvVideoEngine::MarkFaulted() {
     faulted_ = true;
     active_ = false;
     fileStarted_ = false;
-    renderedFrame_ = false;
     requestId_ = kInvalidVideoRequestId;
     loadDeadlineMs_ = 0;
     loadWatchdogRequestId_ = kInvalidVideoRequestId;
@@ -456,22 +453,14 @@ void MpvVideoEngine::SetPaused(bool paused) {
                  static_cast<WPARAM>(requestId_.load()), 0);
 }
 
-void MpvVideoEngine::SeekRelative(double seconds) {
+void MpvVideoEngine::SeekAbsolute(double seconds) {
     if (mpv_ == nullptr || !active_ || faulted_) {
         return;
     }
-    SeekAbsolute(position_.load() + seconds, false);
-}
-
-void MpvVideoEngine::SeekAbsolute(double seconds, bool exact) {
-    if (mpv_ == nullptr || !active_ || faulted_) {
-        return;
-    }
-    const double target = std::max(0.0, seconds);
+    const double target = std::isfinite(seconds) ? std::max(0.0, seconds) : 0.0;
     {
         std::lock_guard<std::mutex> lock(seekMutex_);
         pendingSeekTarget_ = target;
-        pendingSeekExact_ = exact;
         seekPending_ = true;
         if (!seekInFlight_) {
             DispatchSeekLocked();
@@ -804,9 +793,7 @@ void MpvVideoEngine::DispatchSeekLocked() {
     char value[32]{};
     snprintf(value, sizeof(value), "%.3f", pendingSeekTarget_);
     const char* argv[] = {
-        "seek", value,
-        pendingSeekExact_ ? "absolute+exact" : "absolute+keyframes",
-        nullptr,
+        "seek", value, kVideoSeekCommandFlags, nullptr,
     };
     seekCommandId_ = nextCommandId_.fetch_add(1, std::memory_order_relaxed);
     if (api_.command_async(mpv_, seekCommandId_, argv) >= 0) {
@@ -815,8 +802,10 @@ void MpvVideoEngine::DispatchSeekLocked() {
         seekDeadlineMs_ = NowMs() + 5000;
     } else {
         seekInFlight_ = false;
+        seekCommandId_ = 0;
         seekPending_ = false;
         seekDeadlineMs_ = 0;
+        PostEvent(kVideoSeekFailedEvent, requestId_.load());
     }
 }
 
@@ -828,7 +817,6 @@ void MpvVideoEngine::ClearSeekStateLocked() {
 }
 
 void MpvVideoEngine::HandleCommandReply(uint64_t replyUserdata, int errorCode) {
-    (void)errorCode;
     std::lock_guard<std::mutex> lock(seekMutex_);
     if (!seekInFlight_ || replyUserdata != seekCommandId_) {
         return;
@@ -836,6 +824,12 @@ void MpvVideoEngine::HandleCommandReply(uint64_t replyUserdata, int errorCode) {
     seekInFlight_ = false;
     seekCommandId_ = 0;
     seekDeadlineMs_ = 0;
+    if (errorCode < 0) {
+        // 定位被播放核心拒绝：丢弃挂起目标并回报界面回滚乐观位置。
+        seekPending_ = false;
+        PostEvent(kVideoSeekFailedEvent, requestId_.load());
+        return;
+    }
     DispatchSeekLocked();
 }
 
@@ -848,7 +842,11 @@ void MpvVideoEngine::CheckCommandTimeout() {
             seekInFlight_ = false;
             seekCommandId_ = 0;
             seekDeadlineMs_ = 0;
-            DispatchSeekLocked();
+            if (seekPending_) {
+                DispatchSeekLocked();
+            } else {
+                PostEvent(kVideoSeekFailedEvent, requestId_.load());
+            }
             seekTimedOut = true;
         }
     }
@@ -866,7 +864,6 @@ void MpvVideoEngine::CheckCommandTimeout() {
     faulted_ = true;
     active_ = false;
     fileStarted_ = false;
-    renderedFrame_ = false;
     {
         std::lock_guard<std::mutex> seekLock(seekMutex_);
         ClearSeekStateLocked();

@@ -382,7 +382,7 @@ void VideoEditController::ExitEdit(bool apply) {
         dirty_ = state_.hasCrop || state_.hasTrim;
         ApplyTrimRangeToPresenter();
         if (video != nullptr && state_.hasTrim && trimChanged) {
-            video->SeekTo(trimIn_, true);
+            video->SeekTo(trimIn_);
         }
         if (video != nullptr) {
             video->SetPaused(true);
@@ -435,7 +435,7 @@ void VideoEditController::ShowTrimTool() {
     trimPressed_ = TrimPart::None;
     if (VideoPresenter* video = session_.video()) {
         video->SetPaused(true);
-        video->SeekTo(trimIn_, true);
+        video->SeekTo(trimIn_);
     }
     RequestRender();
 }
@@ -774,7 +774,7 @@ void VideoEditController::OnVideoRestored() {
         video->SetCropCanvas(true);
         ApplyTrimRangeToPresenter();
         if (trimPanel_) {
-            video->SeekTo(trimIn_, true);
+            video->SeekTo(trimIn_);
         }
     }
 }

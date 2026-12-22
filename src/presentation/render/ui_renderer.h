@@ -109,6 +109,8 @@ struct ChromePaintState {
     VideoBarHit videoHover = VideoBarHit::None;
     VideoBarHit videoPressed = VideoBarHit::None;
     bool volumePopup = false;
+    // 音量弹层展开/收起进度：0..1，1 表示已完全展开。
+    float volumePopupAnim = 1.0f;
     float videoBarOpacity = 0.0f;
     bool videoHintVisible = false;
     // 自绘右键菜单：锚点为客户区坐标，悬停/按压为菜单项原始表下标。
@@ -123,6 +125,8 @@ struct ChromePaintState {
     double volume = 100.0;
     bool muted = false;
     bool repeat = false;
+    // 视频循环开关切换弹跳进度：0..1，1 表示已落位。
+    float repeatAnim = 1.0f;
     double speed = 1.0;
     bool speedPopup = false;
     int speedHover = -1;
