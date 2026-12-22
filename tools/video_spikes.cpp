@@ -20,8 +20,8 @@
 #include <thread>
 #include <vector>
 
-#include "diagnostics/perf.h"
-#include "video/mpv_api.h"
+#include "foundation/diagnostics/perf.h"
+#include "foundation/mpv/mpv_api.h"
 
 namespace mediapeek {
 MpvApi g_api;

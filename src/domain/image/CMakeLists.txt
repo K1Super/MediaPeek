@@ -1,0 +1,26 @@
+mediapeek_layer_library(mediapeek_image
+    SOURCES
+        wic_decoder.cpp
+        jpeg_header_probe.cpp
+        exif_transform.cpp
+        jpeg_lossless.cpp
+        metadata_fixer.cpp
+        wic_transform.cpp
+        save_render.cpp
+        image_loader.cpp
+    EXTERNAL_SOURCES
+        "${PROJECT_SOURCE_DIR}/third_party/jpeg-turbo/src/transupp.c"
+    DEPS
+        mediapeek_foundation
+    PRIVATE_DEPS
+        jpeg_static_imported
+        windowscodecs
+        ole32
+        d2d1
+        d3d11
+        dxgi
+        propsys
+    PRIVATE_INCLUDES
+        "${PROJECT_SOURCE_DIR}/third_party/jpeg-turbo/src"
+        "${JPEG_TURBO_BINARY_DIR}"
+)

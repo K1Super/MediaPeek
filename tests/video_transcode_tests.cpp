@@ -22,14 +22,14 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
-#include "platform/file_commit.h"
-#include "platform/path_utils.h"
-#include "platform/temp_journal.h"
-#include "video/edit/video_edit_state.h"
-#include "video/edit/video_probe.h"
-#include "video/export/ffmpeg_runtime.h"
-#include "video/export/video_export_plan.h"
-#include "video/export/video_transcoder.h"
+#include "foundation/platform/file_commit.h"
+#include "foundation/platform/path_utils.h"
+#include "foundation/platform/temp_journal.h"
+#include "domain/video/edit/video_edit_state.h"
+#include "domain/video/edit/video_probe.h"
+#include "domain/video/export/ffmpeg_runtime.h"
+#include "domain/video/export/video_export_plan.h"
+#include "domain/video/export/video_transcoder.h"
 
 namespace {
 

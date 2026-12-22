@@ -12,7 +12,7 @@ RequestExecutionLevel user
   !define FILE_VERSION "1.0.2.6"
 !endif
 !ifndef SOURCE_DIR
-  !define SOURCE_DIR "..\build\Release"
+  !define SOURCE_DIR "..\build\bin\Release"
 !endif
 !ifndef OUTPUT_DIR
   !define OUTPUT_DIR "..\dist"
@@ -44,6 +44,7 @@ VIAddVersionKey "LegalCopyright" "MediaPeek"
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_NOAUTOCLOSE
+!define MUI_FINISHPAGE_TEXT "MediaPeek 已安装完成。$\r$\n$\r$\n提示：若将 MediaPeek 设为默认播放器，Windows 会在音频文件缩略图右下角叠加本应用图标角标；卸载后系统可能仍指向已删除的关联项，此时双击音频文件会回落到“打开方式”选择。"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -136,9 +137,19 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "Software\Classes\MediaPeek.Image"
   DeleteRegKey HKCU "Software\Classes\MediaPeek.Video"
+  DeleteRegKey HKCU "Software\Classes\MediaPeek.Audio"
   DeleteRegKey HKCU "Software\Classes\Applications\MediaPeek.exe"
-  DeleteRegKey HKCU "Software\MediaPeek"
+  DeleteRegKey HKCU "Software\MediaPeek\Capabilities"
+  DeleteRegKey /ifempty HKCU "Software\MediaPeek"
   DeleteRegValue HKCU "Software\RegisteredApplications" "MediaPeek"
+
+  DeleteRegValue HKCU "Software\Classes\.flac\OpenWithProgids" "MediaPeek.Audio"
+  DeleteRegValue HKCU "Software\Classes\.mp3\OpenWithProgids" "MediaPeek.Audio"
+  DeleteRegValue HKCU "Software\Classes\.m4a\OpenWithProgids" "MediaPeek.Audio"
+  DeleteRegValue HKCU "Software\Classes\.ogg\OpenWithProgids" "MediaPeek.Audio"
+  DeleteRegValue HKCU "Software\Classes\.opus\OpenWithProgids" "MediaPeek.Audio"
+  DeleteRegValue HKCU "Software\Classes\.wav\OpenWithProgids" "MediaPeek.Audio"
+  DeleteRegValue HKCU "Software\Classes\.wma\OpenWithProgids" "MediaPeek.Audio"
 
   DeleteRegValue HKCU "Software\Classes\.jpg\OpenWithProgids" "MediaPeek.Image"
   DeleteRegValue HKCU "Software\Classes\.jpeg\OpenWithProgids" "MediaPeek.Image"

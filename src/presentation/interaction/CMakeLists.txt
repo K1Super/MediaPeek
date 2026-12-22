@@ -1,0 +1,10 @@
+mediapeek_layer_library(mediapeek_interaction
+    SOURCES
+        view_state.cpp
+        navigation_coalescer.cpp
+        video_input.cpp
+    DEPS
+        mediapeek_design
+    PRIVATE_DEPS
+        d2d1
+)

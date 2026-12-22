@@ -1,0 +1,10 @@
+mediapeek_layer_library(mediapeek_edit
+    SOURCES
+        crop_geometry.cpp
+        edit_geometry.cpp
+        save_pipeline.cpp
+    DEPS
+        mediapeek_image
+    PRIVATE_DEPS
+        d2d1
+)

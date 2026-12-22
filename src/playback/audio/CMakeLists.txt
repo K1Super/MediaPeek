@@ -1,0 +1,15 @@
+mediapeek_layer_library(mediapeek_audio_engine
+    SOURCES
+        mpv_audio_engine.cpp
+        cover_cache.cpp
+        audio_output.cpp
+    DEPS
+        mediapeek_audio_core
+        mediapeek_mpv
+        mediapeek_image
+    PRIVATE_DEPS
+        windowscodecs
+        ole32
+        uuid
+        shlwapi
+)

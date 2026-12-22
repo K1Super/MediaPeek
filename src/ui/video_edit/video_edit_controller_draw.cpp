@@ -9,10 +9,10 @@
 #include <cstdio>
 #include <cwchar>
 
-#include "ui/edit_icons.h"
-#include "ui/media_session.h"
-#include "ui/ui_theme.h"
-#include "ui/video_presenter.h"
+#include "presentation/design/edit_icons.h"
+#include "ui/session/media_session.h"
+#include "presentation/design/ui_theme.h"
+#include "ui/video/video_presenter.h"
 
 namespace mediapeek {
 namespace {

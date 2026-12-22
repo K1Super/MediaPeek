@@ -5,8 +5,8 @@
 #include <chrono>
 #include <utility>
 
-#include "diagnostics/perf_log.h"
-#include "shell/association.h"
+#include "foundation/diagnostics/perf_log.h"
+#include "foundation/shell/association.h"
 
 namespace mediapeek {
 namespace {

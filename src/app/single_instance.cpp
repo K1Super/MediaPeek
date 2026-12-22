@@ -5,7 +5,7 @@
 #include <cstring>
 #include <vector>
 
-#include "app/app_messages.h"
+#include "foundation/messages/app_messages.h"
 
 namespace mediapeek {
 namespace {

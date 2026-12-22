@@ -7,11 +7,11 @@
 #include <mutex>
 #include <utility>
 
-#include "app/app_messages.h"
-#include "diagnostics/perf.h"
-#include "diagnostics/perf_log.h"
-#include "ui/media_session.h"
-#include "ui/video_presenter.h"
+#include "foundation/messages/app_messages.h"
+#include "foundation/diagnostics/perf.h"
+#include "foundation/diagnostics/perf_log.h"
+#include "ui/session/media_session.h"
+#include "ui/video/video_presenter.h"
 
 namespace mediapeek {
 

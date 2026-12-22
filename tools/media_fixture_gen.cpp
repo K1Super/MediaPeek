@@ -22,8 +22,8 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 
-#include "platform/path_utils.h"
-#include "video/export/ffmpeg_runtime.h"
+#include "foundation/platform/path_utils.h"
+#include "domain/video/export/ffmpeg_runtime.h"
 
 namespace {
 

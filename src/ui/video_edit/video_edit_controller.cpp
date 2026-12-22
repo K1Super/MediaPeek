@@ -8,19 +8,19 @@
 #include <cstring>
 #include <utility>
 
-#include "app/app_messages.h"
-#include "diagnostics/perf.h"
-#include "diagnostics/perf_log.h"
-#include "platform/file_commit.h"
-#include "platform/path_utils.h"
-#include "platform/temp_journal.h"
-#include "shell/file_dialog.h"
-#include "ui/media_session.h"
-#include "ui/ui_theme.h"
-#include "ui/video_presenter.h"
-#include "video/edit/video_edit_state.h"
-#include "video/export/encoder_select.h"
-#include "video/export/video_transcoder.h"
+#include "foundation/messages/app_messages.h"
+#include "foundation/diagnostics/perf.h"
+#include "foundation/diagnostics/perf_log.h"
+#include "foundation/platform/file_commit.h"
+#include "foundation/platform/path_utils.h"
+#include "foundation/platform/temp_journal.h"
+#include "foundation/shell/file_dialog.h"
+#include "ui/session/media_session.h"
+#include "presentation/design/ui_theme.h"
+#include "ui/video/video_presenter.h"
+#include "domain/video/edit/video_edit_state.h"
+#include "domain/video/export/encoder_select.h"
+#include "domain/video/export/video_transcoder.h"
 
 namespace mediapeek {
 namespace {

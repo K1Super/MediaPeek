@@ -4,13 +4,13 @@
 
 #include <utility>
 
-#include "app/app_messages.h"
-#include "platform/file_commit.h"
-#include "platform/path_utils.h"
-#include "platform/temp_journal.h"
-#include "ui/media_session.h"
-#include "ui/video_presenter.h"
-#include "video/export/video_transcoder.h"
+#include "foundation/messages/app_messages.h"
+#include "foundation/platform/file_commit.h"
+#include "foundation/platform/path_utils.h"
+#include "foundation/platform/temp_journal.h"
+#include "ui/session/media_session.h"
+#include "ui/video/video_presenter.h"
+#include "domain/video/export/video_transcoder.h"
 
 namespace mediapeek {
 

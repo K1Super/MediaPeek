@@ -1,0 +1,25 @@
+mediapeek_layer_library(mediapeek_foundation
+    SOURCES
+        platform/path_utils.cpp
+        platform/file_commit.cpp
+        platform/temp_journal.cpp
+        platform/media_keys.cpp
+        diagnostics/perf_log.cpp
+        diagnostics/ui_stall_monitor.cpp
+        diagnostics/video_switch_trace.cpp
+        shell/association.cpp
+        shell/association_registry_win32.cpp
+        shell/association_sync.cpp
+        shell/default_player.cpp
+        shell/delete_service.cpp
+        shell/file_dialog.cpp
+    DEPS
+        advapi32
+        shell32
+        ole32
+        uuid
+        shlwapi
+        windowsapp
+)
+
+add_subdirectory(mpv)

@@ -4,8 +4,8 @@
 #include <cstdio>
 #include <string>
 
-#include "diagnostics/perf.h"
-#include "image/wic_decoder.h"
+#include "foundation/diagnostics/perf.h"
+#include "domain/image/wic_decoder.h"
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) {

@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$sourceDir = Join-Path $root 'build\Release'
+$sourceDir = Join-Path $root 'build\bin\Release'
 if (-not $OutputDir) {
     $OutputDir = Join-Path $root 'dist'
 }

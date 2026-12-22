@@ -1,0 +1,17 @@
+mediapeek_layer_library(mediapeek_audio_core
+    SOURCES
+        audio_format.cpp
+        audio_queue.cpp
+        audio_scan.cpp
+        audio_session.cpp
+        audio_session_engine.cpp
+        audio_session_delete.cpp
+        tags/tag_util.cpp
+        tags/lossless_tags.cpp
+        tags/mp3_tags.cpp
+        tags/m4a_tags.cpp
+        tags/ogg_tags.cpp
+        tags/asf_tags.cpp
+    DEPS
+        mediapeek_foundation
+)

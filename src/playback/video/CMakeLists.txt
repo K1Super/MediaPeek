@@ -1,0 +1,10 @@
+mediapeek_layer_library(mediapeek_video_engine
+    SOURCES
+        mpv_video_engine.cpp
+    DEPS
+        mediapeek_video
+        mediapeek_mpv
+    PRIVATE_DEPS
+        d3d11
+        dxgi
+)

@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "app/single_instance.h"
-#include "ui/main_window.h"
+#include "ui/shell/main_window.h"
 
 namespace mediapeek {
 

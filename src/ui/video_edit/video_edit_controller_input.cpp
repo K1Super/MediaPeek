@@ -5,9 +5,9 @@
 #include <algorithm>
 #include <cmath>
 
-#include "app/app_messages.h"
-#include "ui/media_session.h"
-#include "ui/video_presenter.h"
+#include "foundation/messages/app_messages.h"
+#include "ui/session/media_session.h"
+#include "ui/video/video_presenter.h"
 
 namespace mediapeek {
 namespace {

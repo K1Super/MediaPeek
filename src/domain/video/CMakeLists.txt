@@ -1,0 +1,19 @@
+mediapeek_layer_library(mediapeek_video
+    SOURCES
+        edit/video_edit_state.cpp
+        edit/video_probe.cpp
+        export/ffmpeg_runtime.cpp
+        export/encoder_select.cpp
+        export/filter_graph.cpp
+        export/h264_encoder.cpp
+        export/video_transcoder.cpp
+        export/video_export_plan.cpp
+        playback/presentation_clock.cpp
+        playback/video_switch_gate.cpp
+    DEPS
+        mediapeek_foundation
+    PRIVATE_DEPS
+        ${FFMPEG_TARGETS}
+    PRIVATE_SYSTEM_INCLUDES
+        "${FFMPEG_ROOT}/include"
+)

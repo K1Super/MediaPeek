@@ -11,8 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include "shell/association_registry_win32.h"
-#include "shell/association_sync.h"
+#include "foundation/shell/association_registry_win32.h"
+#include "foundation/shell/association_sync.h"
+#include "foundation/shell/default_player.h"
 
 namespace {
 
@@ -34,6 +35,12 @@ constexpr wchar_t kCommandKey[] =
 constexpr wchar_t kLegacyApplicationKey[] =
     L"Software\\Classes\\Applications\\MediaPeek.exe";
 constexpr wchar_t kEditKey[] = L"Software\\MediaPeek\\Edit";
+constexpr wchar_t kCapabilitiesKey[] = L"Software\\MediaPeek\\Capabilities";
+constexpr wchar_t kFileAssociationsKey[] =
+    L"Software\\MediaPeek\\Capabilities\\FileAssociations";
+constexpr wchar_t kRegisteredApplicationsKey[] = L"Software\\RegisteredApplications";
+constexpr wchar_t kAudioProgId[] = L"MediaPeek.Audio";
+constexpr wchar_t kAudioProgIdKey[] = L"Software\\Classes\\MediaPeek.Audio";
 constexpr wchar_t kFileExtsRoot[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts";
 
@@ -101,6 +108,22 @@ public:
         }
         if (errorReadKeys_.find(key) != errorReadKeys_.end()) {
             return {RegistryReadState::Error, {}};
+        }
+        const auto valueIt = keyIt->second.values.find(name);
+        if (valueIt == keyIt->second.values.end()) {
+            return {RegistryReadState::Missing, {}};
+        }
+        if (valueIt->second.type != REG_SZ) {
+            return {RegistryReadState::TypeMismatch, {}};
+        }
+        return {RegistryReadState::Value, valueIt->second.data};
+    }
+
+    RegistryReadResult ReadValueHklm(const std::wstring& key,
+                                     const std::wstring& name) override {
+        const auto keyIt = hklmKeys_.find(key);
+        if (keyIt == hklmKeys_.end()) {
+            return {RegistryReadState::Missing, {}};
         }
         const auto valueIt = keyIt->second.values.find(name);
         if (valueIt == keyIt->second.values.end()) {
@@ -183,6 +206,11 @@ public:
         keys_[key].values[name] = FakeValue{data, type};
     }
 
+    void SetHklmValue(const std::wstring& key, const std::wstring& name,
+                      const std::wstring& data, DWORD type = REG_SZ) {
+        hklmKeys_[key].values[name] = FakeValue{data, type};
+    }
+
     void RemoveValue(const std::wstring& key, const std::wstring& name) {
         const auto keyIt = keys_.find(key);
         if (keyIt != keys_.end()) {
@@ -227,6 +255,7 @@ public:
 
 private:
     std::map<std::wstring, FakeKey, CaseInsensitiveLess> keys_;
+    std::map<std::wstring, FakeKey, CaseInsensitiveLess> hklmKeys_;
     std::set<std::wstring, CaseInsensitiveLess> failWriteKeys_;
     std::set<std::wstring, CaseInsensitiveLess> errorReadKeys_;
     bool failAllWrites_ = false;
@@ -239,6 +268,7 @@ AssociationTarget MakeTarget(const std::wstring& executablePath,
     target.applicationName = applicationName;
     target.imageExtensions = {L".jpg", L".png"};
     target.videoExtensions = {L".mp4"};
+    target.audioExtensions = {L".flac"};
     return target;
 }
 
@@ -259,7 +289,7 @@ void TestInitialRegistration() {
     const AssociationTarget target = MakeTarget(L"C:\\Apps\\MediaPeek.exe");
     const AssociationSyncResult result = RunSync(registry, target);
 
-    Check(result.writes == 5, "initial registration writes");
+    Check(result.writes == 14, "initial registration writes");
     Check(result.deletes == 0, "initial registration deletes");
     Check(result.failures == 0, "initial registration failures");
     Check(result.notifyRequired, "initial registration notify");
@@ -270,13 +300,22 @@ void TestInitialRegistration() {
     Check(registry.HasValue(kSupportedTypesKey, L".jpg"), "jpg supported");
     Check(registry.HasValue(kSupportedTypesKey, L".png"), "png supported");
     Check(registry.HasValue(kSupportedTypesKey, L".mp4"), "mp4 supported");
+    Check(registry.HasValue(kSupportedTypesKey, L".flac"), "flac supported");
     Check(!registry.HasValue(kSupportedTypesKey, L"jpg"), "dotless jpg absent");
     Check(!registry.HasKey(std::wstring(kAppKey) + L"\\DefaultIcon"),
           "default icon not created");
-    Check(!registry.HasKey(L"Software\\MediaPeek\\Capabilities"),
-          "capabilities not created");
-    Check(!registry.HasValue(L"Software\\RegisteredApplications", L"MediaPeek"),
-          "registered applications not created");
+    Check(registry.HasKey(kCapabilitiesKey), "capabilities created");
+    Check(registry.GetValue(kFileAssociationsKey, L".flac") == kAudioProgId,
+          "audio file association declared");
+    Check(registry.HasValue(kRegisteredApplicationsKey, L"MediaPeek"),
+          "registered applications created");
+    Check(registry.HasKey(kAudioProgIdKey), "audio progid created");
+    Check(registry.GetValue(std::wstring(kAudioProgIdKey) + L"\\shell\\open\\command", L"") ==
+              L"\"C:\\Apps\\MediaPeek.exe\" \"%1\"",
+          "audio progid command");
+    Check(registry.HasValue(L"Software\\Classes\\.flac\\OpenWithProgids", kAudioProgId),
+          "audio open with progid");
+    Check(!registry.HasKey(kFileExtsRoot), "user choice never written");
 }
 
 void TestSteadyState() {
@@ -362,13 +401,16 @@ void TestCommandChanges() {
 
     const AssociationSyncResult moved = RunSync(
         registry, MakeTarget(L"C:\\B\\MediaPeek.exe"), executableExists);
-    Check(moved.writes == 1, "command moved writes");
+    Check(moved.writes == 3, "command moved writes");
     Check(!moved.notifyRequired, "existing old target stays silent");
+    Check(registry.GetValue(std::wstring(kAudioProgIdKey) + L"\\shell\\open\\command", L"") ==
+              L"\"C:\\B\\MediaPeek.exe\" \"%1\"",
+          "audio progid command moved");
 
     existingPaths.erase(L"C:\\B\\MediaPeek.exe");
     const AssociationSyncResult missing = RunSync(
         registry, MakeTarget(L"C:\\C\\MediaPeek.exe"), executableExists);
-    Check(missing.writes == 1, "command missing writes");
+    Check(missing.writes == 3, "command missing writes");
     Check(missing.notifyRequired, "missing old target notify");
 
     registry.RemoveValue(kCommandKey, L"");
@@ -394,19 +436,24 @@ void TestLegacyCleanup() {
 
     const AssociationTarget target = MakeTarget(L"C:\\Apps\\MediaPeek.exe");
     const AssociationSyncResult result = RunSync(registry, target);
-    Check(result.deletes >= 7, "legacy cleanup deletes");
+    Check(result.deletes == 5, "legacy cleanup deletes");
+    Check(result.writes == 12, "legacy cleanup writes");
     Check(result.notifyRequired, "legacy cleanup notify");
     Check(!registry.HasKey(L"Software\\Classes\\MediaPeek.Image"), "image progid removed");
     Check(!registry.HasKey(L"Software\\Classes\\MediaPeek.Video"), "video progid removed");
     Check(!registry.HasKey(std::wstring(kAppKey) + L"\\DefaultIcon"),
           "default icon removed");
-    Check(!registry.HasKey(L"Software\\MediaPeek\\Capabilities"),
-          "capabilities removed");
-    Check(!registry.HasValue(L"Software\\RegisteredApplications", L"MediaPeek"),
-          "registered application removed");
+    Check(registry.HasKey(kCapabilitiesKey), "capabilities preserved");
+    Check(registry.GetValue(kCapabilitiesKey, L"ApplicationDescription").size() > 0,
+          "capabilities description ensured");
+    Check(registry.HasValue(kRegisteredApplicationsKey, L"MediaPeek"),
+          "registered application preserved");
     Check(!registry.HasValue(L"Software\\Classes\\.jpg\\OpenWithProgids",
                              L"MediaPeek.Image"),
           "image open-with value removed");
+    Check(!registry.HasValue(L"Software\\Classes\\.mp4\\OpenWithProgids",
+                             L"MediaPeek.Video"),
+          "video open-with value removed");
     Check(registry.GetValue(kEditKey, L"SkipOverwriteConfirmation") == L"1",
           "edit preserved after cleanup");
     Check(registry.HasKey(L"Software\\MediaPeek"), "settings root kept after cleanup");
@@ -444,7 +491,7 @@ void TestRenamedExecutable() {
         MakeTarget(L"C:\\Apps\\Renamed.exe", L"Renamed.exe");
 
     const AssociationSyncResult result = RunSync(registry, renamed);
-    Check(result.writes == 5, "renamed registration writes");
+    Check(result.writes == 14, "renamed registration writes");
     Check(result.notifyRequired, "renamed registration notify");
     Check(!registry.HasKey(kLegacyApplicationKey), "legacy application key removed");
     Check(registry.HasKey(L"Software\\Classes\\Applications\\Renamed.exe"),
@@ -456,7 +503,7 @@ void TestRenamedExecutable() {
                      L"Applications\\MediaPeek.exe");
     const AssociationSyncResult guardedResult = RunSync(guarded, renamed);
     Check(guarded.HasKey(kLegacyApplicationKey), "referenced application key kept");
-    Check(guardedResult.writes == 5, "guarded registration writes");
+    Check(guardedResult.writes == 14, "guarded registration writes");
 }
 
 void TestWriteFailure() {
@@ -471,9 +518,58 @@ void TestWriteFailure() {
     FakeRegistry partial;
     partial.FailWritesTo(kSupportedTypesKey);
     const AssociationSyncResult partialResult = RunSync(partial, target);
-    Check(partialResult.writes == 2, "partial writes succeeded");
-    Check(partialResult.failures == 3, "partial writes failures");
+    Check(partialResult.writes == 10, "partial writes succeeded");
+    Check(partialResult.failures == 4, "partial writes failures");
     Check(partialResult.notifyRequired, "partial writes notify");
+}
+
+void TestAudioDisabledCleanup() {
+    FakeRegistry registry;
+    AssociationTarget target = MakeTarget(L"C:\\Apps\\MediaPeek.exe");
+    target.audioExtensions.clear();
+    registry.SetValue(kAudioProgIdKey, L"", L"MediaPeek 音频");
+    registry.SetValue(std::wstring(kAudioProgIdKey) + L"\\shell\\open\\command", L"",
+                      L"\"C:\\Apps\\MediaPeek.exe\" \"%1\"");
+    registry.SetValue(kFileAssociationsKey, L".flac", kAudioProgId);
+    registry.SetValue(L"Software\\Classes\\.flac\\OpenWithProgids", kAudioProgId, L"");
+    registry.SetValue(kCapabilitiesKey, L"ApplicationName", L"MediaPeek");
+    registry.SetValue(kRegisteredApplicationsKey, L"MediaPeek", kCapabilitiesKey);
+
+    const AssociationSyncResult result = RunSync(registry, target);
+    Check(result.writes == 5, "audio disabled writes");
+    Check(result.deletes == 5, "audio disabled cleanup deletes");
+    Check(result.notifyRequired, "audio disabled cleanup notify");
+    Check(!registry.HasValue(kFileAssociationsKey, L".flac"),
+          "audio disabled file association removed");
+    Check(!registry.HasValue(L"Software\\Classes\\.flac\\OpenWithProgids", kAudioProgId),
+          "audio disabled open with removed");
+    Check(!registry.HasKey(kAudioProgIdKey), "audio disabled progid removed");
+    Check(!registry.HasKey(kCapabilitiesKey), "audio disabled capabilities removed");
+    Check(!registry.HasValue(kRegisteredApplicationsKey, L"MediaPeek"),
+          "audio disabled registered application removed");
+
+    const AssociationSyncResult second = RunSync(registry, target);
+    Check(second.writes == 0, "audio disabled steady writes");
+    Check(second.deletes == 0, "audio disabled steady deletes");
+    Check(!second.notifyRequired, "audio disabled steady notify");
+}
+
+void TestAudioStaleCleanup() {
+    FakeRegistry registry;
+    const AssociationTarget target = MakeTarget(L"C:\\Apps\\MediaPeek.exe");
+    RunSync(registry, target);
+    registry.SetValue(kFileAssociationsKey, L".wma", kAudioProgId);
+    registry.SetValue(L"Software\\Classes\\.wma\\OpenWithProgids", kAudioProgId, L"");
+
+    const AssociationSyncResult result = RunSync(registry, target);
+    Check(result.deletes == 2, "stale audio association deleted");
+    Check(result.notifyRequired, "stale audio association notify");
+    Check(!registry.HasValue(kFileAssociationsKey, L".wma"),
+          "stale audio association removed");
+    Check(!registry.HasValue(L"Software\\Classes\\.wma\\OpenWithProgids", kAudioProgId),
+          "stale audio open with removed");
+    Check(registry.GetValue(kFileAssociationsKey, L".flac") == kAudioProgId,
+          "desired audio association kept");
 }
 
 void TestOperationBudget() {
@@ -527,6 +623,64 @@ void TestWin32RegistryIntegration() {
     Check(edit.hasValue() && edit.data == L"1", "integration edit preserved");
 }
 
+void TestDefaultPlayerDetection() {
+    using mediapeek::DefaultPlayerState;
+    FakeRegistry registry;
+    Check(mediapeek::QueryDefaultPlayerState(registry, L".flac") ==
+              DefaultPlayerState::None,
+          "default player missing none");
+    registry.SetValue(
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.flac\\UserChoice",
+        L"ProgId", L"Other.Audio");
+    Check(mediapeek::QueryDefaultPlayerState(registry, L".flac") ==
+              DefaultPlayerState::Other,
+          "default player user choice other");
+    registry.SetValue(
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.flac\\UserChoice",
+        L"ProgId", kAudioProgId);
+    Check(mediapeek::QueryDefaultPlayerState(registry, L".flac") ==
+              DefaultPlayerState::Ours,
+          "default player user choice ours");
+    registry.RemoveValue(
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.flac\\UserChoice",
+        L"ProgId");
+    registry.SetValue(L"Software\\Classes\\.flac", L"", kAudioProgId);
+    Check(mediapeek::QueryDefaultPlayerState(registry, L".flac") ==
+              DefaultPlayerState::Ours,
+          "default player hkcu classes ours");
+    registry.RemoveValue(L"Software\\Classes\\.flac", L"");
+    registry.SetHklmValue(L"Software\\Classes\\.flac", L"", L"Other.Audio");
+    Check(mediapeek::QueryDefaultPlayerState(registry, L".flac") ==
+              DefaultPlayerState::Other,
+          "default player hklm classes other");
+    registry.SetHklmValue(L"Software\\Classes\\.flac", L"", kAudioProgId);
+    Check(mediapeek::QueryDefaultPlayerState(registry, L".flac") ==
+              DefaultPlayerState::Ours,
+          "default player hklm classes ours");
+    registry.FailReadsFrom(L"Software\\Classes\\.flac");
+    Check(mediapeek::QueryDefaultPlayerState(registry, L".flac") ==
+              DefaultPlayerState::None,
+          "default player read error none");
+
+    FakeRegistry aggregate;
+    aggregate.SetHklmValue(L"Software\\Classes\\.flac", L"", kAudioProgId);
+    aggregate.SetValue(L"Software\\Classes\\.mp3", L"", kAudioProgId);
+    Check(mediapeek::QueryDefaultPlayerState(
+              aggregate, std::vector<std::wstring>{L".flac", L".mp3"}) ==
+              DefaultPlayerState::Ours,
+          "default player aggregate ours");
+    aggregate.RemoveValue(L"Software\\Classes\\.mp3", L"");
+    Check(mediapeek::QueryDefaultPlayerState(
+              aggregate, std::vector<std::wstring>{L".flac", L".mp3"}) ==
+              DefaultPlayerState::None,
+          "default player aggregate none");
+    aggregate.SetHklmValue(L"Software\\Classes\\.mp3", L"", L"Other.Audio");
+    Check(mediapeek::QueryDefaultPlayerState(
+              aggregate, std::vector<std::wstring>{L".flac", L".mp3"}) ==
+              DefaultPlayerState::Other,
+          "default player aggregate other");
+}
+
 }  // namespace
 
 int RunAssociationTests() {
@@ -542,6 +696,9 @@ int RunAssociationTests() {
     TestRenamedExecutable();
     TestWriteFailure();
     TestOperationBudget();
+    TestAudioStaleCleanup();
+    TestAudioDisabledCleanup();
     TestWin32RegistryIntegration();
+    TestDefaultPlayerDetection();
     return failures;
 }

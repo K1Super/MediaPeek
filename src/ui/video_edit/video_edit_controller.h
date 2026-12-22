@@ -19,12 +19,12 @@
 
 #include <condition_variable>
 
-#include "video/edit/video_edit_state.h"
-#include "video/edit/video_probe.h"
-#include "video/export/video_export_plan.h"
-#include "ui/hover_hint.h"
-#include "ui/modal_dialog.h"
-#include "ui/video_edit/video_edit_layout.h"
+#include "domain/video/edit/video_edit_state.h"
+#include "domain/video/edit/video_probe.h"
+#include "domain/video/export/video_export_plan.h"
+#include "ui/widgets/hover_hint.h"
+#include "ui/widgets/modal_dialog.h"
+#include "presentation/design/video_edit_layout.h"
 
 namespace mediapeek {
 

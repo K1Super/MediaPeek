@@ -10,34 +10,34 @@
 #include <thread>
 #include <vector>
 
-#include "edit/crop_geometry.h"
-#include "edit/edit_geometry.h"
-#include "edit/save_pipeline.h"
-#include "image/exif_transform.h"
-#include "image/image_loader.h"
-#include "image/jpeg_header_probe.h"
-#include "image/jpeg_lossless.h"
-#include "image/metadata_fixer.h"
-#include "image/wic_transform.h"
-#include "media/folder_index.h"
-#include "media/media_list.h"
-#include "platform/file_commit.h"
-#include "platform/path_utils.h"
-#include "ui/context_menu.h"
-#include "ui/edit_overlay_layout.h"
-#include "ui/navigation_coalescer.h"
-#include "ui/video_edit/video_edit_layout.h"
-#include "ui/ui_theme.h"
-#include "ui/view_state.h"
-#include "ui/video_input.h"
-#include "ui/video_layout.h"
-#include "ui/window_text.h"
-#include "render/ui_renderer.h"
-#include "video/edit/video_edit_state.h"
-#include "video/export/video_export_plan.h"
-#include "video/playback/playback_render_gate.h"
-#include "video/playback/video_command_timeout.h"
-#include "video/playback/video_switch_gate.h"
+#include "domain/edit/crop_geometry.h"
+#include "domain/edit/edit_geometry.h"
+#include "domain/edit/save_pipeline.h"
+#include "domain/image/exif_transform.h"
+#include "domain/image/image_loader.h"
+#include "domain/image/jpeg_header_probe.h"
+#include "domain/image/jpeg_lossless.h"
+#include "domain/image/metadata_fixer.h"
+#include "domain/image/wic_transform.h"
+#include "domain/media/folder_index.h"
+#include "domain/media/media_list.h"
+#include "foundation/platform/file_commit.h"
+#include "foundation/platform/path_utils.h"
+#include "presentation/design/context_menu.h"
+#include "presentation/design/edit_overlay_layout.h"
+#include "presentation/interaction/navigation_coalescer.h"
+#include "presentation/design/video_edit_layout.h"
+#include "presentation/design/ui_theme.h"
+#include "presentation/interaction/view_state.h"
+#include "presentation/interaction/video_input.h"
+#include "presentation/design/video_layout.h"
+#include "presentation/design/window_text.h"
+#include "presentation/render/ui_renderer.h"
+#include "domain/video/edit/video_edit_state.h"
+#include "domain/video/export/video_export_plan.h"
+#include "domain/video/playback/playback_render_gate.h"
+#include "domain/video/playback/video_command_timeout.h"
+#include "domain/video/playback/video_switch_gate.h"
 
 namespace {
 
@@ -313,6 +313,17 @@ void TestPathUtils() {
     using mediapeek::MediaKind;
     Expect(ClassifyMediaExtension(L"C:\\photos\\a.JPG") == MediaKind::Image, "JPG classification");
     Expect(ClassifyMediaExtension(L"clip.MKV") == MediaKind::Video, "MKV classification");
+    Expect(ClassifyMediaExtension(L"song.FLAC") == MediaKind::Audio, "FLAC classification");
+    Expect(ClassifyMediaExtension(L"song.mp3") == MediaKind::Audio, "MP3 classification");
+    Expect(ClassifyMediaExtension(L"song.m4a") == MediaKind::Audio, "M4A classification");
+    Expect(ClassifyMediaExtension(L"song.ogg") == MediaKind::Audio, "OGG classification");
+    Expect(ClassifyMediaExtension(L"song.opus") == MediaKind::Audio, "OPUS classification");
+    Expect(ClassifyMediaExtension(L"song.wav") == MediaKind::Audio, "WAV classification");
+    Expect(ClassifyMediaExtension(L"song.wma") == MediaKind::Audio, "WMA classification");
+    Expect(ClassifyMediaExtension(L"song.wavx") == MediaKind::Unknown,
+           "audio suffix is not an extension");
+    Expect(mediapeek::IsSupportedAudioExtension(L"a.flac"), "audio extension query");
+    Expect(!mediapeek::IsSupportedAudioExtension(L"a.mp4"), "video is not audio");
     Expect(ClassifyMediaExtension(L"folder.with.dot\\file") == MediaKind::Unknown,
            "directory dot is not an extension");
     Expect(mediapeek::GetFileName(L"C:\\photos\\a.png") == L"a.png", "file name");
@@ -481,6 +492,26 @@ void TestMediaListRollback() {
     list.RollbackDelete(third->token);
     Expect(list.CurrentItem() != nullptr && list.CurrentItem()->path == L"C:\\images\\c.jpg",
            "media list rollback at end restores current");
+}
+
+void TestMediaListClear() {
+    using mediapeek::MediaList;
+    MediaList list;
+    list.Reset();
+    std::vector<mediapeek::MediaItem> items;
+    items.push_back(MakeItem(L"C:\\images\\a.jpg"));
+    items.push_back(MakeItem(L"C:\\images\\b.jpg"));
+    list.ApplyItems(std::move(items), L"C:\\images\\a.jpg");
+    const auto pending = list.MarkCurrentPendingDelete();
+    Expect(pending.has_value(), "media list pending before clear");
+
+    list.Clear();
+    Expect(list.IsLoading(), "media list clear loading");
+    Expect(list.VisibleCount() == 0, "media list clear visible count");
+    Expect(!list.TargetFound(), "media list clear target");
+    Expect(list.CurrentItem() == nullptr, "media list clear current");
+    Expect(!list.GetPathByToken(pending->token), "media list clear tokens");
+    Expect(list.RollbackDelete(pending->token) == 0, "media list clear rollback no-op");
 }
 
 void TestMediaListPendingAcrossRescan() {
@@ -740,10 +771,16 @@ void TestVideoBarHitTest() {
 }
 
 void TestWindowText() {
+    using mediapeek::BuildTrackWindowTitle;
     using mediapeek::BuildWindowTitle;
     Expect(BuildWindowTitle(L"") == L"MediaPeek", "window title empty");
     Expect(BuildWindowTitle(L"C:\\photos\\a.png") == L"MediaPeek    a.png",
            "window title file");
+    Expect(BuildTrackWindowTitle(L"", L"") == L"MediaPeek", "track title empty");
+    Expect(BuildTrackWindowTitle(L"曲名", L"艺人") == L"MediaPeek    曲名 · 艺人",
+           "track title with artist");
+    Expect(BuildTrackWindowTitle(L"曲名", L"") == L"MediaPeek    曲名",
+           "track title without artist");
 }
 
 void TestCropGeometry() {
@@ -982,9 +1019,9 @@ void TestMediaContextMenu() {
     const mediapeek::MediaContextMenuLayout layout =
         ComputeMediaContextMenuLayout(100.0f, 100.0f, 1000.0f, 800.0f, dpi, true);
     Expect(layout.visible, "context menu visible");
-    // 7 个普通项与 2 条分隔线。
-    Expect(layout.visibleCount == 9, "context menu media row count");
-    ExpectNear(layout.panel.bottom - layout.panel.top, 252.0f, 0.001f,
+    // 8 个普通项与 2 条分隔线。
+    Expect(layout.visibleCount == 10, "context menu media row count");
+    ExpectNear(layout.panel.bottom - layout.panel.top, 284.0f, 0.001f,
                "context menu media height");
     Expect(HitTestMediaContextMenu(layout, layout.items[0].left + 2.0f,
                                    layout.items[0].top + 2.0f) == 0,
@@ -996,16 +1033,18 @@ void TestMediaContextMenu() {
            "context menu blank not interactive");
     Expect(kMediaContextMenuItems[0].command == MediaContextCommand::CopyFile &&
                kMediaContextMenuItems[6].command == MediaContextCommand::OpenFile &&
-               kMediaContextMenuItems[8].command == MediaContextCommand::DeleteCurrent,
+               kMediaContextMenuItems[7].command == MediaContextCommand::OpenFolder &&
+               kMediaContextMenuItems[9].command == MediaContextCommand::DeleteCurrent,
            "context menu command order");
-    Expect(std::wstring(kMediaContextMenuItems[8].label) == L"删除" &&
-               kMediaContextMenuItems[8].danger,
+    Expect(std::wstring(kMediaContextMenuItems[9].label) == L"删除" &&
+               kMediaContextMenuItems[9].danger,
            "context menu delete label");
 
     const mediapeek::MediaContextMenuLayout emptyLayout =
         ComputeMediaContextMenuLayout(100.0f, 100.0f, 1000.0f, 800.0f, dpi, false);
-    Expect(emptyLayout.visibleCount == 1 && emptyLayout.visibleIndices[0] == 6,
-           "context menu empty state keeps open only");
+    Expect(emptyLayout.visibleCount == 2 && emptyLayout.visibleIndices[0] == 6 &&
+               emptyLayout.visibleIndices[1] == 7,
+           "context menu empty state keeps open entries");
 
     const mediapeek::MediaContextMenuLayout flipped =
         ComputeMediaContextMenuLayout(990.0f, 790.0f, 1000.0f, 800.0f, dpi, true);
@@ -1746,9 +1785,20 @@ void TestBackgroundServiceShutdown() {
     mediapeek::FolderIndex index(nullptr, WM_APP + 41);
     Expect(index.Shutdown(), "folder index bounded shutdown");
     Expect(!index.abandoned(), "folder index joined");
+
+    mediapeek::FolderIndex cleared(nullptr, WM_APP + 42);
+    cleared.Reset();
+    Expect(cleared.IsLoading(), "folder index reset loading");
+    Expect(cleared.VisibleCount() == 0, "folder index reset visible count");
+    Expect(cleared.Shutdown(), "folder index reset shutdown");
 }
 
 int RunAssociationTests();
+int RunAudioTagTests(const std::wstring& directory);
+int RunAudioQueueTests();
+int RunAudioLayoutTests();
+int RunAudioSessionTests();
+int RunAudioScanTests(const std::wstring& directory);
 
 int main() {
     wchar_t tempPath[MAX_PATH]{};
@@ -1764,6 +1814,7 @@ int main() {
     TestMediaListNavigationAndDelete();
     TestMediaListMultiStepNavigation();
     TestMediaListRollback();
+    TestMediaListClear();
     TestMediaListPendingAcrossRescan();
     TestVideoSeekRatio();
     TestVideoSwitchGate();
@@ -1795,6 +1846,11 @@ int main() {
     TestVideoEditStateGeometry();
     TestVideoExportPlan();
     failures += RunAssociationTests();
+    failures += RunAudioTagTests(g_testDirectory);
+    failures += RunAudioQueueTests();
+    failures += RunAudioLayoutTests();
+    failures += RunAudioSessionTests();
+    failures += RunAudioScanTests(g_testDirectory);
 
     if (SUCCEEDED(comResult)) {
         CoUninitialize();

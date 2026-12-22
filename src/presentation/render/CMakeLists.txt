@@ -1,0 +1,14 @@
+mediapeek_layer_library(mediapeek_render
+    SOURCES
+        d3d_context.cpp
+        ui_renderer.cpp
+    DEPS
+        mediapeek_design
+        mediapeek_image
+    PRIVATE_DEPS
+        d2d1
+        dwrite
+        windowscodecs
+        d3d11
+        dxgi
+)
