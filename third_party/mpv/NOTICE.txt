@@ -11,4 +11,4 @@ Sources and build scripts:
 - https://github.com/mpv-player/mpv
 - https://ffmpeg.org
 
-The DLL is dynamically loaded from the application directory and can be replaced by the user.
+The DLL is dynamically loaded from the runtime directory under the application directory and can be replaced by the user.

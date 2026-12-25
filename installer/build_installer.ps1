@@ -11,12 +11,14 @@ if (-not $OutputDir) {
     $OutputDir = Join-Path $root 'dist'
 }
 
-$required = @('MediaPeek.exe', 'libmpv-2.dll', 'libmpv-NOTICE.txt',
-              'libmpv-LICENSE-LGPL-2.1.txt', 'jpeg-turbo-LICENSE.md', 'jpeg-turbo-README.ijg',
-              'avcodec-63.dll', 'avfilter-12.dll', 'avformat-63.dll', 'avutil-61.dll',
-              'libwinpthread-1.dll', 'swresample-7.dll', 'swscale-10.dll',
-              'ffmpeg-LICENSE-LGPL-2.1.txt', 'ffmpeg-NOTICE.txt',
-              'ffmpeg-LICENSE-zlib.txt', 'ffmpeg-LICENSE-winpthreads.txt')
+$required = @('MediaPeek.exe',
+              'runtime\libmpv-2.dll', 'runtime\avcodec-63.dll', 'runtime\avfilter-12.dll',
+              'runtime\avformat-63.dll', 'runtime\avutil-61.dll', 'runtime\libwinpthread-1.dll',
+              'runtime\swresample-7.dll', 'runtime\swscale-10.dll',
+              'licenses\libmpv-NOTICE.txt', 'licenses\libmpv-LICENSE-LGPL-2.1.txt',
+              'licenses\jpeg-turbo-LICENSE.md', 'licenses\jpeg-turbo-README.ijg',
+              'licenses\ffmpeg-LICENSE-LGPL-2.1.txt', 'licenses\ffmpeg-NOTICE.txt',
+              'licenses\ffmpeg-LICENSE-zlib.txt', 'licenses\ffmpeg-LICENSE-winpthreads.txt')
 foreach ($name in $required) {
     $path = Join-Path $sourceDir $name
     if (-not (Test-Path $path)) {

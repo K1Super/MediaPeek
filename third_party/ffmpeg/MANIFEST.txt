@@ -15,4 +15,4 @@ dll.avutil-61.dll.sha256=602c8535992fdb6066f4247bc38748bacdcb59e8c7b10cf795c0c13
 dll.libwinpthread-1.dll.sha256=17aea53f22ae0d76c35cbc67b7383702481fa1569d2bba59decb8377745d7770
 dll.swresample-7.dll.sha256=4835d1ba7528427da2891e99ed86a8a4a7d2cfa5ade6b3757323bb559cb7aa36
 dll.swscale-10.dll.sha256=1c08a7c804ca9ff99e8885b70b80a297984a19e7f579ec55b0ca81e719892b25
-notes=The application loads these libraries dynamically from its own directory. No GPL components are included. Binaries are rebuilt by tools/build_ffmpeg_min.ps1; update this manifest after any rebuild.
+notes=The application loads these libraries dynamically from the runtime directory under its own directory. No GPL components are included. Binaries are rebuilt by tools/build_ffmpeg_min.ps1; update this manifest after any rebuild.

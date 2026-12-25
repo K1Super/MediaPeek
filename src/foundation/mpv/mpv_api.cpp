@@ -34,7 +34,7 @@ bool MpvApi::Load(std::wstring& error) {
         error = L"无法确定程序目录";
         return false;
     }
-    const std::wstring dllPath = directory + L"\\libmpv-2.dll";
+    const std::wstring dllPath = directory + L"\\runtime\\libmpv-2.dll";
     HMODULE loaded = LoadLibraryExW(dllPath.c_str(), nullptr,
                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                                         LOAD_LIBRARY_SEARCH_SYSTEM32);

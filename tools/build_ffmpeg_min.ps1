@@ -200,7 +200,7 @@ foreach ($name in $DllNames) {
     $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
     $manifestLines.Add("dll.$name.sha256=$hash")
 }
-$manifestLines.Add('notes=The application loads these libraries dynamically from its own directory. No GPL components are included. Binaries are rebuilt by tools/build_ffmpeg_min.ps1; update this manifest after any rebuild.')
+$manifestLines.Add('notes=The application loads these libraries dynamically from the runtime directory under its own directory. No GPL components are included. Binaries are rebuilt by tools/build_ffmpeg_min.ps1; update this manifest after any rebuild.')
 [System.IO.File]::WriteAllLines((Join-Path $FfmpegRoot 'MANIFEST.txt'), $manifestLines, [System.Text.UTF8Encoding]::new($false))
 
 & cmake "-DFFMPEG_ROOT=$FfmpegRoot" -P (Join-Path $repoRoot 'cmake\verify_ffmpeg.cmake')

@@ -77,7 +77,7 @@ bool LoadModules(std::wstring& error) {
 
         return false;
     }
-    const std::wstring directory = GetParentDirectory(executablePath);
+    const std::wstring directory = GetParentDirectory(executablePath) + L"\\runtime";
     for (const ModuleSpec& spec : kModules) {
         std::wstring path;
         if (!FindModulePath(directory, spec.prefix, path, error)) {
