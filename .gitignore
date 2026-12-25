@@ -1,6 +1,7 @@
 /build/
 /out/
 /dist/
+/docs/
 /.screenshots/
 /.vs/
 /.vscode/
