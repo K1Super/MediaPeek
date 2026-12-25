@@ -6,10 +6,10 @@ RequestExecutionLevel user
 !include "FileFunc.nsh"
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.0.2.6"
+  !define PRODUCT_VERSION "1.0.2.7"
 !endif
 !ifndef FILE_VERSION
-  !define FILE_VERSION "1.0.2.6"
+  !define FILE_VERSION "1.0.2.7"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "..\build\bin\Release"
