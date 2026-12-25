@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "domain/audio/audio_format.h"
+#include "foundation/messages/app_messages.h"
 #include "foundation/platform/path_utils.h"
 #include "foundation/shell/association.h"
 #include "presentation/design/edit_overlay_layout.h"
@@ -211,12 +212,13 @@ bool MainWindow::ContextMenuBlocked() const {
                (audioSession_->state() == AudioPlaybackState::Deleting ||
                 audioSession_->state() == AudioPlaybackState::AwaitingDeleteConfirm);
     }
-    if (mediaSession_->reload_pending()) {
+    if (mediaSession_->reload_pending() || EditTransitionLocked()) {
         return true;
     }
     if (mediaSession_->CurrentIsVideo()) {
         return videoEditController_ &&
-               (videoEditController_->IsEditing() || videoEditController_->IsExporting());
+               (videoEditController_->IsEditing() || videoEditController_->IsExporting() ||
+                videoEditController_->TransitionActive());
     }
     return editController_ && editController_->Busy();
 }
@@ -236,6 +238,10 @@ void MainWindow::OpenContextMenu(POINT screen) {
     }
     POINT client = screen;
     ScreenToClient(hwnd_, &client);
+    // 在队列面板内右键时保留队列，避免右键歌曲导致列表收起；面板外仍按瞬时层互斥关闭。
+    const bool keepQueuePanel =
+        AudioModeActive() && audioController_ &&
+        audioController_->QueuePanelContains(client.x, client.y);
     contextMenuAnchor_ =
         D2D1::Point2F(static_cast<float>(client.x), static_cast<float>(client.y));
     contextMenuOpen_ = true;
@@ -244,6 +250,10 @@ void MainWindow::OpenContextMenu(POINT screen) {
     // 菜单与属性面板互斥；打开菜单时收起其它悬浮与弹层状态，避免底层控件残留高亮。
     ClosePropertyPanel();
     CloseVideoPopups();
+    if (audioController_ && !keepQueuePanel) {
+        audioController_->CloseTransientLayers();
+    }
+    videoHint_.Reset();
     RequestRender();
 }
 
@@ -308,6 +318,7 @@ bool MainWindow::HandleContextMenuMessage(UINT message, WPARAM wParam, LPARAM lP
             if (hit >= 0) {
                 contextMenuPressed_ = hit;
                 contextMenuHover_ = hit;
+                SetCapture(hwnd_);
                 RequestRender();
                 return true;
             }
@@ -324,6 +335,9 @@ bool MainWindow::HandleContextMenuMessage(UINT message, WPARAM wParam, LPARAM lP
                 static_cast<float>(GET_Y_LPARAM(lParam)));
             const int pressed = contextMenuPressed_;
             contextMenuPressed_ = -1;
+            if (GetCapture() == hwnd_) {
+                ReleaseCapture();
+            }
             if (pressed >= 0 && pressed == hit) {
                 const MediaContextCommand command = kMediaContextMenuItems[pressed].command;
                 CloseContextMenu();
@@ -335,16 +349,30 @@ bool MainWindow::HandleContextMenuMessage(UINT message, WPARAM wParam, LPARAM lP
         }
         case WM_LBUTTONDBLCLK:
         case WM_MOUSEWHEEL:
+        case WM_CHAR:
+        case WM_SYSCHAR:
+        case WM_APPCOMMAND:
+        case WM_APP_MEDIA_KEY:
+            return true;
+        case WM_CAPTURECHANGED:
+            if (contextMenuPressed_ != -1) {
+                contextMenuPressed_ = -1;
+                RequestRender();
+            }
+            return true;
+        case WM_CLOSE:
+            CloseContextMenu();
             return true;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
-            if (wParam == VK_ESCAPE) {
+            if (message == WM_SYSKEYDOWN) {
+                // 系统组合键（含 Alt+F4）先关闭菜单，不直接关闭窗口。
                 CloseContextMenu();
                 return true;
             }
-            if (message == WM_SYSKEYDOWN) {
-                // 系统组合键（如 Alt+F4）交还系统处理。
-                return false;
+            if (wParam == VK_ESCAPE) {
+                CloseContextMenu();
+                return true;
             }
             if (wParam == VK_UP) {
                 MoveContextMenuHover(-1);
@@ -532,6 +560,10 @@ void MainWindow::ShowCurrentProperties() {
     propertyPanelOpen_ = true;
     CloseContextMenu();
     CloseVideoPopups();
+    if (audioController_) {
+        audioController_->CloseTransientLayers();
+    }
+    videoHint_.Reset();
     RequestRender();
 }
 
@@ -567,14 +599,21 @@ bool MainWindow::HandlePropertyPanelMessage(UINT message, WPARAM wParam, LPARAM 
             // 标题栏点击继续传给窗口按钮，其余空白区域只关闭面板。
             return y >= TopBarHeight();
         }
+        case WM_CHAR:
+        case WM_SYSCHAR:
+        case WM_APPCOMMAND:
+        case WM_APP_MEDIA_KEY:
+            return true;
+        case WM_CLOSE:
+            ClosePropertyPanel();
+            return true;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
-            if (wParam == VK_ESCAPE) {
+            if (message == WM_SYSKEYDOWN || wParam == VK_ESCAPE) {
                 ClosePropertyPanel();
-                return true;
             }
-            // 其余按键（全屏、关闭窗口等）继续交给窗口处理。
-            return false;
+            // 属性面板打开期间消费全部按键，避免 Delete/F11/Ctrl+O/媒体键作用到底层。
+            return true;
         }
         case WM_CONTEXTMENU: {
             ClosePropertyPanel();

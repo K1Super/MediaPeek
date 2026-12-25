@@ -3,6 +3,7 @@ mediapeek_layer_library(mediapeek_interaction
         view_state.cpp
         navigation_coalescer.cpp
         video_input.cpp
+        smooth_scroll.cpp
     DEPS
         mediapeek_design
     PRIVATE_DEPS

@@ -69,6 +69,7 @@ private:
     void CreateVisuals();
     void ShutdownVisuals();
     void CreateTextFormats();
+    bool Ready() const;
     Layout ComputeLayout(float width, float height) const;
     int HitTestButton(const Layout& layout, float x, float y) const;
     void SetHover(int index);
@@ -85,18 +86,19 @@ private:
     int result_ = -1;
     int hover_ = -1;
     int pressed_ = -1;
+    // 键盘焦点按钮：Enter 触发焦点按钮，Tab/方向键循环移动。
+    int focus_ = -1;
     float dpiScale_ = 1.0f;
 
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> textBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secondaryBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> surfaceBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderBrush_;
+    // 亮场浅灰按钮上的深色文字。
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkTextBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primaryBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primaryHoverBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primaryPressedBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secondaryHoverBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dangerBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dangerHoverBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scrimBrush_;

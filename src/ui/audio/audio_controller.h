@@ -8,12 +8,12 @@
 #include "presentation/design/audio_layout.h"
 #include "ui/widgets/hover_hint.h"
 #include "presentation/interaction/navigation_coalescer.h"
+#include "presentation/interaction/smooth_scroll.h"
 
 namespace mediapeek {
 
-// 音频手势定时器：滚轮切歌合并 120ms。全窗口唯一。
+// 音频手势定时器：滚轮切歌合并时长统一取自 interaction_policy.h。全窗口唯一。
 constexpr UINT_PTR kAudioWheelTimerId = 10;
-constexpr UINT kAudioWheelSettleMs = 120;
 
 // 音频界面输入路由：命中、悬停、按压、进度/音量拖拽、快捷键与滚轮合并。
 // 只在 Audio 模式下由 MainWindow 调用；绘制由 AudioRenderer 完成。
@@ -31,8 +31,7 @@ public:
                     DefaultPlayerCallback openDefaultPlayerSettings);
 
     // 每帧或输入前刷新：使用最近一次窗口尺寸与当前曲目重新计算布局。
-    void BeginFrame(float width, float height, float topBar, float dpiScale, float margin,
-                    bool hasCover = true);
+    void BeginFrame(float width, float height, float topBar, float dpiScale, float margin);
     const AudioLayout& layout() const { return layout_; }
 
     bool HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
@@ -59,11 +58,13 @@ public:
     bool play_mode_animating() const { return playModeAnimating_; }
     bool queue_panel_open() const { return queuePanelOpen_; }
     float queue_panel_anim() const { return queuePanelAnim_; }
-    bool queue_animating() const { return queuePanelAnimating_ || queueScrollAnimating_; }
+    bool queue_animating() const { return queuePanelAnimating_ || queueScroll_.moving(); }
     size_t queue_selected() const { return queueSelected_; }
-    float queue_scroll_px() const { return queueScrollPx_; }
+    float queue_scroll_px() const { return queueScroll_.position(); }
     int queue_hover_row() const { return queueHoverRow_; }
     int queue_pressed_row() const { return queuePressedRow_; }
+    // 判断客户区坐标是否落在当前打开的队列面板内。
+    bool QueuePanelContains(int x, int y) const;
     bool default_player_prompt_visible() const {
         return layout_.defaultPlayerLine.right > layout_.defaultPlayerLine.left;
     }
@@ -72,6 +73,10 @@ public:
     void OnSessionChanged();
     // 离开音频模式：撤销滚轮合并、弹层与拖拽，避免回到图片/视频后误触发。
     void LeaveAudioMode();
+    // 瞬时层互斥/生命周期清理入口：关闭音量弹层与队列、取消挂起滚轮与全部交互状态。
+    void CloseTransientLayers();
+    void ClearPendingWheel();
+    void ResetInteraction();
 
 private:
     void RefreshLayout();
@@ -91,7 +96,7 @@ private:
     void UpdateQueueScrollAnimation();
     float QueuePanelOffsetX() const;
     int QueueRowAt(int x, int y) const;
-    void EnsureQueueSelectionVisible();
+    void EnsureQueueSelectionVisible(bool snap = false);
     int QueueHoverRowFromCursor() const;
     void MoveQueueSelection(int delta);
     void PageQueueSelection(int direction);
@@ -120,13 +125,14 @@ private:
     float topBar_ = 0.0f;
     float dpiScale_ = 1.0f;
     float margin_ = 0.0f;
-    bool hasCover_ = false;
 
     AudioLayout layout_;
     AudioHit hover_ = AudioHit::None;
     AudioHit pressed_ = AudioHit::None;
     bool seeking_ = false;
     float seekPreview_ = 0.0f;
+    // 音量拖拽起点：Esc/捕获丢失时恢复按下前音量。
+    double dragStartVolume_ = 100.0;
     bool volumePopup_ = false;
     bool volumeDragging_ = false;
     bool volumePopupAnimating_ = false;
@@ -140,16 +146,12 @@ private:
     float queuePanelAnim_ = 0.0f;
     float queuePanelAnimFrom_ = 0.0f;
     float queuePanelAnimTo_ = 0.0f;
-    ULONGLONG queuePanelAnimStartMs_ = 0;
+    double queuePanelAnimStartSeconds_ = 0.0;
     size_t queueSelected_ = 0;
-    float queueScrollPx_ = 0.0f;
-    float queueScrollTargetPx_ = 0.0f;
-    bool queueScrollAnimating_ = false;
-    float queueScrollAnimFrom_ = 0.0f;
-    ULONGLONG queueScrollAnimStartMs_ = 0;
+    SmoothScroll queueScroll_;
+    double queueScrollLastFrameSeconds_ = 0.0;
     int queueHoverRow_ = -1;
     int queuePressedRow_ = -1;
-    int queueScrollRemainder_ = 0;
     AudioQueuePanelLayout queuePanelLayout_;
     int hintTarget_ = -1;
     HoverHintGate hintGate_;

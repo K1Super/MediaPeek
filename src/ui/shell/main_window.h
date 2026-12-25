@@ -14,9 +14,11 @@
 #include "domain/audio/audio_session.h"
 #include "playback/audio/cover_cache.h"
 #include "presentation/render/d3d_context.h"
+#include "presentation/render/ui_background.h"
 #include "presentation/render/ui_renderer.h"
 #include "ui/audio/audio_controller.h"
 #include "ui/audio/audio_renderer.h"
+#include "presentation/design/components/interaction_policy.h"
 #include "presentation/design/context_menu.h"
 #include "ui/image_edit/edit_controller.h"
 #include "ui/widgets/hover_hint.h"
@@ -58,11 +60,10 @@ private:
     };
 
     static constexpr UINT_PTR kVideoBarIdleTimerId = 6;
-    static constexpr UINT kVideoBarIdleMs = 3000;
-    static constexpr float kVideoBarAnimDurationMs = 200.0f;
+    static constexpr float kVideoBarAnimDurationMs =
+        static_cast<float>(interaction::kVideoBarAnimMs);
     // 滚轮输入停顿后一次落位，避免每一格都启动一次视频切换。
     static constexpr UINT_PTR kVideoNavigationTimerId = 7;
-    static constexpr UINT kVideoNavigationSettleMs = 90;
     // 音频进度刷新：仅 Audio 模式且正在播放时运行，100ms 全帧重绘。
     static constexpr UINT_PTR kAudioProgressTimerId = 8;
     static constexpr UINT kAudioProgressMs = 100;
@@ -80,8 +81,6 @@ private:
     void EnterAudioPath(const std::wstring& path);
     void EnterAudioFolder(const std::wstring& folder);
     void OpenAudioFolder();
-    // 标题栏芯片返回聆听界面：不重建队列、不重载当前曲目。
-    void ReturnToAudio();
     void OnAudioSessionEvent(AudioSession::Event event);
     void OnAudioCoverReady(std::unique_ptr<CoverResult> result);
     void UpdateAudioProgressTimer();
@@ -96,7 +95,6 @@ private:
     void UpdateSystemMediaControls();
     void ApplyMediaKeyCommand(int command);
     bool HandleAudioMediaMessage(UINT message, WPARAM wParam, LPARAM lParam);
-    bool AudioChipHitTest(POINT client) const;
     bool HandleAudioServiceMessage(UINT message, WPARAM wParam, LPARAM lParam);
     bool HandleAudioTimer(UINT_PTR timerId);
     // 右键菜单的焦点媒体路径：Audio 模式取当前曲目，其余取 MediaSession。
@@ -111,6 +109,10 @@ private:
     void ShutdownVideoEditController();
 
     void PerformChromeAction(ChromeButton button);
+    // 标题栏三键输入优先于所有覆盖层与控制器，保证窗口控制始终可用。
+    bool HandleCaptionButtonMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    // 当前是否存在由主窗口驱动的界面过渡动画（不含视频播放本身）。
+    bool UiAnimationActive() const;
 
     float VideoBarHeight() const;
     float VideoBarSlidePixels() const;
@@ -125,7 +127,13 @@ private:
     // 并持有鼠标捕获保证释放事件必达、按压态必清理。
     void ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
                                  const VideoBarLayout& layout, int x, int y);
+    void ExecuteVideoBarAction(VideoPresenter* video, VideoBarHit hit,
+                               const VideoBarLayout& layout, int x, int y);
     void CloseVideoPopups();
+    // 交互治理：编辑过渡锁、瞬时层互斥与失焦/最小化统一清理入口。
+    bool EditTransitionLocked() const;
+    void CloseTransientLayers();
+    void ClearInteractionState();
 
     // 自绘右键菜单：打开、关闭、输入路由与命令执行。
     void OpenContextMenu(POINT screen);
@@ -163,6 +171,7 @@ private:
     void OnVideoBarIdle();
 
     void Render();
+    BackgroundMode CurrentBackgroundMode() const;
     void RequestRender();
     void PresentVideoFrame();
     void EnsurePresentationClock();
@@ -192,6 +201,7 @@ private:
 
     D3DContext renderer_;
     UiRenderer uiRenderer_;
+    UiBackground uiBackground_;
     std::unique_ptr<MediaSession> mediaSession_;
     // 音频域与图片/视频域并列：会话、扫描、封面、删除服务与界面控制器各自独立。
     ContentMode contentMode_ = ContentMode::Photo;
@@ -215,6 +225,8 @@ private:
     bool defaultPlayerOurs_ = false;
     ULONGLONG defaultPlayerLastCheckMs_ = 0;
     std::unique_ptr<PresentationClock> presentationClock_;
+    // 视频呈现被遮挡后停止时钟；避免动画帧链每帧重建时钟线程。
+    bool presentationOccluded_ = false;
     std::unique_ptr<EditController> editController_;
     std::unique_ptr<VideoEditController> videoEditController_;
     std::unique_ptr<ModalDialog> modalDialog_;
@@ -240,6 +252,10 @@ private:
     bool trackingMouseLeave_ = false;
     // 本帧标题栏是否完成绘制；未绘制时禁用标题栏按钮命中，保证可见性与可交互性一致。
     bool chromePainted_ = false;
+    // 标题栏按钮双击的第二击只吞掉尾随抬起，不重复触发动作。
+    bool captionDoubleClickSwallowUp_ = false;
+    // 刚完成一次标题栏按钮点击：随后的双击消息即使坐标已随窗口几何变化也必须吞掉。
+    bool captionClickGuard_ = false;
     // 设备恢复期间禁止重入：错误对话框会派发消息，可能再次触发绘制或恢复。
     bool handlingDeviceLoss_ = false;
     int deviceLossCount_ = 0;
@@ -250,6 +266,8 @@ private:
     // 视频浏览控制栏的悬停、按压、音量弹层与倍速弹层状态。
     VideoBarHit videoHover_ = VideoBarHit::None;
     VideoBarHit videoPressed_ = VideoBarHit::None;
+    double videoDragStartVolume_ = 100.0;
+    bool suppressVideoDblClk_ = false;
     bool volumePopup_ = false;
     bool volumeDragging_ = false;
     bool volumePopupAnimating_ = false;
@@ -261,6 +279,8 @@ private:
     int speedHover_ = -1;
     HoverHintGate videoHint_;
     bool videoBarShown_ = false;
+    // 控制栏因编辑或导出让位而收起后，回到浏览态时自动滑入恢复。
+    bool videoBarSuppressed_ = false;
     bool videoBarAnimating_ = false;
     float videoBarOpacity_ = 0.0f;
     float videoBarAnimFrom_ = 0.0f;

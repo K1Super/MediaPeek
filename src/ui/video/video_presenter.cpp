@@ -1044,82 +1044,59 @@ void VideoPresenter::SetCropCanvas(bool whiteCanvas) {
 }
 
 void VideoPresenter::Draw(D3DContext& renderer, float topBarHeight, float bottomInset,
-                          const VideoCropRect* previewCrop, float canvasProgress) const {
+                          const VideoCropRect* previewCrop,
+                          const VideoCanvasFrame* transitionFrame) const {
     if (!active_ || !bitmap_) {
         return;
     }
+    const float bitmapWidth = static_cast<float>(bitmap_->width);
+    const float bitmapHeight = static_cast<float>(bitmap_->height);
+    if (transitionFrame != nullptr) {
+        // 进出编辑的过渡帧由控制器按统一时间轴给出，与浏览/编辑/裁剪预览共用同一绘制路径。
+        DrawCanvasFrame(renderer, *transitionFrame, topBarHeight, bitmapWidth, bitmapHeight);
+        return;
+    }
     if (previewCrop == nullptr && cropCanvas_) {
-        // 编辑画布：把位图里的视频子矩形映射到编辑内容区，与照片裁剪画布一致。
-        // 过渡期间从浏览态的铺满位置连续收敛到编辑位置，黑边同步淡出为白色画布。
-        const float bitmapWidth = static_cast<float>(bitmap_->width);
-        const float bitmapHeight = static_cast<float>(bitmap_->height);
-        const float windowHeight = bitmapHeight + topBarHeight;
-        const float progress = std::clamp(canvasProgress, 0.0f, 1.0f);
-        const D2D1_RECT_F source = ComputeVideoContentRect(
-            bitmapWidth, bitmapHeight, 0.0f, 0.0f, sourceDisplayWidth_, sourceDisplayHeight_);
-        const D2D1_RECT_F browseRect = ComputeVideoContentRect(
-            bitmapWidth, windowHeight, topBarHeight, 0.0f, sourceDisplayWidth_,
-            sourceDisplayHeight_);
-        const D2D1_RECT_F editRect =
-            ComputeVideoContentRect(bitmapWidth, windowHeight, topBarHeight, bottomInset,
-                                    sourceDisplayWidth_, sourceDisplayHeight_);
-        const bool valid = source.right > source.left && source.bottom > source.top &&
-                           browseRect.right > browseRect.left &&
-                           browseRect.bottom > browseRect.top && editRect.right > editRect.left &&
-                           editRect.bottom > editRect.top;
-        if (valid) {
-            if (progress < 1.0f) {
-                renderer.FillRect(D2D1::RectF(0.0f, topBarHeight, bitmapWidth, windowHeight),
-                                  0x000000, 1.0f - progress);
-            }
-            const D2D1_RECT_F destination =
-                D2D1::RectF(browseRect.left + (editRect.left - browseRect.left) * progress,
-                            browseRect.top + (editRect.top - browseRect.top) * progress,
-                            browseRect.right + (editRect.right - browseRect.right) * progress,
-                            browseRect.bottom + (editRect.bottom - browseRect.bottom) * progress);
-            renderer.DrawImageRegion(*bitmap_, destination, source,
-                                     D2D1_INTERPOLATION_MODE_LINEAR);
-            return;
-        }
-        // 显示尺寸未知时退回整幅绘制，避免编辑态出现空白帧。
-        renderer.DrawImage(*bitmap_, D2D1::Matrix3x2F::Translation(0.0f, topBarHeight));
+        // 编辑画布稳态：与进入过渡的终点帧共用同一几何，保证过渡收束后无跳变。
+        const VideoCanvasFrame frame = ComputeVideoEditFrame(
+            bitmapWidth, bitmapHeight + topBarHeight, topBarHeight, bottomInset,
+            sourceDisplayWidth_, sourceDisplayHeight_);
+        DrawCanvasFrame(renderer, frame, topBarHeight, bitmapWidth, bitmapHeight);
         return;
     }
     if (previewCrop == nullptr) {
         renderer.DrawImage(*bitmap_, D2D1::Matrix3x2F::Translation(0.0f, topBarHeight));
         return;
     }
-    const float bitmapWidth = static_cast<float>(bitmap_->width);
-    const float bitmapHeight = static_cast<float>(bitmap_->height);
-    const D2D1_RECT_F video = ContentRect(bitmapWidth, bitmapHeight + topBarHeight + bottomInset,
-                                          topBarHeight, bottomInset);
-    if (video.right <= video.left || video.bottom <= video.top) {
+    const VideoCanvasFrame frame = ComputeVideoBrowseFrame(
+        bitmapWidth, bitmapHeight + topBarHeight, topBarHeight, sourceDisplayWidth_,
+        sourceDisplayHeight_, previewCrop);
+    if (frame.destination.right <= frame.destination.left ||
+        frame.destination.bottom <= frame.destination.top) {
         renderer.DrawImage(*bitmap_, D2D1::Matrix3x2F::Translation(0.0f, topBarHeight));
         return;
     }
-    const float left = std::clamp(previewCrop->left, 0.0f, 1.0f);
-    const float top = std::clamp(previewCrop->top, 0.0f, 1.0f);
-    const float right = std::clamp(previewCrop->right, left + 0.0001f, 1.0f);
-    const float bottom = std::clamp(previewCrop->bottom, top + 0.0001f, 1.0f);
-    const float videoWidth = video.right - video.left;
-    const float videoHeight = video.bottom - video.top;
-    const D2D1_RECT_F source =
-        D2D1::RectF(video.left + left * videoWidth,
-                    video.top - topBarHeight + top * videoHeight,
-                    video.left + right * videoWidth,
-                    video.top - topBarHeight + bottom * videoHeight);
-    const float cropWidth = source.right - source.left;
-    const float cropHeight = source.bottom - source.top;
-    const float scale =
-        std::min(bitmapWidth / cropWidth, bitmapHeight / cropHeight);
-    const float destinationWidth = cropWidth * scale;
-    const float destinationHeight = cropHeight * scale;
-    const D2D1_RECT_F destination =
-        D2D1::RectF((bitmapWidth - destinationWidth) * 0.5f,
-                    topBarHeight + (bitmapHeight - destinationHeight) * 0.5f,
-                    (bitmapWidth + destinationWidth) * 0.5f,
-                    topBarHeight + (bitmapHeight + destinationHeight) * 0.5f);
-    renderer.DrawImageRegion(*bitmap_, destination, source,
+    DrawCanvasFrame(renderer, frame, topBarHeight, bitmapWidth, bitmapHeight);
+}
+
+void VideoPresenter::DrawCanvasFrame(D3DContext& renderer, const VideoCanvasFrame& frame,
+                                     float topBarHeight, float bitmapWidth,
+                                     float bitmapHeight) const {
+    if (!bitmap_ || frame.destination.right <= frame.destination.left ||
+        frame.destination.bottom <= frame.destination.top ||
+        frame.source.right <= frame.source.left || frame.source.bottom <= frame.source.top) {
+        // 几何无效时退回整幅绘制，避免出现空白帧。
+        if (bitmap_) {
+            renderer.DrawImage(*bitmap_, D2D1::Matrix3x2F::Translation(0.0f, topBarHeight));
+        }
+        return;
+    }
+    const float backdropAlpha = std::clamp(frame.backdropAlpha, 0.0f, 1.0f);
+    if (backdropAlpha > 0.001f) {
+        renderer.FillRect(D2D1::RectF(0.0f, topBarHeight, bitmapWidth, bitmapHeight + topBarHeight),
+                          frame.backdropColor, backdropAlpha);
+    }
+    renderer.DrawImageRegion(*bitmap_, frame.destination, frame.source,
                              D2D1_INTERPOLATION_MODE_LINEAR);
 }
 

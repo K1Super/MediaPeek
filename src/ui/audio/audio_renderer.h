@@ -11,6 +11,7 @@
 #include "domain/audio/audio_engine.h"
 #include "domain/audio/audio_queue.h"
 #include "presentation/design/audio_layout.h"
+#include "ui/audio/audio_queue_renderer.h"
 
 namespace mediapeek {
 
@@ -32,7 +33,7 @@ struct AudioRenderState {
     AudioPlayMode playMode = AudioPlayMode::Loop;
     float playModeAnim = 1.0f;
     AudioPlaybackState state = AudioPlaybackState::Empty;
-    bool hasCover = false;
+    // 当前曲目嵌入封面；为空时绘制内置默认封面。
     ID2D1Bitmap1* cover = nullptr;
     AudioHit hover = AudioHit::None;
     AudioHit pressed = AudioHit::None;
@@ -66,6 +67,7 @@ public:
 
 private:
     bool CreateDeviceResources();
+    bool LoadDefaultCover();
     void CreateTextFormats();
     void DrawEmptyState(const AudioRenderState& state, float scale);
     void DrawTrack(const AudioRenderState& state, float scale);
@@ -86,6 +88,12 @@ private:
                           const D2D1_RECT_F& rect, ID2D1Brush* brush);
 
     ID2D1DeviceContext* context_ = nullptr;
+    HINSTANCE instance_ = nullptr;
+    AudioQueueRenderer queueRenderer_;
+    // 无嵌入封面时的内置默认封面（设计参考稿 art-album）。
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> defaultCover_;
+    // 播放三角共用几何，避免每帧为上一首/播放/下一首重复创建路径。
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> playGeometry_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> textBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secondaryBrush_;
@@ -103,9 +111,15 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primaryHoverBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primaryPressedBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secondaryHoverBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> volumeSurfaceBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> volumeBorderBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> volumeTrackBrush_;
+    // 视频同款暗场玻璃（0x1A1A1C 46% + 白 8% 描边）内部使用的浅色墨色与悬停底色。
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkInkBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkMutedBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkHoverBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkPressedBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkHairlineBrush_;
+    // 暗场玻璃常驻画刷：填充与描边，避免热路径逐帧创建临时画刷。
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkGlassFillBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkGlassBorderBrush_;
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleNarrowFormat_;

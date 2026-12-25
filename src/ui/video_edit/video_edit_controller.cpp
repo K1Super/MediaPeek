@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "foundation/messages/app_messages.h"
+#include "presentation/design/components/interaction_policy.h"
 #include "foundation/diagnostics/perf.h"
 #include "foundation/diagnostics/perf_log.h"
 #include "foundation/platform/file_commit.h"
@@ -279,9 +280,13 @@ void VideoEditController::EnterEdit() {
         return;
     }
     resumePlaybackOnCancel_ = !video->Paused();
-    // 先落定编辑态与过渡起点，再切换画布，保证首个过渡帧的状态一致。
+    // 进入编辑固定从裁剪工具开始，先清掉旧截取状态再取终点帧，保证起点与终点同一基准。
+    trimPanel_ = false;
+    trimDragging_ = false;
+    trimInDragging_ = false;
+    // 起点取当前显示帧：进入前可能已有裁剪或仍在退出过渡中，都能从当前画面连续收敛。
+    BeginTransition(TransitionPhase::Entering, EditCanvasFrame());
     mode_ = Mode::Editing;
-    BeginEnterTransition();
     video->SetPaused(true);
     video->SetCropCanvas(true);
     popup_ = Popup::None;
@@ -290,9 +295,9 @@ void VideoEditController::EnterEdit() {
     hoverHint_.Reset();
     cropTarget_ = CropTarget::None;
     cropDragging_ = false;
-    trimPanel_ = false;
-    trimDragging_ = false;
-    trimInDragging_ = false;
+    hoverCropRatio_ = -1;
+    hoverCropButton_ = 0;
+    pressedCropButton_ = 0;
     hoverCropLength_ = false;
     cropPreset_ = 0;
     cropRect_ = state_.hasCrop ? state_.crop : VideoCropRect{};
@@ -301,18 +306,69 @@ void VideoEditController::EnterEdit() {
     RequestRender();
 }
 
-void VideoEditController::BeginEnterTransition() {
-    transitionActive_ = true;
+void VideoEditController::BeginTransition(TransitionPhase phase,
+                                          const VideoCanvasFrame& target) {
+    transitionFrom_ = CurrentCanvasFrame();
+    transitionTo_ = target;
+    transitionPhase_ = phase;
     transitionStartMs_ = GetTickCount64();
     transitionRaw_ = 0.0f;
-    canvasProgress_ = 0.0f;
+    transitionEase_ = 0.0f;
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    transitionClientWidth_ = static_cast<float>(client.right - client.left);
+    transitionClientHeight_ = static_cast<float>(client.bottom - client.top);
 }
 
 void VideoEditController::EndTransition() {
-    transitionActive_ = false;
+    transitionPhase_ = TransitionPhase::None;
     transitionStartMs_ = 0;
     transitionRaw_ = 0.0f;
-    canvasProgress_ = 0.0f;
+    transitionEase_ = 0.0f;
+    transitionFrom_ = {};
+    transitionTo_ = {};
+    transitionClientWidth_ = 0.0f;
+    transitionClientHeight_ = 0.0f;
+    exitTrimPanel_ = false;
+}
+
+VideoCanvasFrame VideoEditController::BrowseCanvasFrame() const {
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const VideoCropRect* crop = state_.hasCrop ? &state_.crop : nullptr;
+    return ComputeVideoBrowseFrame(static_cast<float>(client.right - client.left),
+                                   static_cast<float>(client.bottom - client.top),
+                                   topBarHeight_, probe_.displayWidth, probe_.displayHeight,
+                                   crop);
+}
+
+VideoCanvasFrame VideoEditController::EditCanvasFrame() const {
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const float scale = std::max(1.0f, dpiScale_);
+    // 时长工具使用 64 DIP 高的截取条，让出高度需覆盖截取条。
+    const float bottomInset = trimPanel_ ? 64.0f * scale : VideoCropReservedPixels(scale);
+    return ComputeVideoEditFrame(static_cast<float>(client.right - client.left),
+                                 static_cast<float>(client.bottom - client.top), topBarHeight_,
+                                 bottomInset, probe_.displayWidth, probe_.displayHeight);
+}
+
+VideoCanvasFrame VideoEditController::CurrentCanvasFrame() const {
+    if (transitionPhase_ != TransitionPhase::None) {
+        return LerpVideoCanvasFrame(transitionFrom_, transitionTo_, transitionEase_);
+    }
+    if (mode_ == Mode::Editing) {
+        return EditCanvasFrame();
+    }
+    return BrowseCanvasFrame();
+}
+
+bool VideoEditController::TransitionDrawFrame(VideoCanvasFrame& frame) const {
+    if (transitionPhase_ == TransitionPhase::None) {
+        return false;
+    }
+    frame = LerpVideoCanvasFrame(transitionFrom_, transitionTo_, transitionEase_);
+    return true;
 }
 
 float VideoEditController::EaseOutCubic(float t) {
@@ -327,16 +383,34 @@ float VideoEditController::SmoothStep(float t) {
 }
 
 void VideoEditController::UpdateTransition() {
-    if (!transitionActive_) {
+    if (transitionPhase_ == TransitionPhase::None) {
         return;
     }
-    const ULONGLONG elapsed = GetTickCount64() - transitionStartMs_;
-    transitionRaw_ =
-        std::clamp(static_cast<float>(elapsed) / static_cast<float>(kEnterTransitionMs),
-                   0.0f, 1.0f);
-    canvasProgress_ = EaseOutCubic(transitionRaw_);
-    if (transitionRaw_ >= 1.0f) {
-        transitionActive_ = false;
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const float clientWidth = static_cast<float>(client.right - client.left);
+    const float clientHeight = static_cast<float>(client.bottom - client.top);
+    if (clientWidth != transitionClientWidth_ || clientHeight != transitionClientHeight_) {
+        // 窗口尺寸变化时立即收束过渡，避免冻结帧与窗口几何错位。
+        transitionRaw_ = 1.0f;
+        transitionEase_ = 1.0f;
+    } else {
+        const ULONGLONG elapsed = GetTickCount64() - transitionStartMs_;
+        transitionRaw_ = std::clamp(
+            static_cast<float>(elapsed) / static_cast<float>(interaction::kEditTransitionMs), 0.0f,
+            1.0f);
+        transitionEase_ = EaseOutCubic(transitionRaw_);
+    }
+    if (transitionRaw_ < 1.0f) {
+        return;
+    }
+    const TransitionPhase finished = transitionPhase_;
+    EndTransition();
+    if (finished == TransitionPhase::Exiting) {
+        // 退出收束后再切回浏览绘制路径：切换瞬间两套几何完全一致，画面无跳变。
+        if (VideoPresenter* video = session_.video()) {
+            video->SetCropCanvas(false);
+        }
     }
 }
 
@@ -390,21 +464,29 @@ void VideoEditController::ExitEdit(bool apply) {
     } else if (video != nullptr && resumePlaybackOnCancel_) {
         video->SetPaused(false);
     }
+    // 退出沿用与进入对称的画布过渡：起点是当前显示的编辑画布帧，
+    // 终点按退出后的状态取浏览帧（有裁剪时收敛到裁剪放大预览，否则回到整幅铺满）。
+    // 起点必须在清掉截取工具状态前记录，保证时长工具退出的首帧画面不跳动。
+    exitTrimPanel_ = trimPanel_;
+    BeginTransition(TransitionPhase::Exiting, BrowseCanvasFrame());
+    if (GetCapture() == hwnd_) {
+        ReleaseCapture();
+    }
+    trimPanel_ = false;
+    trimDragging_ = false;
+    trimInDragging_ = false;
     mode_ = Mode::None;
     hoverAction_ = VideoDockAction::None;
     pressedAction_ = VideoDockAction::None;
     hoverHint_.Reset();
-    EndTransition();
     cropDragging_ = false;
     cropTarget_ = CropTarget::None;
-    trimPanel_ = false;
-    trimDragging_ = false;
-    trimInDragging_ = false;
+    hoverCropRatio_ = -1;
+    hoverCropButton_ = 0;
+    pressedCropButton_ = 0;
+    hoverCropLength_ = false;
     trimHover_ = TrimPart::None;
     trimPressed_ = TrimPart::None;
-    if (video != nullptr) {
-        video->SetCropCanvas(false);
-    }
     RequestRender();
 }
 
@@ -592,6 +674,11 @@ void VideoEditController::StartExport(bool overwrite, const std::wstring& target
                   true);
         return;
     }
+    // 导出面板接管界面：残留的进出编辑过渡立即收束，画面回到当前编辑状态的稳定预览。
+    if (transitionPhase_ != TransitionPhase::None) {
+        EndTransition();
+        video->SetCropCanvas(false);
+    }
     exportResumePosition_ = video->Position();
     exportResumePlaying_ = !video->Paused();
     freezeOverwrite_ = overwrite;
@@ -646,12 +733,13 @@ bool VideoEditController::CanLeave(std::function<void()> proceed) {
         SetStatus(L"正在导出视频，请稍候", false);
         return false;
     }
-    if (mode_ == Mode::Editing) {
-        ExitEdit(false);
-    }
     if (!dirty_) {
+        if (mode_ == Mode::Editing) {
+            ExitEdit(false);
+        }
         return true;
     }
+    // 已修改：先询问保存/放弃/返回；选择「返回」必须保留当前编辑工具与状态。
     if (!showDialog_ || !showDialog_(UnsavedDialogRequest(),
                                      [this, proceed](int index) {
                                          OnUnsavedLeaveResult(index, proceed);
@@ -691,10 +779,10 @@ bool VideoEditController::RequestClose() {
         RequestRender();
         return false;
     }
-    if (mode_ == Mode::Editing) {
-        ExitEdit(false);
-    }
     if (!dirty_) {
+        if (mode_ == Mode::Editing) {
+            ExitEdit(false);
+        }
         return true;
     }
     if (!showDialog_ || !showDialog_(UnsavedDialogRequest(), [this](int index) {
@@ -707,16 +795,34 @@ bool VideoEditController::RequestClose() {
 
 void VideoEditController::OnUnsavedCloseResult(int index) {
     if (index == kUnsavedSave) {
+        if (mode_ == Mode::Editing) {
+            ExitEdit(true);
+            if (mode_ == Mode::Editing) {
+                return;
+            }
+        }
         RequestSaveAsExport([this] { PostMessageW(hwnd_, WM_CLOSE, 0, 0); });
     } else if (index == kUnsavedDiscard) {
+        if (mode_ == Mode::Editing) {
+            ExitEdit(false);
+        }
         DiscardEditsAndClose();
     }
 }
 
 void VideoEditController::OnUnsavedLeaveResult(int index, std::function<void()> proceed) {
     if (index == kUnsavedSave) {
+        if (mode_ == Mode::Editing) {
+            ExitEdit(true);
+            if (mode_ == Mode::Editing) {
+                return;
+            }
+        }
         RequestSaveAsExport(std::move(proceed));
     } else if (index == kUnsavedDiscard) {
+        if (mode_ == Mode::Editing) {
+            ExitEdit(false);
+        }
         ResetSessionState();
         ApplyTrimRangeToPresenter();
         RequestRender();
@@ -784,6 +890,11 @@ bool VideoEditController::IsEditing() const {
 }
 
 bool VideoEditController::IsExporting() const { return exporting_; }
+
+bool VideoEditController::EditCanvasActive() const {
+    // 退出过渡期间画面仍从编辑画布收敛，背景保持编辑画布直到过渡收束。
+    return IsEditing() || exporting_ || transitionPhase_ == TransitionPhase::Exiting;
+}
 
 float VideoEditController::CropReservedPixels() const {
     if (mode_ != Mode::Editing) {

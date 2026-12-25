@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cstdint>
+
 #include <d2d1.h>
+
+#include "domain/video/edit/video_edit_state.h"
 
 namespace mediapeek {
 
@@ -76,5 +80,30 @@ VideoConfirmLayout ComputeVideoConfirmLayout(float width, float height, float to
 D2D1_RECT_F ComputeVideoContentRect(float width, float height, float topBar,
                                     float bottomInset, int displayWidth,
                                     int displayHeight);
+
+// 视频画布帧：画面在客户区中的目标矩形与纹理内源矩形，以及画面之外的底色遮罩。
+// 浏览态、编辑画布与进出编辑的过渡帧共用同一描述，视频绘制与裁剪遮罩据此保持严格同源。
+struct VideoCanvasFrame {
+    D2D1_RECT_F destination{};
+    D2D1_RECT_F source{};
+    // 纹理内整幅视频内容矩形；源矩形相对它的归一化区间用于映射裁剪框。
+    D2D1_RECT_F contentSource{};
+    float backdropAlpha = 0.0f;
+    uint32_t backdropColor = 0x000000;
+};
+
+// 浏览态画面帧：有裁剪时按裁剪区域放大居中，否则整幅等比铺满内容区。
+VideoCanvasFrame ComputeVideoBrowseFrame(float width, float height, float topBar,
+                                         int displayWidth, int displayHeight,
+                                         const VideoCropRect* crop);
+// 编辑画布帧：视频整幅绘制在底部让出编辑底栏的内容区，不铺底色遮罩。
+VideoCanvasFrame ComputeVideoEditFrame(float width, float height, float topBar,
+                                       float bottomInset, int displayWidth,
+                                       int displayHeight);
+// 过渡帧插值：矩形四边、底色透明度与颜色分量同步线性插值。
+VideoCanvasFrame LerpVideoCanvasFrame(const VideoCanvasFrame& from, const VideoCanvasFrame& to,
+                                      float progress);
+// 把归一化裁剪框映射为画面帧上的屏幕矩形；源矩形随过渡收缩时自动贴合裁剪区域。
+D2D1_RECT_F MapVideoCropFrame(const VideoCropRect& crop, const VideoCanvasFrame& frame);
 
 }  // namespace mediapeek

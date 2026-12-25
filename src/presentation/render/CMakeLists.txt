@@ -2,8 +2,11 @@ mediapeek_layer_library(mediapeek_render
     SOURCES
         d3d_context.cpp
         ui_renderer.cpp
+        ui_background.cpp
+        video_bar_renderer.cpp
     DEPS
         mediapeek_design
+        mediapeek_components
         mediapeek_image
     PRIVATE_DEPS
         d2d1

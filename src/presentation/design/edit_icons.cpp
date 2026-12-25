@@ -96,82 +96,6 @@ void FillIconGeometry(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, floa
 
 }  // namespace
 
-void DrawSurface(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
-                 ID2D1Brush* fill, ID2D1Brush* border) {
-    const float radius = kPanelRadiusDip * scale;
-    context->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), fill);
-    context->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), border, 1.0f);
-}
-
-void DrawVolumePopup(ID2D1DeviceContext* context, const D2D1_RECT_F& popup,
-                     const D2D1_RECT_F& track, float ratio, float scale,
-                     ID2D1Brush* surface, ID2D1Brush* border, ID2D1Brush* trackBrush,
-                     ID2D1Brush* ink, float appear, float emphasis) {
-    if (context == nullptr || surface == nullptr || border == nullptr ||
-        trackBrush == nullptr || ink == nullptr) {
-        return;
-    }
-    const float appearClamped = std::clamp(appear, 0.0f, 1.0f);
-    if (appearClamped <= 0.001f) {
-        return;
-    }
-    const float emphasisClamped = std::clamp(emphasis, 0.0f, 1.0f);
-    // 自底部锚点向上展开：缓出曲线驱动轻微上移、缩放与同步淡入，收起时沿同一曲线反向加速消失。
-    const float inverse = 1.0f - appearClamped;
-    const float eased = 1.0f - inverse * inverse * inverse;
-    const bool transitioning = appearClamped < 0.999f;
-    ID2D1Brush* brushes[4] = {surface, border, trackBrush, ink};
-    float previousOpacities[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    D2D1_MATRIX_3X2_F previousTransform = D2D1::Matrix3x2F::Identity();
-    if (transitioning) {
-        for (int index = 0; index < 4; ++index) {
-            previousOpacities[index] = brushes[index]->GetOpacity();
-            brushes[index]->SetOpacity(previousOpacities[index] * eased);
-        }
-        context->GetTransform(&previousTransform);
-        const float anchorX = (popup.left + popup.right) * 0.5f;
-        const float anchorY = popup.bottom;
-        const float scaleX = 0.92f + 0.08f * eased;
-        const float scaleY = 0.78f + 0.22f * eased;
-        const float offsetY = (1.0f - eased) * 6.0f * scale;
-        context->SetTransform(D2D1::Matrix3x2F::Translation(-anchorX, -anchorY) *
-                              D2D1::Matrix3x2F::Scale(scaleX, scaleY) *
-                              D2D1::Matrix3x2F::Translation(anchorX, anchorY + offsetY) *
-                              previousTransform);
-    }
-    const float radius = kGlassPanelRadiusDip * scale;
-    context->FillRoundedRectangle(D2D1::RoundedRect(popup, radius, radius), surface);
-    context->DrawRoundedRectangle(D2D1::RoundedRect(popup, radius, radius), border, 1.0f);
-    if (track.bottom > track.top) {
-        // 竖直滑块自弹层底部向顶部增长，底端为 0、顶端为 1；悬停或拖拽时轨道与滑块同步加粗。
-        const float centerX = (track.left + track.right) * 0.5f;
-        const float trackWidth = (kVolumeTrackWidthDip + 0.8f * emphasisClamped) * scale;
-        const float trackRadius = trackWidth * 0.5f;
-        const D2D1_RECT_F visibleTrack =
-            D2D1::RectF(centerX - trackRadius, track.top, centerX + trackRadius, track.bottom);
-        context->FillRoundedRectangle(D2D1::RoundedRect(visibleTrack, trackRadius, trackRadius),
-                                      trackBrush);
-        const float clamped = std::clamp(ratio, 0.0f, 1.0f);
-        const float fillTop = track.bottom - (track.bottom - track.top) * clamped;
-        if (fillTop < track.bottom) {
-            context->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(visibleTrack.left, fillTop, visibleTrack.right, track.bottom),
-                    trackRadius, trackRadius),
-                ink);
-        }
-        const float knobRadius = (kVolumeKnobRadiusDip + 0.8f * emphasisClamped) * scale;
-        context->FillEllipse(
-            D2D1::Ellipse(D2D1::Point2F(centerX, fillTop), knobRadius, knobRadius), ink);
-    }
-    if (transitioning) {
-        context->SetTransform(previousTransform);
-        for (int index = 0; index < 4; ++index) {
-            brushes[index]->SetOpacity(previousOpacities[index]);
-        }
-    }
-}
-
 void DrawHoverFill(ID2D1DeviceContext* context, const D2D1_RECT_F& rect, float scale,
                    ID2D1Brush* brush, bool visible) {
     if (!visible) {
@@ -300,51 +224,6 @@ int ActionToIndex(EditAction action) {
         default:
             return -1;
     }
-}
-
-void DrawTooltip(ID2D1DeviceContext* context, const D2D1_RECT_F& content,
-                 const D2D1_RECT_F& anchor, const wchar_t* text, float scale,
-                 ID2D1Brush* surface, ID2D1Brush* border, ID2D1Brush* textBrush,
-                 IDWriteTextFormat* format, TooltipPlacement placement) {
-    if (text == nullptr || *text == L'\0' || format == nullptr) {
-        return;
-    }
-    const float width = (static_cast<float>(wcslen(text)) * 12.5f + 18.0f) * scale;
-    const float height = 26.0f * scale;
-    float left = 0.0f;
-    float top = 0.0f;
-    if (placement == TooltipPlacement::Above) {
-        // 底栏按钮上方：水平居中于按钮，纵向浮在控件区域上沿之外。
-        left = (anchor.left + anchor.right) * 0.5f - width * 0.5f;
-        left = std::clamp(left, content.left + 8.0f * scale,
-                          std::max(content.left + 8.0f * scale,
-                                   content.right - width - 8.0f * scale));
-        top = std::max(content.top + 8.0f * scale,
-                       anchor.top - height - 8.0f * scale);
-    } else {
-        left = anchor.left - 8.0f * scale - width;
-        left = std::max(content.left + 8.0f * scale, left);
-        top = (anchor.top + anchor.bottom) * 0.5f - height * 0.5f;
-        top = std::clamp(top, content.top + 8.0f * scale,
-                         std::max(content.top + 8.0f * scale,
-                                  content.bottom - height - 8.0f * scale));
-    }
-    const D2D1_RECT_F rect = D2D1::RectF(left, top, left + width, top + height);
-    context->FillRoundedRectangle(D2D1::RoundedRect(rect, 7.0f * scale, 7.0f * scale),
-                                  surface);
-    context->DrawRoundedRectangle(D2D1::RoundedRect(rect, 7.0f * scale, 7.0f * scale),
-                                  border, 1.0f);
-    const D2D1_RECT_F textRect = D2D1::RectF(rect.left + 9.0f * scale, rect.top,
-                                             rect.right - 9.0f * scale, rect.bottom);
-    // 共用文本格式的对齐方式因调用方而异，气泡内临时切换为双向居中后恢复原值。
-    const DWRITE_TEXT_ALIGNMENT previousAlignment = format->GetTextAlignment();
-    const DWRITE_PARAGRAPH_ALIGNMENT previousParagraph = format->GetParagraphAlignment();
-    format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    context->DrawText(text, static_cast<UINT32>(wcslen(text)), format, textRect, textBrush,
-                      D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-    format->SetTextAlignment(previousAlignment);
-    format->SetParagraphAlignment(previousParagraph);
 }
 
 }  // namespace edit_icons

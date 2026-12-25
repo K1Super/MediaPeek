@@ -78,7 +78,7 @@ int HitTestVideoSpeedOption(const VideoBarLayout& layout, int x, int y) {
 
 bool IsOverVideoContent(int y, uint32_t clientHeight, float dpiScale) {
     return static_cast<float>(y) <
-           static_cast<float>(clientHeight) - kVideoBarHeightDip * dpiScale;
+           static_cast<float>(clientHeight) - (kVideoBarHeightDip + kVideoBarBottomDip) * dpiScale;
 }
 
 }  // namespace mediapeek

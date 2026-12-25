@@ -5,6 +5,7 @@
 #include <optional>
 
 #include "foundation/shell/file_dialog.h"
+#include "presentation/design/components/interaction_policy.h"
 
 namespace mediapeek {
 
@@ -29,7 +30,7 @@ void EditController::RecomputeDirty() {
 }
 
 bool EditController::HasPreview() const {
-    return hasSource_ && (dirty_ || cropping_ || savedPreview_);
+    return hasSource_ && (dirty_ || cropping_ || savedPreview_ || transitionActive_);
 }
 
 void EditController::SyncViewToState() {
@@ -261,6 +262,8 @@ void EditController::ExitCrop(bool apply) {
     if (!cropping_) {
         return;
     }
+    // 退出过渡起点必须在修改裁剪状态与视图之前记录，保证首帧画面连续。
+    BeginExitCropTransition();
     if (apply && cropCanvasWidth_ > 0.0f && cropCanvasHeight_ > 0.0f) {
         const CropRect clamped = ClampCropToCanvas(
             cropRect_, cropCanvasWidth_, cropCanvasHeight_,
@@ -281,7 +284,6 @@ void EditController::ExitCrop(bool apply) {
     }
     cropping_ = false;
     angleDragging_ = false;
-    EndCropTransition();
     cropDragging_ = false;
     cropPreset_ = 0;
     popup_ = EditPopup::None;
@@ -314,10 +316,25 @@ void EditController::ApplyCropPreset(int preset) {
 }
 
 void EditController::BeginCropTransition() {
-    // 进入前的总变换：纹理→预览输出→屏幕；之后插值到裁剪画布的最终变换。
-    const D2D1_MATRIX_3X2_F viewTransform = viewState_.Transform();
-    DecomposeTransition(PreviewMatrix() * viewTransform, transitionFrom_);
+    // 进入前的总变换与可见区域：纹理→预览输出→屏幕；之后插值到裁剪画布的最终变换。
+    // 起点取当前显示状态，退出过渡中途再次进入也能连续收敛。
+    DecomposeTransition(CurrentDisplayTransform(), transitionFrom_);
+    transitionFromClip_ = CurrentDisplayClipRect();
+    transitionCanvasFrom_ = CanvasMatrix();
     transitionActive_ = true;
+    transitionExiting_ = false;
+    transitionStartMs_ = GetTickCount64();
+    transitionRaw_ = 0.0f;
+    transitionEase_ = 0.0f;
+}
+
+void EditController::BeginExitCropTransition() {
+    // 退出起点是当前显示的裁剪画布（含进入中途退出时的插值状态）。
+    DecomposeTransition(CurrentDisplayTransform(), transitionFrom_);
+    transitionFromClip_ = CurrentDisplayClipRect();
+    transitionCanvasFrom_ = CanvasMatrix();
+    transitionActive_ = true;
+    transitionExiting_ = true;
     transitionStartMs_ = GetTickCount64();
     transitionRaw_ = 0.0f;
     transitionEase_ = 0.0f;
@@ -325,9 +342,12 @@ void EditController::BeginCropTransition() {
 
 void EditController::EndCropTransition() {
     transitionActive_ = false;
+    transitionExiting_ = false;
     transitionStartMs_ = 0;
     transitionRaw_ = 0.0f;
     transitionEase_ = 0.0f;
+    transitionFromClip_ = {};
+    transitionCanvasFrom_ = D2D1::Matrix3x2F::Identity();
 }
 
 void EditController::UpdateTransition() {
@@ -336,10 +356,12 @@ void EditController::UpdateTransition() {
     }
     const ULONGLONG elapsed = GetTickCount64() - transitionStartMs_;
     transitionRaw_ = std::clamp(
-        static_cast<float>(elapsed) / static_cast<float>(kCropTransitionMs), 0.0f, 1.0f);
+        static_cast<float>(elapsed) / static_cast<float>(interaction::kEditTransitionMs), 0.0f,
+        1.0f);
     transitionEase_ = EaseOutCubic(transitionRaw_);
     if (transitionRaw_ >= 1.0f) {
         transitionActive_ = false;
+        transitionExiting_ = false;
     }
 }
 
@@ -392,15 +414,24 @@ bool EditController::InterpolateTransition(const D2D1_MATRIX_3X2_F& viewTransfor
     if (!transitionActive_) {
         return false;
     }
-    TransitionTransform target;
-    DecomposeTransition(PreviewMatrix() * viewTransform, target);
-    if (target.mirrored != transitionFrom_.mirrored) {
-        // 镜像方向在过渡中被改变时直接落位，避免旋转与镜像混插产生错误画面。
-        transform = PreviewMatrix() * viewTransform;
+    const D2D1_MATRIX_3X2_F target = PreviewMatrix() * viewTransform;
+    TransitionTransform targetParams;
+    DecomposeTransition(target, targetParams);
+    if (targetParams.mirrored != transitionFrom_.mirrored) {
+        // 镜像方向在过渡中改变（如退出裁剪回滚翻转）无法按相似变换插值，
+        // 改用矩阵逐元素插值保证画面连续，不出现落位跳变。
+        const D2D1_MATRIX_3X2_F from = ComposeTransition(transitionFrom_);
+        const float t = transitionEase_;
+        transform = D2D1::Matrix3x2F(from._11 + (target._11 - from._11) * t,
+                                     from._12 + (target._12 - from._12) * t,
+                                     from._21 + (target._21 - from._21) * t,
+                                     from._22 + (target._22 - from._22) * t,
+                                     from._31 + (target._31 - from._31) * t,
+                                     from._32 + (target._32 - from._32) * t);
         return true;
     }
     constexpr float kPi = 3.14159265358979323846f;
-    float deltaAngle = target.angle - transitionFrom_.angle;
+    float deltaAngle = targetParams.angle - transitionFrom_.angle;
     while (deltaAngle > kPi) {
         deltaAngle -= 2.0f * kPi;
     }
@@ -410,10 +441,10 @@ bool EditController::InterpolateTransition(const D2D1_MATRIX_3X2_F& viewTransfor
     TransitionTransform current;
     current.angle = transitionFrom_.angle + deltaAngle * transitionEase_;
     current.scale =
-        transitionFrom_.scale + (target.scale - transitionFrom_.scale) * transitionEase_;
-    current.dx = transitionFrom_.dx + (target.dx - transitionFrom_.dx) * transitionEase_;
-    current.dy = transitionFrom_.dy + (target.dy - transitionFrom_.dy) * transitionEase_;
-    current.mirrored = target.mirrored;
+        transitionFrom_.scale + (targetParams.scale - transitionFrom_.scale) * transitionEase_;
+    current.dx = transitionFrom_.dx + (targetParams.dx - transitionFrom_.dx) * transitionEase_;
+    current.dy = transitionFrom_.dy + (targetParams.dy - transitionFrom_.dy) * transitionEase_;
+    current.mirrored = targetParams.mirrored;
     transform = ComposeTransition(current);
     return true;
 }
@@ -423,14 +454,94 @@ bool EditController::AnimatedPreviewTransform(const D2D1_MATRIX_3X2_F& viewTrans
     return InterpolateTransition(viewTransform, transform);
 }
 
-D2D1_MATRIX_3X2_F EditController::CropDisplayTransform() const {
+D2D1_MATRIX_3X2_F EditController::CurrentDisplayTransform() const {
     const D2D1_MATRIX_3X2_F viewTransform = viewState_.Transform();
-    D2D1_MATRIX_3X2_F total;
-    if (!InterpolateTransition(viewTransform, total)) {
-        return viewTransform;
+    D2D1_MATRIX_3X2_F transform;
+    if (InterpolateTransition(viewTransform, transform)) {
+        return transform;
     }
-    // 裁剪框与照片共用同一插值结果：先把画布坐标还原到纹理坐标，再走过渡总变换。
-    return InvertMatrix(PreviewMatrix()) * total;
+    return PreviewMatrix() * viewTransform;
+}
+
+D2D1_RECT_F EditController::OutputClipRect(const D2D1_MATRIX_3X2_F& transform) const {
+    uint32_t outputWidth = 0;
+    uint32_t outputHeight = 0;
+    if (!PreviewOutputSize(outputWidth, outputHeight)) {
+        return D2D1::RectF();
+    }
+    const auto mapPoint = [&transform](float x, float y, float& mappedX, float& mappedY) {
+        mappedX = x * transform._11 + y * transform._21 + transform._31;
+        mappedY = x * transform._12 + y * transform._22 + transform._32;
+    };
+    float cornersX[4]{};
+    float cornersY[4]{};
+    mapPoint(0.0f, 0.0f, cornersX[0], cornersY[0]);
+    mapPoint(static_cast<float>(outputWidth), 0.0f, cornersX[1], cornersY[1]);
+    mapPoint(0.0f, static_cast<float>(outputHeight), cornersX[2], cornersY[2]);
+    mapPoint(static_cast<float>(outputWidth), static_cast<float>(outputHeight), cornersX[3],
+             cornersY[3]);
+    float minX = cornersX[0];
+    float minY = cornersY[0];
+    float maxX = cornersX[0];
+    float maxY = cornersY[0];
+    for (int index = 1; index < 4; ++index) {
+        minX = std::min(minX, cornersX[index]);
+        minY = std::min(minY, cornersY[index]);
+        maxX = std::max(maxX, cornersX[index]);
+        maxY = std::max(maxY, cornersY[index]);
+    }
+    return D2D1::RectF(minX, minY, maxX, maxY);
+}
+
+bool EditController::AnimatedClipRect(const D2D1_MATRIX_3X2_F& viewTransform,
+                                      D2D1_RECT_F& rect) const {
+    if (!transitionActive_) {
+        return false;
+    }
+    const D2D1_RECT_F targetClip = OutputClipRect(PreviewMatrix() * viewTransform);
+    if (targetClip.right <= targetClip.left || targetClip.bottom <= targetClip.top) {
+        rect = transitionFromClip_;
+        return true;
+    }
+    const float t = transitionEase_;
+    const auto lerpValue = [t](float from, float to) { return from + (to - from) * t; };
+    rect = D2D1::RectF(lerpValue(transitionFromClip_.left, targetClip.left),
+                       lerpValue(transitionFromClip_.top, targetClip.top),
+                       lerpValue(transitionFromClip_.right, targetClip.right),
+                       lerpValue(transitionFromClip_.bottom, targetClip.bottom));
+    return true;
+}
+
+D2D1_RECT_F EditController::CurrentDisplayClipRect() const {
+    const D2D1_MATRIX_3X2_F viewTransform = viewState_.Transform();
+    D2D1_RECT_F rect{};
+    if (AnimatedClipRect(viewTransform, rect)) {
+        return rect;
+    }
+    return OutputClipRect(PreviewMatrix() * viewTransform);
+}
+
+D2D1_MATRIX_3X2_F EditController::CanvasMatrix() const {
+    const ImageBitmap* image = CurrentImage();
+    if (!hasSource_ || image == nullptr) {
+        return D2D1::Matrix3x2F::Identity();
+    }
+    EditState preview = state_;
+    preview.cropLeft = 0.0f;
+    preview.cropTop = 0.0f;
+    preview.cropRight = 1.0f;
+    preview.cropBottom = 1.0f;
+    return ComputeEditGeometry(preview, caps_.logicalWidth, caps_.logicalHeight, image->width,
+                               image->height)
+        .textureToOutput;
+}
+
+D2D1_MATRIX_3X2_F EditController::CropDisplayTransform() const {
+    // 裁剪框与照片共用同一插值结果：画布坐标先经起点画布矩阵还原到纹理，再走过渡总变换。
+    // 退出回滚旋转或翻转时，裁剪框仍按起点画布坐标系映射，不会在淡出期间错位。
+    const D2D1_MATRIX_3X2_F canvas =
+        transitionActive_ ? transitionCanvasFrom_ : CanvasMatrix();
+    return InvertMatrix(canvas) * CurrentDisplayTransform();
 }
 
 bool EditController::RequiresJpegReencode() const {

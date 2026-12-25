@@ -1,10 +1,15 @@
 #include "ui/widgets/modal_dialog.h"
 
 #include <d2d1helper.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <cmath>
+
+#include "foundation/messages/app_messages.h"
+#include "presentation/design/components/ui_components.h"
+#include "presentation/design/ui_theme.h"
 
 namespace mediapeek {
 namespace {
@@ -33,8 +38,7 @@ bool ModalDialog::Initialize(ID2D1DeviceContext* context) {
     }
     CreateVisuals();
     CreateTextFormats();
-    return context_ != nullptr && textBrush_ && surfaceBrush_ && borderBrush_ &&
-           messageFormat_ && detailFormat_ && buttonFormat_;
+    return Ready();
 }
 
 void ModalDialog::Shutdown() {
@@ -60,7 +64,13 @@ bool ModalDialog::Reinitialize(ID2D1DeviceContext* context) {
     if (active_ && requestRender_) {
         requestRender_();
     }
-    return true;
+    return Ready();
+}
+
+bool ModalDialog::Ready() const {
+    return context_ != nullptr && textBrush_ && secondaryBrush_ && darkTextBrush_ &&
+           primaryBrush_ && primaryHoverBrush_ && primaryPressedBrush_ && dangerBrush_ &&
+           dangerHoverBrush_ && scrimBrush_ && messageFormat_ && detailFormat_ && buttonFormat_;
 }
 
 void ModalDialog::SetDpiScale(float scale) {
@@ -83,17 +93,16 @@ void ModalDialog::CreateVisuals() {
                                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>& brush) {
         context_->CreateSolidColorBrush(D2D1::ColorF(color, alpha), &brush);
     };
-    create(0x1A1A1A, 1.0f, textBrush_);
-    create(0x6E6E6E, 1.0f, secondaryBrush_);
-    create(0xFFFFFF, 1.0f, surfaceBrush_);
-    create(0xE0E0E0, 1.0f, borderBrush_);
-    create(0xEDEDED, 1.0f, primaryBrush_);
-    create(0xE2E2E2, 1.0f, primaryHoverBrush_);
-    create(0xD8D8D8, 1.0f, primaryPressedBrush_);
-    create(0xF4F4F4, 1.0f, secondaryHoverBrush_);
-    create(0xB3261E, 1.0f, dangerBrush_);
-    create(0xC42B1C, 1.0f, dangerHoverBrush_);
-    create(0x000000, 0.22f, scrimBrush_);
+    // 弹层与视频底栏同款暗场玻璃，文字切换为浅色；浅灰主按钮与危险按钮保留深色文字。
+    create(kDarkTextColor, kDarkTextAlpha, textBrush_);
+    create(kDarkTextColor, kDarkSecondaryTextAlpha, secondaryBrush_);
+    create(kTextColor, 1.0f, darkTextBrush_);
+    create(kButtonPrimaryColor, 1.0f, primaryBrush_);
+    create(kButtonPrimaryHoverColor, 1.0f, primaryHoverBrush_);
+    create(kButtonPrimaryPressedColor, 1.0f, primaryPressedBrush_);
+    create(kDangerColor, 1.0f, dangerBrush_);
+    create(kDangerHoverColor, 1.0f, dangerHoverBrush_);
+    create(0x000000, kScrimAlpha, scrimBrush_);
 }
 
 void ModalDialog::ShutdownVisuals() {
@@ -102,12 +111,10 @@ void ModalDialog::ShutdownVisuals() {
     buttonFormat_.Reset();
     textBrush_.Reset();
     secondaryBrush_.Reset();
-    surfaceBrush_.Reset();
-    borderBrush_.Reset();
+    darkTextBrush_.Reset();
     primaryBrush_.Reset();
     primaryHoverBrush_.Reset();
     primaryPressedBrush_.Reset();
-    secondaryHoverBrush_.Reset();
     dangerBrush_.Reset();
     dangerHoverBrush_.Reset();
     scrimBrush_.Reset();
@@ -123,15 +130,15 @@ void ModalDialog::CreateTextFormats() {
     const float scale = std::max(1.0f, dpiScale_);
     dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
                                      DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                                     DWRITE_FONT_STRETCH_NORMAL, 13.5f * scale, L"zh-CN",
-                                     &messageFormat_);
+                                     DWRITE_FONT_STRETCH_NORMAL, kFontSubheadingDip * scale,
+                                     L"zh-CN", &messageFormat_);
     dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
                                      DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                     DWRITE_FONT_STRETCH_NORMAL, 12.0f * scale, L"zh-CN",
+                                     DWRITE_FONT_STRETCH_NORMAL, kFontBodySmDip * scale, L"zh-CN",
                                      &detailFormat_);
     dwriteFactory_->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
                                      DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                     DWRITE_FONT_STRETCH_NORMAL, 12.5f * scale, L"zh-CN",
+                                     DWRITE_FONT_STRETCH_NORMAL, kFontBodySmDip * scale, L"zh-CN",
                                      &buttonFormat_);
 
     const auto configure = [](IDWriteTextFormat* format, DWRITE_WORD_WRAPPING wrapping,
@@ -171,6 +178,7 @@ void ModalDialog::Begin(HWND hwnd, const DialogRequest& request,
     result_ = -1;
     hover_ = -1;
     pressed_ = -1;
+    focus_ = request_.defaultButton;
 }
 
 void ModalDialog::End() {
@@ -183,6 +191,7 @@ void ModalDialog::End() {
     request_ = DialogRequest{};
     hover_ = -1;
     pressed_ = -1;
+    focus_ = -1;
 }
 
 float ModalDialog::MeasureWidth(IDWriteTextFormat* format, const std::wstring& text) const {
@@ -328,10 +337,7 @@ void ModalDialog::Finish(int index) {
 }
 
 void ModalDialog::Cancel() {
-    int index = request_.cancelButton;
-    if (index < 0 || index >= static_cast<int>(request_.buttons.size())) {
-        index = request_.buttons.size() == 1 ? 0 : -1;
-    }
+    const int index = DialogCancelIndex(request_);
     if (index >= 0) {
         Finish(index);
     }
@@ -396,14 +402,38 @@ bool ModalDialog::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSELEAVE:
             SetHover(-1);
             return false;
-        case WM_KEYDOWN:
+        case WM_KEYDOWN: {
+            const int count = static_cast<int>(request_.buttons.size());
             if (wParam == VK_RETURN || wParam == VK_SPACE) {
-                Finish(request_.defaultButton);
+                const int target = focus_ >= 0 && focus_ < count ? focus_ : request_.defaultButton;
+                Finish(target);
             } else if (wParam == VK_ESCAPE) {
+                Cancel();
+            } else if (wParam == VK_TAB || wParam == VK_LEFT || wParam == VK_RIGHT) {
+                if (count > 0) {
+                    const bool backwards =
+                        wParam == VK_LEFT ||
+                        (wParam == VK_TAB && (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                    const int step = backwards ? -1 : 1;
+                    const int base = focus_ >= 0 && focus_ < count ? focus_ : request_.defaultButton;
+                    focus_ = (base + step + count) % count;
+                    if (requestRender_) {
+                        requestRender_();
+                    }
+                }
+            }
+            return true;
+        }
+        case WM_SYSKEYDOWN:
+            if (wParam == VK_F4) {
                 Cancel();
             }
             return true;
-        case WM_SYSKEYDOWN:
+        case WM_SYSCOMMAND:
+            if ((wParam & 0xFFF0) == SC_CLOSE) {
+                Cancel();
+            }
+            return true;
         case WM_CHAR:
         case WM_SYSCHAR:
         case WM_MOUSEWHEEL:
@@ -413,7 +443,11 @@ bool ModalDialog::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_MBUTTONDOWN:
         case WM_MBUTTONUP:
         case WM_CONTEXTMENU:
+        case WM_APPCOMMAND:
+        case WM_APP_MEDIA_KEY:
+            return true;
         case WM_DROPFILES:
+            DragFinish(reinterpret_cast<HDROP>(wParam));
             return true;
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
@@ -440,7 +474,7 @@ void ModalDialog::Draw(ID2D1DeviceContext* context, float width, float height) {
     if (!active_ || context == nullptr || width <= 0.0f || height <= 0.0f) {
         return;
     }
-    if (!scrimBrush_ || !surfaceBrush_ || !borderBrush_ || !textBrush_) {
+    if (!Ready()) {
         return;
     }
     const float scale = std::max(1.0f, dpiScale_);
@@ -451,11 +485,9 @@ void ModalDialog::Draw(ID2D1DeviceContext* context, float width, float height) {
     if (layout.buttonCount <= 0) {
         return;
     }
-    const float panelRadius = 14.0f * scale;
-    context->FillRoundedRectangle(
-        D2D1::RoundedRect(layout.panel, panelRadius, panelRadius), surfaceBrush_.Get());
-    context->DrawRoundedRectangle(
-        D2D1::RoundedRect(layout.panel, panelRadius, panelRadius), borderBrush_.Get(), 1.0f);
+    const float panelRadius = kPanelRadiusDip * scale;
+    // 模态弹层与视频底栏同款暗场玻璃。
+    ui::DrawGlassPanel(context, layout.panel, panelRadius, scale);
 
     if (messageFormat_ && !request_.message.empty()) {
         context->DrawText(request_.message.c_str(),
@@ -469,11 +501,12 @@ void ModalDialog::Draw(ID2D1DeviceContext* context, float width, float height) {
                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
 
-    const float buttonRadius = 8.0f * scale;
+    const float buttonRadius = kControlRadiusDip * scale;
     for (int index = 0; index < layout.buttonCount; ++index) {
         const DialogButton& button = request_.buttons[index];
-        const bool hovered = hover_ == index || pressed_ == index;
-        const bool pressed = pressed_ == index;
+        const bool focused = focus_ == index;
+        const bool hovered = hover_ == index || pressed_ == index || focused;
+        const bool pressed = pressed_ == index || focused;
         ID2D1Brush* textBrush = textBrush_.Get();
         switch (button.style) {
             case DialogButtonStyle::Primary:
@@ -482,14 +515,15 @@ void ModalDialog::Draw(ID2D1DeviceContext* context, float width, float height) {
                     pressed   ? primaryPressedBrush_.Get()
                     : hovered ? primaryHoverBrush_.Get()
                               : primaryBrush_.Get());
+                textBrush = darkTextBrush_.Get();
                 break;
             case DialogButtonStyle::Secondary:
-                context->FillRoundedRectangle(
-                    D2D1::RoundedRect(layout.buttons[index], buttonRadius, buttonRadius),
-                    hovered ? secondaryHoverBrush_.Get() : surfaceBrush_.Get());
-                context->DrawRoundedRectangle(
-                    D2D1::RoundedRect(layout.buttons[index], buttonRadius, buttonRadius),
-                    borderBrush_.Get(), 1.0f);
+                ui::DrawButtonSurface(
+                    context, layout.buttons[index], buttonRadius, kDarkTextColor,
+                    pressed ? kDarkPressedFillAlpha
+                            : (hovered ? kDarkHoverFillAlpha : 0.0f),
+                    true, kDarkTextColor,
+                    hovered ? kDarkGlassBorderStrongAlpha : kDarkHairlineAlpha, scale, 1.0f);
                 break;
             case DialogButtonStyle::Danger:
                 context->FillRoundedRectangle(

@@ -86,11 +86,10 @@ struct ChromePaintState {
     bool fullscreen = false;
     bool hasMedia = false;
     bool videoActive = false;
-    // 音频模式：抑制标题栏中心灰 Logo，并显示「正在播放」芯片。
+    // 音频模式：抑制标题栏中心灰 Logo。
     bool audioMode = false;
-    bool nowPlayingVisible = false;
-    bool nowPlayingCompact = false;
-    std::wstring nowPlayingTitle;
+    // 无媒体空态：在纯色基底上绘制主页静态文案。
+    bool homeEmpty = false;
     bool paused = true;
     std::wstring title;
     std::wstring counter;
@@ -150,7 +149,7 @@ private:
     bool LoadIcon(int resourceId, Microsoft::WRL::ComPtr<ID2D1Bitmap1>& target);
     void DrawCaptionButtons(const ChromePaintState& state, const ChromeLayout& layout,
                             float scale);
-    void DrawNowPlayingChip(const ChromePaintState& state, float scale);
+    void DrawHomeEmpty(const ChromePaintState& state, const ChromeLayout& layout, float scale);
     void DrawStatusToast(const ChromePaintState& state, const ChromeLayout& layout,
                          float scale);
     void DrawMediaCounter(const ChromePaintState& state, float scale);
@@ -168,17 +167,16 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hairlineBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> textBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secondaryBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> mutedBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pressedBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dangerBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> closeHoverBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> videoBarBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> borderInactiveBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> toastSurfaceBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> toastBorderBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> toastTextBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkTextBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkSecondaryBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkHairlineBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkDangerBrush_;
 
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> logo_;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> playGeometry_;
@@ -186,10 +184,15 @@ private:
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> brandFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> homeTitleFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> homeTitleSmallFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> homeSubFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> toastFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> timeStartFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> timeEndFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> videoTimeFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> speedFormat_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> speedBoldFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> menuFormat_;
     Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsisSign_;
 

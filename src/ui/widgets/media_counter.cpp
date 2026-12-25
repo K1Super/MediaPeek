@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <utility>
 
+#include "presentation/design/components/interaction_policy.h"
+
 namespace mediapeek {
 namespace {
 
-constexpr UINT kHoldMs = 1000;
-constexpr UINT kFadeMs = 200;
+constexpr UINT kHoldMs = interaction::kCounterHoldMs;
+constexpr UINT kFadeMs = interaction::kCounterFadeOutMs;
 constexpr UINT kFrameMs = 16;
 
 float Smoothstep(float value) {

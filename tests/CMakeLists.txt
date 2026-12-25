@@ -6,6 +6,7 @@ add_executable(MediaPeekTests
     audio_layout_tests.cpp
     audio_session_tests.cpp
     audio_scan_tests.cpp
+    smooth_scroll_tests.cpp
 )
 mediapeek_common_options(MediaPeekTests)
 target_link_libraries(MediaPeekTests PRIVATE

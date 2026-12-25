@@ -5,10 +5,11 @@
 #include <functional>
 #include <utility>
 
+#include "presentation/design/components/interaction_policy.h"
+
 namespace mediapeek {
 
-// 悬浮提示统一延迟：同一目标连续悬浮满该时长后才显示。
-constexpr UINT kHoverHintDelayMs = 1000;
+// 悬浮提示统一延迟：同一目标连续悬浮满该时长后才显示（策略常量见 interaction_policy.h）。
 
 // 全部控制器共享主窗口，定时器 ID 必须在整个窗口范围内唯一。
 constexpr UINT_PTR kVideoHintTimerId = 3;      // 视频播放底栏
@@ -45,13 +46,13 @@ public:
         }
         since_ = GetTickCount64();
         if (hwnd_ != nullptr) {
-            SetTimer(hwnd_, timerId_, kHoverHintDelayMs, nullptr);
+            SetTimer(hwnd_, timerId_, interaction::kHoverHintDelayMs, nullptr);
         }
     }
 
     bool Visible() const {
         return target_ >= 0 && since_ != 0 &&
-               GetTickCount64() - since_ >= kHoverHintDelayMs;
+               GetTickCount64() - since_ >= interaction::kHoverHintDelayMs;
     }
 
     bool OnTimer(UINT_PTR timerId) {
@@ -63,13 +64,13 @@ public:
             return true;
         }
         const ULONGLONG elapsed = GetTickCount64() - since_;
-        if (elapsed >= kHoverHintDelayMs) {
+        if (elapsed >= interaction::kHoverHintDelayMs) {
             if (onReveal_) {
                 onReveal_();
             }
         } else if (hwnd_ != nullptr) {
             SetTimer(hwnd_, timerId_,
-                     static_cast<UINT>(kHoverHintDelayMs - elapsed), nullptr);
+                     static_cast<UINT>(interaction::kHoverHintDelayMs - elapsed), nullptr);
         }
         return true;
     }

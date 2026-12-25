@@ -14,6 +14,11 @@ void MainWindow::EnterFullscreen() {
     WindowChrome::EnterFullscreen(hwnd_, savedWindowRect_, savedStyle_, fullscreen_);
     chrome_.ResetHover();
     chrome_.CancelPressed();
+    captionDoubleClickSwallowUp_ = false;
+    captionClickGuard_ = false;
+    if (GetCapture() == hwnd_) {
+        ReleaseCapture();
+    }
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     RefitIfNeeded();
     RequestRender();

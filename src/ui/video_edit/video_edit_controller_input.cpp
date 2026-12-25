@@ -75,39 +75,24 @@ D2D1_RECT_F VideoEditController::VideoContentRect() const {
                               topBarHeight_, CropReservedPixels());
 }
 
-D2D1_RECT_F VideoEditController::AnimatedVideoContentRect() const {
-    if (!transitionActive_) {
-        return VideoContentRect();
-    }
-    VideoPresenter* video = session_.video();
-    if (video == nullptr) {
-        return D2D1::RectF();
-    }
-    RECT client{};
-    GetClientRect(hwnd_, &client);
-    const float width = static_cast<float>(client.right - client.left);
-    const float height = static_cast<float>(client.bottom - client.top);
-    const D2D1_RECT_F browse = video->ContentRect(width, height, topBarHeight_, 0.0f);
-    const D2D1_RECT_F edit =
-        video->ContentRect(width, height, topBarHeight_, CropReservedPixels());
-    const float progress = canvasProgress_;
-    return D2D1::RectF(browse.left + (edit.left - browse.left) * progress,
-                       browse.top + (edit.top - browse.top) * progress,
-                       browse.right + (edit.right - browse.right) * progress,
-                       browse.bottom + (edit.bottom - browse.bottom) * progress);
-}
-
 bool VideoEditController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_TIMER && hoverHint_.OnTimer(wParam)) {
         return true;
     }
     if (message == WM_MOUSELEAVE) {
-        // 只清理自身提示状态，主窗口仍需处理标题栏与标准控制栏的离开事件。
-        hoverHint_.SetTarget(-1);
-        if (hoverAction_ != VideoDockAction::None) {
-            hoverAction_ = VideoDockAction::None;
-            RequestRender();
-        }
+        // 指针离开窗口：清理 dock、裁剪、时长、确认与导出全部悬停/按下与提示计时。
+        hoverAction_ = VideoDockAction::None;
+        pressedAction_ = VideoDockAction::None;
+        hoverCropRatio_ = -1;
+        hoverCropButton_ = 0;
+        pressedCropButton_ = 0;
+        hoverCropLength_ = false;
+        trimHover_ = TrimPart::None;
+        trimPressed_ = TrimPart::None;
+        hoverConfirm_ = ConfirmPart::None;
+        hoverExportCancel_ = false;
+        hoverHint_.Reset();
+        RequestRender();
         return false;
     }
     if (message == WM_APP_VIDEO_PROBE) {
@@ -124,6 +109,27 @@ bool VideoEditController::HandleMessage(UINT message, WPARAM wParam, LPARAM lPar
         if (exportPhase_ == ExportPhase::Resuming) {
             HandleResumeDone(false);
         }
+        return true;
+    }
+    if (message == WM_CAPTURECHANGED) {
+        // 捕获丢失：结束拖拽并恢复按下前的值，清除全部按压/悬停态，避免残留按下态误触。
+        // 注意保留 trimInDragging_：它记录最后拖动的把手，供方向键微调继续使用。
+        if (cropDragging_) {
+            cropRect_ = cropDragStartRect_;
+        }
+        if (trimDragging_) {
+            trimIn_ = trimDragStartIn_;
+            trimOut_ = trimDragStartOut_;
+        }
+        cropDragging_ = false;
+        cropTarget_ = CropTarget::None;
+        trimDragging_ = false;
+        trimPressed_ = TrimPart::None;
+        pressedCropButton_ = 0;
+        pressedAction_ = VideoDockAction::None;
+        pressedConfirm_ = ConfirmPart::None;
+        hoverConfirm_ = ConfirmPart::None;
+        RequestRender();
         return true;
     }
     if (mode_ == Mode::Exporting) {
@@ -164,23 +170,40 @@ bool VideoEditController::HandleDockMessage(UINT message, LPARAM lParam) {
                 return false;
             }
             const VideoDockAction action = HitTestVideoDock(layout, x, y);
-            if (action != VideoDockAction::None) {
+            const bool enabled =
+                action == VideoDockAction::Delete ||
+                (action == VideoDockAction::Edit && CanEdit()) ||
+                (action == VideoDockAction::Reset && dirty_) ||
+                (action == VideoDockAction::Save && CanSave()) ||
+                (action == VideoDockAction::SaveAs && CanSaveAs());
+            if (action != VideoDockAction::None && enabled) {
                 pressedAction_ = action;
-                ApplyDockAction(action);
+                SetCapture(hwnd_);
                 RequestRender();
             }
             return true;
         }
         case WM_LBUTTONUP: {
-            const bool wasPressed = pressedAction_ != VideoDockAction::None;
+            const VideoDockAction pressed = pressedAction_;
             pressedAction_ = VideoDockAction::None;
-            if (wasPressed) {
-                RequestRender();
+            if (GetCapture() == hwnd_) {
+                ReleaseCapture();
             }
             const float x = static_cast<float>(GET_X_LPARAM(lParam));
             const float y = static_cast<float>(GET_Y_LPARAM(lParam));
+            if (pressed != VideoDockAction::None &&
+                HitTestVideoDock(layout, x, y) == pressed) {
+                ApplyDockAction(pressed);
+            }
+            if (pressed != VideoDockAction::None) {
+                RequestRender();
+            }
             return IsInsideVideoDock(layout, x, y);
         }
+        case WM_CAPTURECHANGED:
+            pressedAction_ = VideoDockAction::None;
+            RequestRender();
+            return true;
         case WM_LBUTTONDBLCLK: {
             const float x = static_cast<float>(GET_X_LPARAM(lParam));
             const float y = static_cast<float>(GET_Y_LPARAM(lParam));
@@ -208,7 +231,7 @@ bool VideoEditController::HandleDockMessage(UINT message, LPARAM lParam) {
                     (action == VideoDockAction::Save && CanSave()) ||
                     (action == VideoDockAction::SaveAs && CanSaveAs());
                 if (action != VideoDockAction::None) {
-                    SetCursor(LoadCursorW(nullptr, enabled ? IDC_HAND : IDC_ARROW));
+                    SetCursor(LoadCursorW(nullptr, enabled ? IDC_HAND : IDC_NO));
                 } else {
                     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 }
@@ -284,6 +307,7 @@ bool VideoEditController::HandleCropMessage(UINT message, WPARAM wParam, LPARAM 
                 if (target != CropTarget::None) {
                     cropTarget_ = target;
                     cropDragging_ = true;
+                    cropDragStartRect_ = cropRect_;
                     cropDragLast_ = D2D1::Point2F(x, y);
                     SetCapture(hwnd_);
                 }
@@ -320,6 +344,17 @@ bool VideoEditController::HandleCropMessage(UINT message, WPARAM wParam, LPARAM 
             const float dx = steps / std::max(1, probe_.displayWidth);
             const float dy = steps / std::max(1, probe_.displayHeight);
             if (wParam == VK_ESCAPE) {
+                if (cropDragging_) {
+                    // 拖拽中 Esc 只取消本次拖拽并恢复按下前裁剪框，不退出编辑会话。
+                    cropRect_ = cropDragStartRect_;
+                    cropDragging_ = false;
+                    cropTarget_ = CropTarget::None;
+                    if (GetCapture() == hwnd_) {
+                        ReleaseCapture();
+                    }
+                    RequestRender();
+                    return true;
+                }
                 ExitEdit(false);
                 return true;
             }
@@ -499,6 +534,8 @@ bool VideoEditController::HandleTrimMessage(UINT message, WPARAM wParam, LPARAM 
             if (part == TrimPart::InHandle || part == TrimPart::OutHandle) {
                 trimDragging_ = true;
                 trimInDragging_ = part == TrimPart::InHandle;
+                trimDragStartIn_ = trimIn_;
+                trimDragStartOut_ = trimOut_;
                 SetCapture(hwnd_);
                 return true;
             }
@@ -549,6 +586,20 @@ bool VideoEditController::HandleTrimMessage(UINT message, WPARAM wParam, LPARAM 
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const double step = shift ? 1.0 : 1.0 / std::max(1.0, probe_.averageFrameRate);
             if (wParam == VK_ESCAPE) {
+                if (trimDragging_) {
+                    // 拖拽中 Esc 只取消本次拖拽并恢复按下前入出点，不退出编辑会话。
+                    trimIn_ = trimDragStartIn_;
+                    trimOut_ = trimDragStartOut_;
+                    trimDragging_ = false;
+                    if (GetCapture() == hwnd_) {
+                        ReleaseCapture();
+                    }
+                    if (video != nullptr) {
+                        video->SeekTo(trimInDragging_ ? trimIn_ : trimOut_);
+                    }
+                    RequestRender();
+                    return true;
+                }
                 ExitEdit(false);
                 return true;
             }

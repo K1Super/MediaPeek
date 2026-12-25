@@ -1,6 +1,7 @@
 #include "presentation/design/video_edit_layout.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "presentation/design/ui_theme.h"
 
@@ -9,6 +10,25 @@ namespace {
 
 D2D1_RECT_F MakeRect(float left, float top, float right, float bottom) {
     return D2D1::RectF(left, top, right, bottom);
+}
+
+D2D1_RECT_F LerpRect(const D2D1_RECT_F& from, const D2D1_RECT_F& to, float progress) {
+    const float t = std::clamp(progress, 0.0f, 1.0f);
+    return MakeRect(from.left + (to.left - from.left) * t, from.top + (to.top - from.top) * t,
+                    from.right + (to.right - from.right) * t,
+                    from.bottom + (to.bottom - from.bottom) * t);
+}
+
+uint32_t LerpColor(uint32_t from, uint32_t to, float progress) {
+    const float t = std::clamp(progress, 0.0f, 1.0f);
+    const auto channel = [t](uint32_t start, uint32_t end) {
+        const float value =
+            static_cast<float>(start) + (static_cast<float>(end) - static_cast<float>(start)) * t;
+        return static_cast<uint32_t>(std::clamp(std::lround(value), 0L, 255L));
+    };
+    return (channel((from >> 16) & 0xFF, (to >> 16) & 0xFF) << 16) |
+           (channel((from >> 8) & 0xFF, (to >> 8) & 0xFF) << 8) |
+           channel(from & 0xFF, to & 0xFF);
 }
 
 }  // namespace
@@ -205,6 +225,124 @@ D2D1_RECT_F ComputeVideoContentRect(float width, float height, float topBar,
     const float left = (width - videoWidth) * 0.5f;
     const float top = topBar + (contentHeight - videoHeight) * 0.5f;
     return D2D1::RectF(left, top, left + videoWidth, top + videoHeight);
+}
+
+VideoCanvasFrame ComputeVideoBrowseFrame(float width, float height, float topBar,
+                                         int displayWidth, int displayHeight,
+                                         const VideoCropRect* crop) {
+    VideoCanvasFrame frame;
+    const float contentHeight = std::max(0.0f, height - topBar);
+    if (width <= 0.0f || contentHeight <= 0.0f || displayWidth <= 0 || displayHeight <= 0) {
+        return frame;
+    }
+    // 纹理尺寸与窗口内容区一致：整幅源矩形与视频内容矩形共用同一基准。
+    const D2D1_RECT_F contentSource =
+        ComputeVideoContentRect(width, contentHeight, 0.0f, 0.0f, displayWidth, displayHeight);
+    const D2D1_RECT_F videoRect =
+        ComputeVideoContentRect(width, height, topBar, 0.0f, displayWidth, displayHeight);
+    if (contentSource.right <= contentSource.left || contentSource.bottom <= contentSource.top ||
+        videoRect.right <= videoRect.left || videoRect.bottom <= videoRect.top) {
+        return frame;
+    }
+    frame.contentSource = contentSource;
+    if (crop == nullptr) {
+        // 整幅铺满：画面之外的底色与纹理黑边同色，与整纹理绘制完全一致。
+        frame.destination = videoRect;
+        frame.source = contentSource;
+        frame.backdropAlpha = 1.0f;
+        frame.backdropColor = 0x000000;
+        return frame;
+    }
+    const float fullWidth = contentSource.right - contentSource.left;
+    const float fullHeight = contentSource.bottom - contentSource.top;
+    const float left = std::clamp(crop->left, 0.0f, 1.0f);
+    const float top = std::clamp(crop->top, 0.0f, 1.0f);
+    const float right = std::clamp(crop->right, left + 0.0001f, 1.0f);
+    const float bottom = std::clamp(crop->bottom, top + 0.0001f, 1.0f);
+    frame.source =
+        MakeRect(contentSource.left + left * fullWidth, contentSource.top + top * fullHeight,
+                 contentSource.left + right * fullWidth, contentSource.top + bottom * fullHeight);
+    const float cropWidth = frame.source.right - frame.source.left;
+    const float cropHeight = frame.source.bottom - frame.source.top;
+    const float scale = std::min(width / cropWidth, contentHeight / cropHeight);
+    const float destinationWidth = cropWidth * scale;
+    const float destinationHeight = cropHeight * scale;
+    frame.destination = MakeRect((width - destinationWidth) * 0.5f,
+                                 topBar + (contentHeight - destinationHeight) * 0.5f,
+                                 (width + destinationWidth) * 0.5f,
+                                 topBar + (contentHeight + destinationHeight) * 0.5f);
+    // 裁剪预览的画面之外露出浏览态深空背景，过渡底色与之同色才能无缝收束。
+    frame.backdropAlpha = 1.0f;
+    frame.backdropColor = kDarkCanvasColor;
+    return frame;
+}
+
+VideoCanvasFrame ComputeVideoEditFrame(float width, float height, float topBar,
+                                       float bottomInset, int displayWidth,
+                                       int displayHeight) {
+    VideoCanvasFrame frame;
+    const float contentHeight = std::max(0.0f, height - topBar);
+    if (width <= 0.0f || contentHeight <= 0.0f || displayWidth <= 0 || displayHeight <= 0) {
+        return frame;
+    }
+    const D2D1_RECT_F contentSource =
+        ComputeVideoContentRect(width, contentHeight, 0.0f, 0.0f, displayWidth, displayHeight);
+    const D2D1_RECT_F editRect =
+        ComputeVideoContentRect(width, height, topBar, bottomInset, displayWidth, displayHeight);
+    if (contentSource.right <= contentSource.left || contentSource.bottom <= contentSource.top ||
+        editRect.right <= editRect.left || editRect.bottom <= editRect.top) {
+        return frame;
+    }
+    frame.destination = editRect;
+    frame.source = contentSource;
+    frame.contentSource = contentSource;
+    frame.backdropAlpha = 0.0f;
+    frame.backdropColor = 0x000000;
+    return frame;
+}
+
+VideoCanvasFrame LerpVideoCanvasFrame(const VideoCanvasFrame& from, const VideoCanvasFrame& to,
+                                      float progress) {
+    const float t = std::clamp(progress, 0.0f, 1.0f);
+    VideoCanvasFrame frame;
+    frame.destination = LerpRect(from.destination, to.destination, t);
+    frame.source = LerpRect(from.source, to.source, t);
+    frame.contentSource = LerpRect(from.contentSource, to.contentSource, t);
+    frame.backdropAlpha = from.backdropAlpha + (to.backdropAlpha - from.backdropAlpha) * t;
+    frame.backdropColor = LerpColor(from.backdropColor, to.backdropColor, t);
+    return frame;
+}
+
+D2D1_RECT_F MapVideoCropFrame(const VideoCropRect& crop, const VideoCanvasFrame& frame) {
+    const float fullWidth = frame.contentSource.right - frame.contentSource.left;
+    const float fullHeight = frame.contentSource.bottom - frame.contentSource.top;
+    const float sourceWidth = frame.source.right - frame.source.left;
+    const float sourceHeight = frame.source.bottom - frame.source.top;
+    const float destinationWidth = frame.destination.right - frame.destination.left;
+    const float destinationHeight = frame.destination.bottom - frame.destination.top;
+    if (fullWidth <= 1e-4f || fullHeight <= 1e-4f || sourceWidth <= 1e-4f ||
+        sourceHeight <= 1e-4f || destinationWidth <= 0.0f || destinationHeight <= 0.0f) {
+        return D2D1::RectF();
+    }
+    // 源矩形在整幅中的归一化区间；画面只显示该区间，裁剪框按同一线性映射落在画面上。
+    const float sourceLeft = (frame.source.left - frame.contentSource.left) / fullWidth;
+    const float sourceRight = (frame.source.right - frame.contentSource.left) / fullWidth;
+    const float sourceTop = (frame.source.top - frame.contentSource.top) / fullHeight;
+    const float sourceBottom = (frame.source.bottom - frame.contentSource.top) / fullHeight;
+    const float spanX = sourceRight - sourceLeft;
+    const float spanY = sourceBottom - sourceTop;
+    const float fx0 = spanX > 1e-4f ? (crop.left - sourceLeft) / spanX : 0.0f;
+    const float fx1 = spanX > 1e-4f ? (crop.right - sourceLeft) / spanX : 1.0f;
+    const float fy0 = spanY > 1e-4f ? (crop.top - sourceTop) / spanY : 0.0f;
+    const float fy1 = spanY > 1e-4f ? (crop.bottom - sourceTop) / spanY : 1.0f;
+    const float left =
+        frame.destination.left + std::clamp(fx0, 0.0f, 1.0f) * destinationWidth;
+    const float right =
+        frame.destination.left + std::clamp(fx1, 0.0f, 1.0f) * destinationWidth;
+    const float top = frame.destination.top + std::clamp(fy0, 0.0f, 1.0f) * destinationHeight;
+    const float bottom =
+        frame.destination.top + std::clamp(fy1, 0.0f, 1.0f) * destinationHeight;
+    return MakeRect(left, top, std::max(left, right), std::max(top, bottom));
 }
 
 }  // namespace mediapeek

@@ -1,11 +1,16 @@
 #include "ui/audio/audio_renderer.h"
 
+#include <shlwapi.h>
+#include <wincodec.h>
+
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
-#include "domain/audio/audio_format.h"
+#include "presentation/design/components/ui_components.h"
 #include "presentation/design/edit_icons.h"
 #include "presentation/design/media_icons.h"
+#include "presentation/design/resource_ids.h"
 #include "presentation/design/ui_theme.h"
 
 namespace mediapeek {
@@ -18,8 +23,8 @@ D2D1_POINT_2F Center(const D2D1_RECT_F& rect) {
 }  // namespace
 
 bool AudioRenderer::Initialize(ID2D1DeviceContext* context, HINSTANCE instance) {
-    (void)instance;
     context_ = context;
+    instance_ = instance;
     if (context_ == nullptr) {
         return false;
     }
@@ -27,6 +32,7 @@ bool AudioRenderer::Initialize(ID2D1DeviceContext* context, HINSTANCE instance) 
         Shutdown();
         return false;
     }
+    LoadDefaultCover();
     const HRESULT created = DWriteCreateFactory(
         DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
         reinterpret_cast<IUnknown**>(dwriteFactory_.GetAddressOf()));
@@ -38,7 +44,70 @@ bool AudioRenderer::Initialize(ID2D1DeviceContext* context, HINSTANCE instance) 
     return Ready();
 }
 
+bool AudioRenderer::LoadDefaultCover() {
+    defaultCover_.Reset();
+    if (instance_ == nullptr || context_ == nullptr) {
+        return false;
+    }
+    const HRSRC info =
+        FindResourceW(instance_, MAKEINTRESOURCEW(IDR_MEDIAPEEK_DEFAULT_COVER), RT_RCDATA);
+    if (info == nullptr) {
+        return false;
+    }
+    const HGLOBAL handle = LoadResource(instance_, info);
+    const void* data = handle != nullptr ? LockResource(handle) : nullptr;
+    const DWORD size = SizeofResource(instance_, info);
+    if (data == nullptr || size == 0) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IStream> stream;
+    stream.Attach(SHCreateMemStream(static_cast<const BYTE*>(data), size));
+    if (!stream) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&wicFactory)))) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wicFactory->CreateDecoderFromStream(stream.Get(), nullptr,
+                                                   WICDecodeMetadataCacheOnDemand, &decoder))) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wicFactory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+    UINT width = 0;
+    UINT height = 0;
+    if (FAILED(converter->GetSize(&width, &height)) || width == 0 || height == 0) {
+        return false;
+    }
+    const UINT stride = width * 4;
+    std::vector<BYTE> pixels(static_cast<size_t>(stride) * height);
+    if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()),
+                                     pixels.data()))) {
+        return false;
+    }
+    const D2D1_BITMAP_PROPERTIES1 properties = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f,
+        96.0f);
+    return SUCCEEDED(context_->CreateBitmap(D2D1::SizeU(width, height), pixels.data(), stride,
+                                            properties, &defaultCover_));
+}
+
 void AudioRenderer::Shutdown() {
+    queueRenderer_.Reset();
+    playGeometry_.Reset();
     titleFormat_.Reset();
     titleNarrowFormat_.Reset();
     artistFormat_.Reset();
@@ -68,11 +137,17 @@ void AudioRenderer::Shutdown() {
     primaryHoverBrush_.Reset();
     primaryPressedBrush_.Reset();
     secondaryHoverBrush_.Reset();
-    volumeSurfaceBrush_.Reset();
-    volumeBorderBrush_.Reset();
-    volumeTrackBrush_.Reset();
+    darkInkBrush_.Reset();
+    darkMutedBrush_.Reset();
+    darkHoverBrush_.Reset();
+    darkPressedBrush_.Reset();
+    darkHairlineBrush_.Reset();
+    darkGlassFillBrush_.Reset();
+    darkGlassBorderBrush_.Reset();
+    defaultCover_.Reset();
     dwriteFactory_.Reset();
     context_ = nullptr;
+    instance_ = nullptr;
 }
 
 void AudioRenderer::SetDpiScale(float dpiScale) {
@@ -99,15 +174,35 @@ bool AudioRenderer::CreateDeviceResources() {
         !create(kButtonPrimaryHoverColor, primaryHoverBrush_) ||
         !create(kButtonPrimaryPressedColor, primaryPressedBrush_) ||
         !create(kButtonSecondaryHoverColor, secondaryHoverBrush_) ||
-        !createAlpha(0xFFFFFF, kGlassSurfaceAlpha, volumeSurfaceBrush_) ||
-        !createAlpha(0x000000, kGlassBorderAlpha, volumeBorderBrush_) ||
-        !createAlpha(0x000000, kGlassTrackAlpha, volumeTrackBrush_)) {
+        !createAlpha(kDarkTextColor, kDarkTextAlpha, darkInkBrush_) ||
+        !createAlpha(kDarkTextColor, kDarkMutedTextAlpha, darkMutedBrush_) ||
+        !createAlpha(kDarkTextColor, kDarkHoverFillAlpha, darkHoverBrush_) ||
+        !createAlpha(kDarkTextColor, kDarkPressedFillAlpha, darkPressedBrush_) ||
+        !createAlpha(kDarkTextColor, kDarkHairlineAlpha, darkHairlineBrush_) ||
+        !createAlpha(kDarkGlassFillColor, kDarkGlassFillAlpha, darkGlassFillBrush_) ||
+        !createAlpha(kDarkTextColor, kDarkGlassBorderAlpha, darkGlassBorderBrush_)) {
         return false;
+    }
+    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+    context_->GetFactory(&factory);
+    if (factory) {
+        factory->CreatePathGeometry(&playGeometry_);
+        if (playGeometry_) {
+            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(playGeometry_->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(0.0f, 0.0f), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(0.82f, 0.5f));
+                sink->AddLine(D2D1::Point2F(0.0f, 1.0f));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+            }
+        }
     }
     return true;
 }
 
 void AudioRenderer::CreateTextFormats() {
+    queueRenderer_.Reset();
     titleFormat_.Reset();
     titleNarrowFormat_.Reset();
     artistFormat_.Reset();
@@ -185,8 +280,10 @@ bool AudioRenderer::Ready() const {
            hairlineBrush_ && hoverBrush_ && pressedBrush_ && surfaceBrush_ && borderBrush_ &&
            progressBrush_ && trackBrush_ && dangerBrush_ && iconBrush_ &&
            primaryButtonBrush_ && primaryHoverBrush_ && primaryPressedBrush_ &&
-           secondaryHoverBrush_ && volumeSurfaceBrush_ && volumeBorderBrush_ &&
-           volumeTrackBrush_ && titleFormat_ && titleNarrowFormat_ && artistFormat_ &&
+           secondaryHoverBrush_ && darkInkBrush_ && darkMutedBrush_ && darkHoverBrush_ &&
+           darkPressedBrush_ && darkHairlineBrush_ && darkGlassFillBrush_ &&
+           darkGlassBorderBrush_ && titleFormat_ &&
+           titleNarrowFormat_ && artistFormat_ &&
            smallFormat_ && tinyFormat_ && timeStartFormat_ && timeEndFormat_ &&
            emptyTitleFormat_ && emptySubtitleFormat_ && buttonFormat_ && hintFormat_ &&
            queueTitleFormat_ && queueTitleBoldFormat_;
@@ -307,10 +404,15 @@ void AudioRenderer::DrawTrack(const AudioRenderState& state, float scale) {
 
 void AudioRenderer::DrawCover(const AudioRenderState& state, float scale) {
     const AudioLayout& layout = state.layout;
-    if (!state.hasCover || state.cover == nullptr || layout.coverSize <= 0.0f) {
+    if (layout.coverSize <= 0.0f) {
         return;
     }
-    D2D1_SIZE_U size = state.cover->GetPixelSize();
+    // 当前曲目有嵌入封面时优先显示，否则使用内置默认封面，左侧封面位始终存在。
+    ID2D1Bitmap1* bitmap = state.cover != nullptr ? state.cover : defaultCover_.Get();
+    if (bitmap == nullptr) {
+        return;
+    }
+    const D2D1_SIZE_U size = bitmap->GetPixelSize();
     if (size.width == 0 || size.height == 0) {
         return;
     }
@@ -326,7 +428,7 @@ void AudioRenderer::DrawCover(const AudioRenderState& state, float scale) {
                                                 center.x + width * 0.5f,
                                                 center.y + height * 0.5f);
     context_->PushAxisAlignedClip(layout.cover, D2D1_ANTIALIAS_MODE_ALIASED);
-    context_->DrawBitmap(state.cover, destination, 1.0f,
+    context_->DrawBitmap(bitmap, destination, 1.0f,
                          D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     context_->PopAxisAlignedClip();
     context_->DrawRectangle(layout.cover, hairlineBrush_.Get(), 1.0f);
@@ -385,9 +487,9 @@ void AudioRenderer::FillControl(const D2D1_RECT_F& rect, float scale, AudioHit h
     if (!pressed && !hovered) {
         return;
     }
-    // 复用编辑/视频工具条共用的悬停底色与圆角。
+    // 暗场玻璃控件栏内：与视频底栏一致，悬停白 12%、按下/展开白 18%，复用常驻画刷。
     edit_icons::DrawHoverFill(context_, rect, scale,
-                              pressed ? pressedBrush_.Get() : hoverBrush_.Get(), true);
+                              pressed ? darkPressedBrush_.Get() : darkHoverBrush_.Get(), true);
 }
 
 void AudioRenderer::DrawControls(const AudioRenderState& state, float scale) {
@@ -402,30 +504,40 @@ void AudioRenderer::DrawControls(const AudioRenderState& state, float scale) {
     const bool playModeEnabled = enabled && !errorState;
     const bool volumeEnabled = enabled;
 
-    iconBrush_->SetColor(D2D1::ColorF(previousEnabled ? kTextColor : kDisabledTextColor));
-    FillControl(layout.previous, scale, AudioHit::Previous, state, previousEnabled);
-    media_icons::DrawPrevious(context_, layout.previous, scale, iconBrush_.Get());
+    // 玻璃控件栏：与视频底栏同款暗场玻璃（0x1A1A1C 46% + 白 8% 描边）。
+    if (layout.controlBar.right > layout.controlBar.left) {
+        ui::DrawGlassPanel(context_, layout.controlBar, kPanelRadiusDip * scale, scale, 1.0f,
+                           darkGlassFillBrush_.Get(), darkGlassBorderBrush_.Get());
+        const float dividerX = (layout.next.right + layout.playMode.left) * 0.5f;
+        const float centerY = (layout.controlBar.top + layout.controlBar.bottom) * 0.5f;
+        context_->DrawLine(D2D1::Point2F(dividerX, centerY - 8.0f * scale),
+                           D2D1::Point2F(dividerX, centerY + 8.0f * scale),
+                           darkHairlineBrush_.Get(), kStrokeHairlineDip * scale);
+    }
 
-    iconBrush_->SetColor(D2D1::ColorF(enabled ? kTextColor : kDisabledTextColor));
+    const D2D1_COLOR_F enabledInk = D2D1::ColorF(kDarkTextColor, kDarkTextAlpha);
+    const D2D1_COLOR_F disabledInk = D2D1::ColorF(kDarkTextColor, kDarkMutedTextAlpha);
+    iconBrush_->SetColor(previousEnabled ? enabledInk : disabledInk);
+    FillControl(layout.previous, scale, AudioHit::Previous, state, previousEnabled);
+    media_icons::DrawPrevious(context_, layout.previous, scale, iconBrush_.Get(),
+                              playGeometry_.Get());
+
+    iconBrush_->SetColor(enabled ? enabledInk : disabledInk);
     FillControl(layout.play, scale, AudioHit::PlayPause, state, enabled);
     if (state.state == AudioPlaybackState::Playing) {
         media_icons::DrawPause(context_, layout.play, scale, iconBrush_.Get());
     } else {
-        media_icons::DrawPlay(context_, layout.play, scale, iconBrush_.Get());
+        media_icons::DrawPlay(context_, layout.play, scale, iconBrush_.Get(),
+                              playGeometry_.Get());
     }
 
-    iconBrush_->SetColor(D2D1::ColorF(nextEnabled ? kTextColor : kDisabledTextColor));
+    iconBrush_->SetColor(nextEnabled ? enabledInk : disabledInk);
     FillControl(layout.next, scale, AudioHit::Next, state, nextEnabled);
-    media_icons::DrawNext(context_, layout.next, scale, iconBrush_.Get());
+    media_icons::DrawNext(context_, layout.next, scale, iconBrush_.Get(),
+                          playGeometry_.Get());
 
-    // 播放模式单按钮三态循环：顺序循环为常态色阶，随机与单曲循环提亮为主文字色。
-    const bool playModeEngaged =
-        state.playMode != AudioPlayMode::Loop || state.hover == AudioHit::PlayMode ||
-        state.pressed == AudioHit::PlayMode;
-    const uint32_t playModeColor =
-        !playModeEnabled ? kDisabledTextColor
-                         : (playModeEngaged ? kTextColor : kSecondaryTextColor);
-    iconBrush_->SetColor(D2D1::ColorF(playModeColor));
+    // 播放模式单按钮三态循环：与其余控制按钮同色，仅以图标形状区分模式。
+    iconBrush_->SetColor(playModeEnabled ? enabledInk : disabledInk);
     FillControl(layout.playMode, scale, AudioHit::PlayMode, state, playModeEnabled);
     const media_icons::PlayModeGlyph playModeGlyph =
         state.playMode == AudioPlayMode::Shuffle
@@ -438,16 +550,16 @@ void AudioRenderer::DrawControls(const AudioRenderState& state, float scale) {
 
     const bool queueEnabled = enabled && state.state != AudioPlaybackState::OutputUnavailable;
     if (queueEnabled && state.queuePanelOpen) {
-        edit_icons::DrawHoverFill(context_, layout.queue, scale, hoverBrush_.Get(), true);
+        edit_icons::DrawHoverFill(context_, layout.queue, scale, darkPressedBrush_.Get(), true);
     }
     FillControl(layout.queue, scale, AudioHit::Queue, state, queueEnabled);
-    iconBrush_->SetColor(D2D1::ColorF(queueEnabled ? kTextColor : kDisabledTextColor));
+    iconBrush_->SetColor(queueEnabled ? enabledInk : disabledInk);
     media_icons::DrawQueue(context_, layout.queue, scale, iconBrush_.Get());
 
-    iconBrush_->SetColor(D2D1::ColorF(volumeEnabled ? kTextColor : kDisabledTextColor));
+    iconBrush_->SetColor(volumeEnabled ? enabledInk : disabledInk);
     if (volumeEnabled && state.volumePopup) {
         // 弹层展开期间音量键保持激活底色，建立按钮与弹层的归属关系。
-        edit_icons::DrawHoverFill(context_, layout.volume, scale, hoverBrush_.Get(), true);
+        edit_icons::DrawHoverFill(context_, layout.volume, scale, darkPressedBrush_.Get(), true);
     }
     FillControl(layout.volume, scale, AudioHit::Volume, state, volumeEnabled);
     edit_icons::DrawVolumeGlyph(context_, layout.volume, scale, iconBrush_.Get(),
@@ -464,11 +576,9 @@ void AudioRenderer::DrawVolumePopup(const AudioRenderState& state, float scale) 
         (state.hover == AudioHit::VolumeSlider || state.pressed == AudioHit::VolumeSlider)
             ? 1.0f
             : 0.0f;
-    // 与视频播放条音量弹层共用同一绘制实现，保证两处样式与动效一致。
-    edit_icons::DrawVolumePopup(context_, layout.volumePopup, layout.volumeTrack, ratio, scale,
-                                volumeSurfaceBrush_.Get(), volumeBorderBrush_.Get(),
-                                volumeTrackBrush_.Get(), progressBrush_.Get(),
-                                state.volumePopupAnim, emphasis);
+    // 与视频播放条音量弹层共用同一绘制实现：暗场玻璃面 + 竖直音量轨。
+    ui::DrawVolumePopup(context_, layout.volumePopup, layout.volumeTrack, ratio, scale,
+                        state.volumePopupAnim, emphasis);
 }
 
 void AudioRenderer::DrawErrorState(const AudioRenderState& state, float scale) {
@@ -550,116 +660,37 @@ void AudioRenderer::DrawQueuePanel(const AudioRenderState& state, float scale) {
     if (!panel.visible) {
         return;
     }
-    // 自右侧滑入并同步淡入；收起沿同一曲线反向滑出淡出，命中区域由 Controller 按同一偏移换算。
+    // 自左侧滑入并同步淡入；收起沿同一曲线反向滑出淡出，命中区域由 Controller 按同一偏移换算。
     const float eased = EaseAudioQueueMotion(progress);
-    const float offsetX = (1.0f - eased) * kAudioQueuePanelSlideDip * scale;
-    const D2D1_RECT_F panelRect =
-        D2D1::RectF(panel.panel.left + offsetX, panel.panel.top, panel.panel.right + offsetX,
-                    panel.panel.bottom);
-    const D2D1_RECT_F listRect =
-        D2D1::RectF(panel.list.left + offsetX, panel.list.top, panel.list.right + offsetX,
-                    panel.list.bottom);
     const bool transitioning = progress < 0.999f;
-    ID2D1Brush* brushes[] = {surfaceBrush_.Get(),   borderBrush_.Get(),
-                             textBrush_.Get(),      mutedBrush_.Get(),
-                             hoverBrush_.Get(),     pressedBrush_.Get()};
-    float previousOpacities[6] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    // 队列面板与视频底栏同款暗场玻璃，内部文字与悬停底色同步切换为浅色墨色。
+    ID2D1Brush* brushes[] = {darkInkBrush_.Get(), darkMutedBrush_.Get(), darkHoverBrush_.Get(),
+                             darkPressedBrush_.Get()};
+    float previousOpacities[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     if (transitioning) {
-        for (int index = 0; index < 6; ++index) {
+        for (int index = 0; index < 4; ++index) {
             previousOpacities[index] = brushes[index]->GetOpacity();
             brushes[index]->SetOpacity(previousOpacities[index] * eased);
         }
     }
-    edit_icons::DrawSurface(context_, panelRect, scale, surfaceBrush_.Get(),
-                            borderBrush_.Get());
-    const std::vector<size_t>& order = state.queue->playback_order();
-    const size_t rowCount = order.size();
-    if (rowCount > 0 && panel.rowHeight > 0.0f) {
-        const float scrollPixels = std::max(0.0f, state.queueScrollPx);
-        context_->PushAxisAlignedClip(listRect, D2D1_ANTIALIAS_MODE_ALIASED);
-        const size_t firstRow = static_cast<size_t>(scrollPixels / panel.rowHeight);
-        for (size_t row = firstRow; row < rowCount; ++row) {
-            const float rowTop =
-                listRect.top - scrollPixels + static_cast<float>(row) * panel.rowHeight;
-            const float rowBottom = rowTop + panel.rowHeight;
-            if (rowBottom <= listRect.top) {
-                continue;
-            }
-            if (rowTop >= listRect.bottom) {
-                break;
-            }
-            const D2D1_RECT_F rowRect =
-                D2D1::RectF(listRect.left, rowTop, listRect.right, rowBottom);
-            const bool selected = row == state.queueSelected;
-            const bool hovered = static_cast<int>(row) == state.queueHoverRow;
-            const bool pressed = static_cast<int>(row) == state.queuePressedRow;
-            if (selected || hovered || pressed) {
-                const D2D1_RECT_F fillRect =
-                    D2D1::RectF(rowRect.left + 4.0f * scale, rowRect.top + 2.0f * scale,
-                                rowRect.right - 4.0f * scale, rowRect.bottom - 2.0f * scale);
-                edit_icons::DrawHoverFill(context_, fillRect, scale,
-                                          pressed ? pressedBrush_.Get() : hoverBrush_.Get(),
-                                          true);
-            }
-            const AudioTrackInfo* track = state.queue->track_at(order[row]);
-            if (track == nullptr) {
-                continue;
-            }
-            const bool current = order[row] == state.queue->current_index();
-            const float indexLeft = listRect.left + 14.0f * scale;
-            const float indexWidth = 22.0f * scale;
-            const float durationWidth = 48.0f * scale;
-            const float contentRight = listRect.right - 12.0f * scale;
-            const float durationLeft = contentRight - durationWidth;
-            const float remaining =
-                std::max(0.0f, durationLeft - (indexLeft + indexWidth + 8.0f * scale));
-            const float artistWidth = std::min(96.0f * scale, remaining * 0.35f);
-            const float artistLeft = durationLeft - 6.0f * scale - artistWidth;
-            const float titleLeft = indexLeft + indexWidth + 8.0f * scale;
-            const float titleRight = std::max(titleLeft, artistLeft - 6.0f * scale);
-            const float textTop = rowTop + 11.0f * scale;
-            const float textBottom = rowBottom - 4.0f * scale;
-            const D2D1_RECT_F indexRect =
-                D2D1::RectF(indexLeft, textTop, indexLeft + indexWidth, textBottom);
-            const D2D1_RECT_F titleRect =
-                D2D1::RectF(titleLeft, textTop, titleRight, textBottom);
-            const D2D1_RECT_F artistRect =
-                D2D1::RectF(artistLeft, textTop, artistLeft + artistWidth, textBottom);
-            const D2D1_RECT_F durationRect =
-                D2D1::RectF(durationLeft, textTop, durationLeft + durationWidth, textBottom);
-
-            smallFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            const std::wstring indexText = std::to_wstring(row + 1);
-            context_->DrawText(indexText.c_str(), static_cast<UINT32>(indexText.size()),
-                               smallFormat_.Get(), indexRect,
-                               current ? textBrush_.Get() : mutedBrush_.Get(),
-                               D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            const std::wstring titleText = AudioDisplayTitle(*track);
-            IDWriteTextFormat* titleFormat =
-                current ? queueTitleBoldFormat_.Get() : queueTitleFormat_.Get();
-            context_->DrawText(titleText.c_str(), static_cast<UINT32>(titleText.size()),
-                               titleFormat, titleRect, textBrush_.Get(),
-                               D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            if (artistWidth > 1.0f && !track->tags.artist.empty()) {
-                smallFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                context_->DrawText(track->tags.artist.c_str(),
-                                   static_cast<UINT32>(track->tags.artist.size()),
-                                   smallFormat_.Get(), artistRect, mutedBrush_.Get(),
-                                   D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            }
-            smallFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            const std::wstring durationText =
-                track->durationSeconds > 0.0 ? AudioDurationText(track->durationSeconds)
-                                             : L"--:--";
-            context_->DrawText(durationText.c_str(),
-                               static_cast<UINT32>(durationText.size()),
-                               smallFormat_.Get(), durationRect, mutedBrush_.Get(),
-                               D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-        }
-        context_->PopAxisAlignedClip();
-    }
+    AudioQueueDrawResources resources;
+    resources.context = context_;
+    resources.dwriteFactory = dwriteFactory_.Get();
+    resources.titleFormat = queueTitleFormat_.Get();
+    resources.titleBoldFormat = queueTitleBoldFormat_.Get();
+    resources.smallFormat = smallFormat_.Get();
+    resources.inkBrush = darkInkBrush_.Get();
+    resources.mutedBrush = darkMutedBrush_.Get();
+    resources.hoverBrush = darkHoverBrush_.Get();
+    resources.pressedBrush = darkPressedBrush_.Get();
+    resources.glassFillBrush = darkGlassFillBrush_.Get();
+    resources.glassBorderBrush = darkGlassBorderBrush_.Get();
+    resources.scale = scale;
+    queueRenderer_.Draw(resources, *state.queue, state.queueSelected, state.queueHoverRow,
+                        state.queuePressedRow, state.queueScrollPx, progress, state.width,
+                        state.height);
     if (transitioning) {
-        for (int index = 0; index < 6; ++index) {
+        for (int index = 0; index < 4; ++index) {
             brushes[index]->SetOpacity(previousOpacities[index]);
         }
     }
@@ -721,10 +752,9 @@ void AudioRenderer::DrawHoverHint(const AudioRenderState& state, float scale) {
     if (anchor == nullptr || label == nullptr) {
         return;
     }
-    edit_icons::DrawTooltip(context_, D2D1::RectF(0.0f, 0.0f, state.width, state.height),
-                            *anchor, label, scale, surfaceBrush_.Get(), borderBrush_.Get(),
-                            textBrush_.Get(), hintFormat_.Get(),
-                            edit_icons::TooltipPlacement::Above);
+    // 提示气泡与全站同款：暗场玻璃填充 + 白 8% 描边 + 白字。
+    ui::DrawTooltip(context_, D2D1::RectF(0.0f, 0.0f, state.width, state.height), *anchor, label,
+                    scale, hintFormat_.Get(), ui::TooltipPlacement::Above);
 }
 
 }  // namespace mediapeek

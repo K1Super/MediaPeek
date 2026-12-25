@@ -29,7 +29,7 @@ namespace {
 
 constexpr wchar_t kWindowClass[] = L"MediaPeek.MainWindow";
 constexpr UINT_PTR kStatusTimerId = 1;
-constexpr UINT kStatusDurationMs = 2000;
+constexpr UINT kStatusDurationMs = interaction::kToastHoldMs;
 constexpr UINT_PTR kCounterTimerId = 2;
 
 void GetClientSize(HWND hwnd, uint32_t& width, uint32_t& height) {
@@ -101,6 +101,7 @@ bool MainWindow::Create(HINSTANCE instance, const std::wstring& initialPath) {
         return false;
     }
     uiRenderer_.SetDpiScale(dpiScale_);
+    uiBackground_.Initialize(renderer_.d2d_context());
 
     modalDialog_ = std::make_unique<ModalDialog>();
     modalDialogReady_ = modalDialog_->Initialize(renderer_.d2d_context());
@@ -197,14 +198,23 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
     }
 
+    // 自绘标题栏三键始终优先响应：模态弹层、菜单、编辑态与音频队列都不得吞掉窗口控制按钮。
+    if (HandleCaptionButtonMessage(message, wParam, lParam)) {
+        return 0;
+    }
+
     // 模态卡片优先接管输入；产生结果后先消隐再回调，避免调用方在消息处理中被重入。
     if (modalDialog_ && modalDialog_->active()) {
+        if (message == WM_APP_OPEN_PATH) {
+            delete reinterpret_cast<std::wstring*>(lParam);
+            return 0;
+        }
         const bool consumed = modalDialog_->HandleMessage(message, wParam, lParam);
         if (!modalDialog_->active()) {
             DispatchModalResult();
             return 0;
         }
-        if (consumed || message == WM_APP_OPEN_PATH) {
+        if (consumed) {
             return 0;
         }
     }
@@ -229,6 +239,22 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     if (contextMenuOpen_ && HandleContextMenuMessage(message, wParam, lParam)) {
         return 0;
+    }
+    // 编辑进出过渡期间锁定编辑输入，仅保留标题栏窗口控制与关闭请求。
+    if (EditTransitionLocked()) {
+        if (message == WM_DROPFILES) {
+            DragFinish(reinterpret_cast<HDROP>(wParam));
+            return 0;
+        }
+        if (message == WM_APP_OPEN_PATH) {
+            delete reinterpret_cast<std::wstring*>(lParam);
+            return 0;
+        }
+        if (message == WM_MOUSEMOVE || message == WM_LBUTTONDOWN ||
+            message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK ||
+            message == WM_MOUSEWHEEL || message == WM_KEYDOWN || message == WM_CONTEXTMENU) {
+            return 0;
+        }
     }
     if (mediaSession_ && mediaSession_->CurrentIsVideo()) {
         if (videoEditController_ &&
@@ -263,10 +289,6 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                             static_cast<float>(client.y))) {
                 return HTCLIENT;
             }
-            // 标题栏「正在播放」芯片优先于窗口拖动；未绘制时仍按标题栏处理。
-            if (AudioChipHitTest(client)) {
-                return chromePainted_ ? HTCLIENT : HTCAPTION;
-            }
             // 标题栏未真正绘制时不允许命中其按钮，避免“看不见却能点”的状态。
             if (!chromePainted_ && !fullscreen_ &&
                 chrome_.ButtonAt(hwnd_, client, fullscreen_) != ChromeButton::None) {
@@ -281,13 +303,13 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_ACTIVATE:
             chrome_.SetActive(LOWORD(wParam) != WA_INACTIVE);
             if (LOWORD(wParam) != WA_INACTIVE) {
+                presentationOccluded_ = false;
                 EnsurePresentationClock();
                 if (AudioModeActive()) {
                     RefreshDefaultPlayerStatus(true);
                 }
             } else {
-                CloseContextMenu();
-                ClosePropertyPanel();
+                ClearInteractionState();
             }
             RequestRender();
             break;
@@ -295,12 +317,18 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             PAINTSTRUCT paint{};
             BeginPaint(hwnd_, &paint);
             // 视频播放期间的连续帧由 PresentationClock 驱动，WM_PAINT 只负责验证区域，
-            // 避免低优先级绘制消息在视频帧洪峰下被饿死。
-            if (mediaSession_ && mediaSession_->VideoActive() && presentationClock_ &&
-                presentationClock_->running()) {
-                EndPaint(hwnd_, &paint);
-                presentationClock_->RequestPresent(0, PresentationClock::Priority::Immediate);
-                return 0;
+            // 避免低优先级绘制消息在视频帧洪峰下被饿死；被遮挡停钟后先重武装再请求。
+            if (mediaSession_ && mediaSession_->VideoActive()) {
+                if (presentationClock_ && !presentationClock_->running()) {
+                    // 外部重绘意味着窗口可能已重新可见：清除遮挡标记并尝试重新武装时钟。
+                    presentationOccluded_ = false;
+                    EnsurePresentationClock();
+                }
+                if (presentationClock_ && presentationClock_->running()) {
+                    EndPaint(hwnd_, &paint);
+                    presentationClock_->RequestPresent(0, PresentationClock::Priority::Immediate);
+                    return 0;
+                }
             }
             Render();
             EndPaint(hwnd_, &paint);
@@ -320,6 +348,9 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             if (servicesReady_) {
                 const uint32_t width = LOWORD(lParam);
                 const uint32_t height = HIWORD(lParam);
+                if (width == 0 || height == 0) {
+                    ClearInteractionState();
+                }
                 const bool clockWasRunning = presentationClock_ && presentationClock_->running();
                 if (presentationClock_) {
                     presentationClock_->Stop();
@@ -330,6 +361,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                         std::max(1.0f, static_cast<float>(width)),
                         std::max(1.0f, static_cast<float>(height) - ViewportBottomInset()),
                         ViewportTop(), ContentMargin());
+                    presentationOccluded_ = false;
                     if (presentationClock_ && mediaSession_ && mediaSession_->VideoActive()) {
                         presentationClock_->Start(renderer_.frame_latency_waitable());
                     }
@@ -399,20 +431,30 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 }
                 return 0;
             }
-            // 编辑会话或确认弹层期间禁止滚轮切换照片/视频，避免中断未完成的编辑。
+            // 编辑会话、导出或过渡期间禁止滚轮切换照片/视频，避免中断未完成的编辑。
             if ((editController_ && editController_->Busy()) ||
                 (videoEditController_ && mediaSession_ &&
-                 mediaSession_->CurrentIsVideo() && videoEditController_->IsEditing())) {
+                 mediaSession_->CurrentIsVideo() &&
+                 (videoEditController_->IsEditing() || videoEditController_->IsExporting() ||
+                  videoEditController_->TransitionActive()))) {
                 return 0;
             }
-            if ((GetKeyState(VK_CONTROL) & 0x8000) != 0 && mediaSession_ &&
-                mediaSession_->VideoActive() && mediaSession_->video()) {
-                mediaSession_->video()->ChangeVolume(
-                    static_cast<double>(delta) / 120.0 * 5.0);
-                RequestRender();
-                return 0;
-            }
-            if (mediaSession_ && mediaSession_->CurrentIsVideo()) {
+            if (mediaSession_ && mediaSession_->CurrentIsVideo() && mediaSession_->video()) {
+                VideoPresenter* video = mediaSession_->video();
+                // 音量弹层打开时滚轮调音量；倍速弹层打开时滚轮丢弃，均不切媒体。
+                if (volumePopup_) {
+                    video->ChangeVolume(static_cast<double>(delta) / 120.0 * 5.0);
+                    RequestRender();
+                    return 0;
+                }
+                if (speedPopup_) {
+                    return 0;
+                }
+                if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                    video->ChangeVolume(static_cast<double>(delta) / 120.0 * 5.0);
+                    RequestRender();
+                    return 0;
+                }
                 HandleVideoWheelNavigation(delta);
                 return 0;
             }
@@ -423,6 +465,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         case WM_LBUTTONDOWN: {
             const bool barWasShown = VideoBarInteractive();
+            suppressVideoDblClk_ = false;
             SetFocus(hwnd_);
             NoteVideoActivity();
             const int x = GET_X_LPARAM(lParam);
@@ -453,32 +496,48 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                                                               dpiScale_, volumePopup_,
                                                               VideoBarSlidePixels(), speedPopup_)
                                             : VideoBarHit::None;
-                if (hit != VideoBarHit::None) {
-                    ActivateVideoBarControl(video, hit, layout, x, y);
-                    RequestRender();
-                    return 0;
-                }
+                const float px = static_cast<float>(x);
+                const float py = static_cast<float>(y);
                 if (volumePopup_) {
-                    // 弹层打开时，点击其它区域只收起弹层，避免误触暂停。
-                    const float px = static_cast<float>(x);
-                    const float py = static_cast<float>(y);
+                    // 弹层打开时：弹层内交给滑块；音量/倍速键可切换；其余点击只关层不穿透。
                     if (px >= layout.volumePopup.left && px < layout.volumePopup.right &&
                         py >= layout.volumePopup.top && py < layout.volumePopup.bottom) {
+                        ActivateVideoBarControl(video, hit, layout, x, y);
+                        RequestRender();
+                        return 0;
+                    }
+                    if (hit == VideoBarHit::Volume || hit == VideoBarHit::Speed) {
+                        ActivateVideoBarControl(video, hit, layout, x, y);
+                        RequestRender();
                         return 0;
                     }
                     SetVideoVolumePopup(false);
+                    videoHover_ = VideoBarHit::None;
+                    videoHint_.Reset();
                     RequestRender();
                     return 0;
                 }
                 if (speedPopup_) {
-                    const float px = static_cast<float>(x);
-                    const float py = static_cast<float>(y);
                     if (px >= layout.speedPopup.left && px < layout.speedPopup.right &&
                         py >= layout.speedPopup.top && py < layout.speedPopup.bottom) {
+                        ActivateVideoBarControl(video, hit, layout, x, y);
+                        RequestRender();
+                        return 0;
+                    }
+                    if (hit == VideoBarHit::Speed || hit == VideoBarHit::Volume) {
+                        ActivateVideoBarControl(video, hit, layout, x, y);
+                        RequestRender();
                         return 0;
                     }
                     speedPopup_ = false;
                     speedHover_ = -1;
+                    videoHover_ = VideoBarHit::None;
+                    videoHint_.Reset();
+                    RequestRender();
+                    return 0;
+                }
+                if (hit != VideoBarHit::None) {
+                    ActivateVideoBarControl(video, hit, layout, x, y);
                     RequestRender();
                     return 0;
                 }
@@ -624,19 +683,32 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (video != nullptr) {
-                const bool hadBarPress = videoPressed_ != VideoBarHit::None;
+                const VideoBarHit pressedHit = videoPressed_;
                 videoPressed_ = VideoBarHit::None;
                 if (GetCapture() == hwnd_) {
                     ReleaseCapture();
                 }
-                if (hadBarPress) {
+                if (pressedHit != VideoBarHit::None) {
                     uint32_t clientWidth = 0;
                     uint32_t clientHeight = 0;
                     GetClientSize(hwnd_, clientWidth, clientHeight);
+                    const VideoBarLayout layout = VideoBarLayoutNow(clientWidth, clientHeight);
+                    const int releaseX = GET_X_LPARAM(lParam);
+                    const int releaseY = GET_Y_LPARAM(lParam);
+                    const VideoBarHit releaseHit =
+                        VideoBarInteractive()
+                            ? HitTestVideoBar(releaseX, releaseY, clientWidth, clientHeight,
+                                              dpiScale_, volumePopup_, VideoBarSlidePixels(),
+                                              speedPopup_)
+                            : VideoBarHit::None;
+                    // 离散按钮仅在抬起仍命中同一目标时执行；移出取消。
+                    if (pressedHit != VideoBarHit::SeekBar &&
+                        pressedHit != VideoBarHit::VolumeSlider && releaseHit == pressedHit) {
+                        ExecuteVideoBarAction(video, pressedHit, layout, releaseX, releaseY);
+                    }
                     // 释放点可能已偏离最后一次移动事件；重算悬停态保证芯片与光标一致。
                     videoHover_ = VideoBarInteractive()
-                                      ? HitTestVideoBar(GET_X_LPARAM(lParam),
-                                                        GET_Y_LPARAM(lParam), clientWidth,
+                                      ? HitTestVideoBar(releaseX, releaseY, clientWidth,
                                                         clientHeight, dpiScale_, volumePopup_,
                                                         VideoBarSlidePixels(), speedPopup_)
                                       : VideoBarHit::None;
@@ -647,10 +719,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                                              ? -1
                                              : static_cast<int>(videoHover_));
                     speedHover_ = speedPopup_
-                                      ? HitTestVideoSpeedOption(VideoBarLayoutNow(
-                                                                    clientWidth, clientHeight),
-                                                                GET_X_LPARAM(lParam),
-                                                                GET_Y_LPARAM(lParam))
+                                      ? HitTestVideoSpeedOption(layout, releaseX, releaseY)
                                       : -1;
                     SetCursor(LoadCursorW(nullptr, videoHover_ != VideoBarHit::None
                                                        ? IDC_HAND
@@ -678,27 +747,28 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 if (video == nullptr) {
                     return 0;
                 }
+                if (suppressVideoDblClk_) {
+                    suppressVideoDblClk_ = false;
+                    return 0;
+                }
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
                 uint32_t clientWidth = 0;
                 uint32_t clientHeight = 0;
                 GetClientSize(hwnd_, clientWidth, clientHeight);
                 const VideoBarLayout layout = VideoBarLayoutNow(clientWidth, clientHeight);
-                // CS_DBLCLKS 下第二击会以 WM_LBUTTONDBLCLK 到达；
-                // 控制条必须先按一次独立点击处理，否则快速连点会被吞掉。
+                // 第二击不重复触发控件动作；仅内容区双击切换全屏。
                 const VideoBarHit hit = barWasShown
                                             ? HitTestVideoBar(x, y, clientWidth, clientHeight,
                                                               dpiScale_, volumePopup_,
                                                               VideoBarSlidePixels(), speedPopup_)
                                             : VideoBarHit::None;
-                if (hit != VideoBarHit::None) {
-                    ActivateVideoBarControl(video, hit, layout, x, y);
-                    RequestRender();
+                if (hit != VideoBarHit::None || volumePopup_ || speedPopup_) {
                     return 0;
                 }
                 const float px = static_cast<float>(x);
                 const float py = static_cast<float>(y);
-                const bool inPopup = volumePopup_ && px >= layout.volumePopup.left &&
+                const bool inPopup = px >= layout.volumePopup.left &&
                                      px < layout.volumePopup.right &&
                                      py >= layout.volumePopup.top &&
                                      py < layout.volumePopup.bottom;
@@ -714,14 +784,20 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_CAPTURECHANGED: {
-            chrome_.CancelPressed();
+            if (reinterpret_cast<HWND>(lParam) != nullptr) {
+                chrome_.CancelPressed();
+            }
+            VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
+            if (volumeDragging_ && video != nullptr) {
+                video->SetVolume(videoDragStartVolume_);
+            }
             volumeDragging_ = false;
             speedHover_ = -1;
             videoPressed_ = VideoBarHit::None;
+            videoHint_.Reset();
             if (audioController_) {
                 audioController_->CancelDrag();
             }
-            VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
             if (video != nullptr && video->Seeking()) {
                 video->CancelSeek();
             }
@@ -737,6 +813,10 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 GetCursorPos(&cursor);
                 ScreenToClient(hwnd_, &cursor);
                 if (chromePainted_ && chrome_.UpdateCursor(hwnd_, cursor, fullscreen_)) {
+                    return TRUE;
+                }
+                if (EditTransitionLocked()) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                     return TRUE;
                 }
                 if (AudioModeActive()) {
@@ -776,9 +856,43 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 audioController_->HandleMessage(message, wParam, lParam)) {
                 return 0;
             }
+            // 视频编辑/导出期间消费全部剩余按键，禁止漏到播放/全局快捷键。
+            if (!AudioModeActive() && mediaSession_ && mediaSession_->CurrentIsVideo() &&
+                videoEditController_ &&
+                (videoEditController_->IsEditing() || videoEditController_->IsExporting())) {
+                return 0;
+            }
+            // 图片编辑画布（裁剪/保存/弹层/退出过渡）期间消费剩余按键。
+            if (!AudioModeActive() && editController_ &&
+                (editController_->EditCanvasActive() || editController_->Busy())) {
+                return 0;
+            }
             VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
             if (video != nullptr && video->Active()) {
+                if (wParam == VK_ESCAPE && video->Seeking()) {
+                    video->CancelSeek();
+                    videoPressed_ = VideoBarHit::None;
+                    if (GetCapture() == hwnd_) {
+                        ReleaseCapture();
+                    }
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    RequestRender();
+                    return 0;
+                }
+                if (wParam == VK_ESCAPE && volumeDragging_) {
+                    video->SetVolume(videoDragStartVolume_);
+                    volumeDragging_ = false;
+                    videoPressed_ = VideoBarHit::None;
+                    if (GetCapture() == hwnd_) {
+                        ReleaseCapture();
+                    }
+                    RequestRender();
+                    return 0;
+                }
                 if ((volumePopup_ || speedPopup_) && wParam == VK_ESCAPE) {
+                    if (volumeDragging_) {
+                        video->SetVolume(videoDragStartVolume_);
+                    }
                     volumeDragging_ = false;
                     if (GetCapture() == hwnd_) {
                         ReleaseCapture();
@@ -786,6 +900,8 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     SetVideoVolumePopup(false);
                     speedPopup_ = false;
                     speedHover_ = -1;
+                    videoHover_ = VideoBarHit::None;
+                    videoHint_.Reset();
                     RequestRender();
                     return 0;
                 }
@@ -860,6 +976,13 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             break;
         }
         case WM_SYSKEYDOWN: {
+            if ((!AudioModeActive() && mediaSession_ && mediaSession_->CurrentIsVideo() &&
+                 videoEditController_ &&
+                 (videoEditController_->IsEditing() || videoEditController_->IsExporting())) ||
+                (!AudioModeActive() && editController_ &&
+                 (editController_->EditCanvasActive() || editController_->Busy()))) {
+                return 0;
+            }
             if (wParam == VK_RETURN && (lParam & (1 << 29)) != 0) {
                 ToggleFullscreen();
                 return 0;
@@ -868,6 +991,15 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         case WM_APP_MEDIA_KEY:
         case WM_APPCOMMAND:
+            if ((modalDialog_ && modalDialog_->active()) || contextMenuOpen_ ||
+                propertyPanelOpen_ || EditTransitionLocked() ||
+                (!AudioModeActive() && editController_ &&
+                 (editController_->EditCanvasActive() || editController_->Busy())) ||
+                (!AudioModeActive() && mediaSession_ && mediaSession_->CurrentIsVideo() &&
+                 videoEditController_ &&
+                 (videoEditController_->IsEditing() || videoEditController_->IsExporting()))) {
+                return TRUE;
+            }
             if (HandleAudioMediaMessage(message, wParam, lParam)) {
                 RequestRender();
                 return TRUE;
@@ -882,6 +1014,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_DROPFILES: {
+            CloseTransientLayers();
             const auto drop = reinterpret_cast<HDROP>(wParam);
             const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
             const UINT length = count > 0 ? DragQueryFileW(drop, 0, nullptr, 0) : 0;
@@ -1001,11 +1134,103 @@ void MainWindow::PerformChromeAction(ChromeButton button) {
         case ChromeButton::Close:
             PostMessageW(hwnd_, WM_CLOSE, 0, 0);
             break;
-        case ChromeButton::NowPlaying:
-            ReturnToAudio();
-            break;
         case ChromeButton::None:
             break;
+    }
+}
+
+bool MainWindow::HandleCaptionButtonMessage(UINT message, WPARAM wParam, LPARAM lParam) {
+    (void)wParam;
+    if (fullscreen_ || hwnd_ == nullptr) {
+        return false;
+    }
+    const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    // 右键菜单可能覆盖标题栏按钮区域：命中菜单面板时交还菜单处理，不抢按钮。
+    const bool overContextMenu =
+        contextMenuOpen_ &&
+        PointInRect(ContextMenuLayoutNow().panel, static_cast<float>(point.x),
+                    static_cast<float>(point.y));
+    switch (message) {
+        case WM_MOUSEMOVE: {
+            if (!chromePainted_ || overContextMenu) {
+                return false;
+            }
+            // 标题栏悬停独立于模态、菜单与编辑态更新，保证按钮状态与实际可点击性一致。
+            if (chrome_.UpdateHover(hwnd_, point, false)) {
+                RequestRender();
+            }
+            return false;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) != HTCLIENT || !chromePainted_ || overContextMenu) {
+                return false;
+            }
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            ScreenToClient(hwnd_, &cursor);
+            return chrome_.UpdateCursor(hwnd_, cursor, false);
+        }
+        case WM_LBUTTONDOWN: {
+            captionDoubleClickSwallowUp_ = false;
+            captionClickGuard_ = false;
+            const bool overButton = chromePainted_ && !overContextMenu &&
+                                    chrome_.ButtonAt(hwnd_, point, false) != ChromeButton::None;
+            if (!overButton) {
+                // 新的按下不在标题栏按钮上：清理可能残留的按压态，避免按钮停在按下外观。
+                chrome_.CancelPressed();
+                return false;
+            }
+            CloseContextMenu();
+            ClosePropertyPanel();
+            chrome_.OnLButtonDown(hwnd_, point, false);
+            RequestRender();
+            return true;
+        }
+        case WM_LBUTTONUP: {
+            if (captionDoubleClickSwallowUp_) {
+                captionDoubleClickSwallowUp_ = false;
+                return true;
+            }
+            if (chrome_.pressed() == ChromeButton::None) {
+                return false;
+            }
+            ChromeButton action = ChromeButton::None;
+            chrome_.OnLButtonUp(hwnd_, point, false, action);
+            captionClickGuard_ = true;
+            if (action != ChromeButton::None) {
+                PerformChromeAction(action);
+            }
+            RequestRender();
+            return true;
+        }
+        case WM_LBUTTONDBLCLK: {
+            if (overContextMenu) {
+                // 右键菜单面板覆盖标题栏时，双击交还菜单处理。
+                return false;
+            }
+            // 第一击可能已改变窗口几何（如最大化），因此双击第二击按“刚点击过标题栏按钮”判定，
+            // 不再依赖当前坐标是否仍落在按钮上，避免泄漏到内容区触发全屏或缩放。
+            const bool overButton = chromePainted_ &&
+                                    chrome_.ButtonAt(hwnd_, point, false) != ChromeButton::None;
+            if (!captionClickGuard_ && !overButton) {
+                return false;
+            }
+            // 第二击不重复触发按钮动作，并吞掉尾随抬起，避免落到下层内容区。
+            captionDoubleClickSwallowUp_ = true;
+            captionClickGuard_ = false;
+            return true;
+        }
+        case WM_CAPTURECHANGED: {
+            // 仅当捕获被其他窗口夺走时取消标题栏按压；本窗口主动释放（如收起弹层）
+            // 不应吞掉正在进行的按钮点击。
+            if (reinterpret_cast<HWND>(lParam) != nullptr) {
+                chrome_.CancelPressed();
+                captionClickGuard_ = false;
+            }
+            return false;
+        }
+        default:
+            return false;
     }
 }
 
@@ -1013,8 +1238,7 @@ bool MainWindow::ShowModalDialog(DialogRequest request, std::function<void(int)>
     if (!modalDialog_ || !modalDialogReady_ || modalDialog_->active()) {
         return false;
     }
-    CloseContextMenu();
-    ClosePropertyPanel();
+    CloseTransientLayers();
     modalDialog_->Begin(hwnd_, request, [this] { RequestRender(); });
     modalResultHandler_ = std::move(onResult);
     RequestRender();
@@ -1036,8 +1260,9 @@ void MainWindow::DispatchModalResult() {
 }
 
 float MainWindow::VideoBarHeight() const {
-    return (mediaSession_ && mediaSession_->VideoActive()) ? kVideoBarHeightDip * dpiScale_
-                                                          : 0.0f;
+    return (mediaSession_ && mediaSession_->VideoActive())
+               ? (kVideoBarHeightDip + kVideoBarBottomDip) * dpiScale_
+               : 0.0f;
 }
 
 VideoBarLayout MainWindow::VideoBarLayoutNow(uint32_t clientWidth,
@@ -1058,11 +1283,16 @@ bool MainWindow::VideoBarInteractive() const {
 }
 
 void MainWindow::CloseVideoPopups() {
-    videoHint_.SetTarget(-1);
+    videoHint_.Reset();
     if (!volumePopup_ && !volumePopupAnimating_ && !speedPopup_ && !volumeDragging_ &&
         speedHover_ < 0 && videoHover_ == VideoBarHit::None &&
         videoPressed_ == VideoBarHit::None) {
         return;
+    }
+    if (volumeDragging_) {
+        if (VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr) {
+            video->SetVolume(videoDragStartVolume_);
+        }
     }
     volumePopup_ = false;
     volumePopupAnimating_ = false;
@@ -1074,6 +1304,51 @@ void MainWindow::CloseVideoPopups() {
     volumeDragging_ = false;
     videoHover_ = VideoBarHit::None;
     videoPressed_ = VideoBarHit::None;
+    if (GetCapture() == hwnd_) {
+        ReleaseCapture();
+    }
+    RequestRender();
+}
+
+bool MainWindow::EditTransitionLocked() const {
+    if (editController_ && editController_->TransitionActive()) {
+        return true;
+    }
+    if (videoEditController_ && mediaSession_ && mediaSession_->CurrentIsVideo() &&
+        videoEditController_->TransitionActive()) {
+        return true;
+    }
+    return false;
+}
+
+void MainWindow::CloseTransientLayers() {
+    CloseContextMenu();
+    ClosePropertyPanel();
+    CloseVideoPopups();
+    if (audioController_) {
+        audioController_->CloseTransientLayers();
+    }
+}
+
+void MainWindow::ClearInteractionState() {
+    CloseTransientLayers();
+    if (audioController_) {
+        audioController_->ResetInteraction();
+    }
+    if (mediaSession_ && mediaSession_->video()) {
+        if (mediaSession_->video()->Seeking()) {
+            mediaSession_->video()->CancelSeek();
+        }
+    }
+    if (imageInput_) {
+        imageInput_->CancelDrag();
+    }
+    volumeDragging_ = false;
+    speedHover_ = -1;
+    videoPressed_ = VideoBarHit::None;
+    videoHover_ = VideoBarHit::None;
+    videoHint_.Reset();
+    chrome_.CancelPressed();
     if (GetCapture() == hwnd_) {
         ReleaseCapture();
     }
@@ -1208,22 +1483,39 @@ void MainWindow::UpdateVideoVolumePopupAnimation() {
     }
 }
 
+bool MainWindow::UiAnimationActive() const {
+    return videoBarAnimating_ || videoRepeatAnimating_ || volumePopupAnimating_ ||
+           (videoEditController_ && videoEditController_->TransitionActive()) ||
+           (editController_ && editController_->TransitionActive()) ||
+           (audioController_ &&
+            (audioController_->play_mode_animating() ||
+             audioController_->volume_popup_animating() ||
+             audioController_->queue_animating()));
+}
+
 void MainWindow::RequestAnimationFrame() {
-    const bool editTransition =
-        (videoEditController_ && videoEditController_->TransitionActive()) ||
-        (editController_ && editController_->TransitionActive());
-    const bool audioTransition =
-        audioController_ &&
-        (audioController_->play_mode_animating() || audioController_->volume_popup_animating() ||
-         audioController_->queue_animating());
-    if (!videoBarAnimating_ && !videoRepeatAnimating_ && !volumePopupAnimating_ &&
-        !editTransition && !audioTransition) {
+    if (!UiAnimationActive()) {
         return;
     }
-    if (presentationClock_ && presentationClock_->running()) {
-        // 与视频帧共用交换链节拍，动画帧按呈现节奏连续提交。
-        presentationClock_->RequestPresent(0, PresentationClock::Priority::Paced);
-        return;
+    VideoPresenter* video = mediaSession_ ? mediaSession_->video() : nullptr;
+    if (video != nullptr && video->Active()) {
+        if (presentationClock_ && presentationClock_->running()) {
+            presentationOccluded_ = false;
+            // 仅视频呈现期间复用交换链节拍；其余模式走 WM_PAINT，避免呈现链等待下一帧而停摆。
+            presentationClock_->RequestPresent(0, PresentationClock::Priority::Paced);
+            return;
+        }
+        // 被遮挡时保持停钟，等待输入、激活或外部重绘恢复，避免每帧重建时钟线程。
+        if (!presentationOccluded_) {
+            EnsurePresentationClock();
+            if (presentationClock_ && presentationClock_->running()) {
+                presentationClock_->RequestPresent(0, PresentationClock::Priority::Paced);
+                return;
+            }
+        }
+        if (presentationOccluded_) {
+            return;
+        }
     }
     if (hwnd_ != nullptr) {
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1232,7 +1524,7 @@ void MainWindow::RequestAnimationFrame() {
 
 void MainWindow::ScheduleVideoBarIdle() {
     if (hwnd_ != nullptr) {
-        SetTimer(hwnd_, kVideoBarIdleTimerId, kVideoBarIdleMs, nullptr);
+        SetTimer(hwnd_, kVideoBarIdleTimerId, interaction::kVideoBarIdleMs, nullptr);
     }
 }
 
@@ -1250,9 +1542,11 @@ void MainWindow::OnVideoBarIdle() {
     }
     VideoPresenter* video = mediaSession_->video();
     // 指针停留在控件上或正在拖动时视为仍在操作，短暂复查后继续判断。
-    const bool busy = contextMenuOpen_ || volumePopup_ || volumeDragging_ ||
-                      speedPopup_ || videoPressed_ != VideoBarHit::None ||
-                      videoHover_ != VideoBarHit::None ||
+    const bool busy = contextMenuOpen_ || propertyPanelOpen_ ||
+                      (modalDialog_ && modalDialog_->active()) || volumePopup_ ||
+                      volumeDragging_ || speedPopup_ ||
+                      videoPressed_ != VideoBarHit::None ||
+                      videoHover_ != VideoBarHit::None || EditTransitionLocked() ||
                       (video != nullptr && video->Seeking());
     if (busy) {
         SetTimer(hwnd_, kVideoBarIdleTimerId, 800, nullptr);
@@ -1267,7 +1561,7 @@ void MainWindow::HandleVideoWheelNavigation(short delta) {
         return;
     }
     // 每一格都重置停顿计时；输入结束后只按最终步数落位一次。
-    SetTimer(hwnd_, kVideoNavigationTimerId, kVideoNavigationSettleMs, nullptr);
+    SetTimer(hwnd_, kVideoNavigationTimerId, interaction::kWheelSettleMs, nullptr);
 }
 
 void MainWindow::ApplyPendingVideoNavigation() {
@@ -1278,10 +1572,10 @@ void MainWindow::ApplyPendingVideoNavigation() {
     if (steps == 0) {
         return;
     }
-    if ((modalDialog_ && modalDialog_->active()) || contextMenuOpen_ ||
-        (editController_ && editController_->Busy()) ||
+    if ((modalDialog_ && modalDialog_->active()) || contextMenuOpen_ || propertyPanelOpen_ ||
+        EditTransitionLocked() || (editController_ && editController_->Busy()) ||
         (videoEditController_ && mediaSession_ && mediaSession_->CurrentIsVideo() &&
-         videoEditController_->IsEditing())) {
+         (videoEditController_->IsEditing() || videoEditController_->IsExporting()))) {
         return;
     }
     if (mediaSession_) {
@@ -1298,6 +1592,7 @@ void MainWindow::RequestRender() {
     if (video != nullptr && video->Active()) {
         // 被遮挡或最小化后呈现时钟会主动停止；任何界面刷新都要重新武装，
         // 避免恢复可见后视频停留在最后一帧不再推进。
+        presentationOccluded_ = false;
         if (presentationClock_ && !presentationClock_->running()) {
             EnsurePresentationClock();
         }
@@ -1314,8 +1609,9 @@ void MainWindow::PresentVideoFrame() {
     if (!servicesReady_ || hwnd_ == nullptr) {
         return;
     }
-    // 输入永远优先于视频帧：先让 Windows 把已排队的鼠标/键盘消息派发完。
-    if ((GetQueueStatus(QS_INPUT) & QS_INPUT) != 0) {
+    // 输入优先于视频帧：先让 Windows 把已排队的鼠标/键盘消息派发完；
+    // 界面动画进行中必须继续出帧，否则呈现链会因等待下一帧而中断。
+    if (!UiAnimationActive() && (GetQueueStatus(QS_INPUT) & QS_INPUT) != 0) {
         if (presentationClock_) {
             presentationClock_->RequestPresent(1000);
         }
@@ -1340,6 +1636,7 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
     if (hit == VideoBarHit::VolumeSlider) {
         videoHover_ = hit;
         videoPressed_ = hit;
+        videoDragStartVolume_ = video->Volume();
         SetVideoVolumePopup(true);
         SetCapture(hwnd_);
         volumeDragging_ = true;
@@ -1350,11 +1647,17 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
         return;
     }
 
-    // 点击型控件在按下与双击时都立即执行一次；双击的第二击不会被吞掉。
-    // 持有鼠标捕获保证无论在哪里释放都能清理按压态并重绘。
+    // 离散按钮：按下仅进入 Pressed 并捕获，抬起仍命中同一目标时再执行；移出取消。
     videoHover_ = hit;
     videoPressed_ = hit;
     SetCapture(hwnd_);
+}
+
+void MainWindow::ExecuteVideoBarAction(VideoPresenter* video, VideoBarHit hit,
+                                       const VideoBarLayout& layout, int x, int y) {
+    if (video == nullptr || hit == VideoBarHit::None) {
+        return;
+    }
     switch (hit) {
         case VideoBarHit::Previous:
             SetVideoVolumePopup(false);
@@ -1385,12 +1688,16 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
             speedPopup_ = false;
             speedHover_ = -1;
             SetVideoVolumePopup(!volumePopup_);
+            videoHover_ = VideoBarHit::None;
+            videoHint_.Reset();
             break;
         case VideoBarHit::Speed:
             // 两个弹层互斥，避免叠放遮挡。
             SetVideoVolumePopup(false);
             speedHover_ = -1;
             speedPopup_ = !speedPopup_;
+            videoHover_ = VideoBarHit::None;
+            videoHint_.Reset();
             break;
         case VideoBarHit::SpeedOption: {
             const int index = HitTestVideoSpeedOption(layout, x, y);
@@ -1403,6 +1710,7 @@ void MainWindow::ActivateVideoBarControl(VideoPresenter* video, VideoBarHit hit,
             }
             speedPopup_ = false;
             speedHover_ = -1;
+            suppressVideoDblClk_ = true;
             break;
         }
         case VideoBarHit::Repeat:

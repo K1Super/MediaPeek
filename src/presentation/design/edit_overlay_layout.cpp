@@ -214,11 +214,12 @@ EditOverlayHit HitTestEditOverlay(const EditOverlayLayout& layout, EditPopup pop
                                                        : EditAction::NonPerfectLossy;
         } else if (PointInRect(layout.confirmCancel, x, y)) {
             hit.action = EditAction::CancelPopup;
-        } else if (PointInRect(layout.confirmCheck, x, y) ||
-                   (popup == EditPopup::Overwrite && x >= layout.confirmCheck.left &&
-                    x <= layout.confirmPopup.right - 14.0f &&
-                    y >= layout.confirmCheck.top - 2.0f &&
-                    y <= layout.confirmCheck.bottom + 2.0f)) {
+        } else if (popup == EditPopup::Overwrite &&
+                   (PointInRect(layout.confirmCheck, x, y) ||
+                    (x >= layout.confirmCheck.left &&
+                     x <= layout.confirmPopup.right - 14.0f &&
+                     y >= layout.confirmCheck.top - 2.0f &&
+                     y <= layout.confirmCheck.bottom + 2.0f))) {
             hit.action = EditAction::ToggleSkip;
         }
         return hit;

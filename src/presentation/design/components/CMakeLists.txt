@@ -1,0 +1,9 @@
+mediapeek_layer_library(mediapeek_components
+    SOURCES
+        ui_components.cpp
+    DEPS
+        mediapeek_design
+    PRIVATE_DEPS
+        d2d1
+        dwrite
+)

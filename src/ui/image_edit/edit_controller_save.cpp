@@ -50,6 +50,8 @@ void EditController::BeginSave(const std::wstring& sourcePath,
     savePercent_ = 0;
     saveStatus_ = L"正在保存…";
     popup_ = EditPopup::None;
+    // 保存面板接管界面：残留的退出过渡立即收束，避免保存条被裁剪覆盖层压住。
+    EndCropTransition();
     saveStopwatch_.Restart();
     RequestRender();
 

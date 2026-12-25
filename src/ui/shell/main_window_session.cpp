@@ -175,32 +175,6 @@ void MainWindow::OpenAudioFolder() {
     }
 }
 
-void MainWindow::ReturnToAudio() {
-    if (!audioSession_ || !audioSession_->has_track()) {
-        return;
-    }
-    const auto action = [this] {
-        CloseContextMenu();
-        ClosePropertyPanel();
-        CloseVideoPopups();
-        if (mediaSession_) {
-            mediaSession_->Clear();
-        }
-        contentMode_ = ContentMode::Audio;
-        RefreshDefaultPlayerStatus(false);
-        UpdateAudioProgressTimer();
-        UpdateTitle();
-        RequestRender();
-    };
-    if (editController_ && !editController_->CanLeave(action)) {
-        return;
-    }
-    if (videoEditController_ && !videoEditController_->CanLeave(action)) {
-        return;
-    }
-    action();
-}
-
 void MainWindow::OnAudioSessionEvent(AudioSession::Event event) {
     switch (event) {
         case AudioSession::Event::StateChanged:
@@ -451,22 +425,6 @@ void MainWindow::ShutdownAudio() {
     }
 }
 
-bool MainWindow::AudioChipHitTest(POINT client) const {
-    if (AudioModeActive() || fullscreen_ || !audioSession_ ||
-        !audioSession_->has_track() || hwnd_ == nullptr) {
-        return false;
-    }
-    RECT rect{};
-    GetClientRect(hwnd_, &rect);
-    const float width = static_cast<float>(rect.right - rect.left);
-    const bool compact = width < kNowPlayingChipCompactBreakpointDip * dpiScale_;
-    const D2D1_RECT_F chip = ComputeNowPlayingChipRect(width, dpiScale_, compact);
-    return static_cast<float>(client.x) >= chip.left &&
-           static_cast<float>(client.x) < chip.right &&
-           static_cast<float>(client.y) >= chip.top &&
-           static_cast<float>(client.y) < chip.bottom;
-}
-
 void MainWindow::OnSessionEvent(MediaSession::Event event) {
     switch (event) {
         case MediaSession::Event::Opened:
@@ -486,8 +444,13 @@ void MainWindow::OnSessionEvent(MediaSession::Event event) {
                 audioPlayModeCounterPending_ = false;
                 UpdateAudioProgressTimer();
             }
+            CloseContextMenu();
             ClosePropertyPanel();
             CloseVideoPopups();
+            if (audioController_) {
+                audioController_->CloseTransientLayers();
+                audioController_->ClearPendingWheel();
+            }
             // 媒体已切换，循环开关的弹跳进度不跨文件延续。
             videoRepeatAnimating_ = false;
             videoRepeatAnim_ = 1.0f;

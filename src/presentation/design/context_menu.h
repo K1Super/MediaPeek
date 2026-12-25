@@ -6,6 +6,8 @@
 
 #include <d2d1helper.h>
 
+#include "presentation/design/ui_theme.h"
+
 namespace mediapeek {
 
 enum class MediaContextCommand {
@@ -66,9 +68,6 @@ inline MediaContextMenuLayout ComputeMediaContextMenuLayout(float anchorX, float
                                                             float clientWidth,
                                                             float clientHeight, float dpiScale,
                                                             bool hasMedia) {
-    constexpr float kMenuWidthDip = 200.0f;
-    constexpr float kMenuPanelPaddingDip = 5.0f;
-    constexpr float kMenuItemHeightDip = 32.0f;
     constexpr float kMenuSeparatorHeightDip = 9.0f;
     constexpr float kMenuScreenMarginDip = 8.0f;
 
@@ -96,7 +95,7 @@ inline MediaContextMenuLayout ComputeMediaContextMenuLayout(float anchorX, float
 
     const float scale = std::max(1.0f, dpiScale);
     MediaContextMenuLayout layout;
-    float contentHeight = kMenuPanelPaddingDip * 2.0f * scale;
+    float contentHeight = kMenuPaddingDip * 2.0f * scale;
     for (int index = 0; index < kMediaContextMenuItemCount; ++index) {
         if (!show[index]) {
             continue;
@@ -104,7 +103,7 @@ inline MediaContextMenuLayout ComputeMediaContextMenuLayout(float anchorX, float
         layout.visibleIndices[layout.visibleCount++] = index;
         contentHeight +=
             (kMediaContextMenuItems[index].separator ? kMenuSeparatorHeightDip
-                                                     : kMenuItemHeightDip) *
+                                                     : kMenuRowHeightDip) *
             scale;
     }
     if (layout.visibleCount == 0) {
@@ -125,16 +124,16 @@ inline MediaContextMenuLayout ComputeMediaContextMenuLayout(float anchorX, float
     top = std::clamp(top, margin, std::max(margin, clientHeight - contentHeight - margin));
     layout.panel = D2D1::RectF(left, top, left + width, top + contentHeight);
 
-    float cursor = top + kMenuPanelPaddingDip * scale;
+    float cursor = top + kMenuPaddingDip * scale;
     for (int slot = 0; slot < layout.visibleCount; ++slot) {
         const int index = layout.visibleIndices[slot];
         const float rowHeight =
             (kMediaContextMenuItems[index].separator ? kMenuSeparatorHeightDip
-                                                     : kMenuItemHeightDip) *
+                                                     : kMenuRowHeightDip) *
             scale;
         layout.items[index] =
-            D2D1::RectF(left + kMenuPanelPaddingDip * scale, cursor,
-                        left + width - kMenuPanelPaddingDip * scale, cursor + rowHeight);
+            D2D1::RectF(left + kMenuPaddingDip * scale, cursor,
+                        left + width - kMenuPaddingDip * scale, cursor + rowHeight);
         cursor += rowHeight;
     }
     layout.visible = true;

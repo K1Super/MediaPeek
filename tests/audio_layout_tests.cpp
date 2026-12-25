@@ -12,9 +12,13 @@ namespace {
 using mediapeek::AudioHit;
 using mediapeek::AudioLayout;
 using mediapeek::AudioQueuePanelLayout;
+using mediapeek::AudioQueueRowColumns;
 using mediapeek::ClampAudioQueueScroll;
 using mediapeek::ComputeAudioLayout;
 using mediapeek::ComputeAudioQueuePanelLayout;
+using mediapeek::ComputeAudioQueuePanelOffsetX;
+using mediapeek::ComputeAudioQueueRowColumns;
+using mediapeek::kAudioQueueWheelStepDip;
 using mediapeek::ComputeAudioSeekRatio;
 using mediapeek::ComputeAudioVolumeRatio;
 using mediapeek::HitTestAudioLayout;
@@ -156,37 +160,15 @@ int RunAudioLayoutTests() {
     Check(missingLines.progressTrack.top > missingLines.title.top,
           "audio layout progress after title");
 
-    const AudioLayout noCover =
-        ComputeAudioLayout(1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, true, false, true, true,
-                           true, false);
-    Check(noCover.coverSize == 0.0f &&
-              noCover.cover.right == noCover.cover.left,
-          "audio layout no cover");
-    Check(noCover.title.left > noCover.content.left &&
-              noCover.title.right < noCover.content.right,
-          "audio layout no cover centers text");
-    Check(noCover.play.right <= noCover.content.right,
-          "audio layout no cover controls fit");
-
-    // 标题栏「正在播放」芯片几何与命中：右缘 = 最小化左 − 12。
-    const D2D1_RECT_F chip = mediapeek::ComputeNowPlayingChipRect(1100.0f, 1.0f, false);
-    Check(Near(chip.right, 950.0f, 0.01f), "now playing chip right edge");
-    Check(Near(chip.right - chip.left, 220.0f, 0.01f), "now playing chip width");
-    Check(Near(chip.bottom - chip.top, 26.0f, 0.01f), "now playing chip height");
-    const mediapeek::ChromeLayout chromeLayout =
-        mediapeek::ComputeChromeLayout(1100.0f, 760.0f, 1.0f, 220.0f);
-    Check(mediapeek::HitTestChromeButton(chromeLayout, CenterX(chip), CenterY(chip),
-                                         &chip) == mediapeek::ChromeButton::NowPlaying,
-          "now playing chip hit");
-    Check(mediapeek::HitTestChromeButton(chromeLayout, CenterX(chip), CenterY(chip)) ==
-              mediapeek::ChromeButton::None,
-          "now playing chip hidden without rect");
-    const D2D1_RECT_F compactChip =
-        mediapeek::ComputeNowPlayingChipRect(1100.0f, 1.0f, true);
-    Check(Near(compactChip.right - compactChip.left, 32.0f, 0.01f),
-          "now playing compact chip width");
-    Check(chromeLayout.title.right <= chip.left - 11.0f,
-          "window title shrinks before chip");
+    const AudioLayout defaultCover =
+        ComputeAudioLayout(1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, true, false, true, true, true);
+    Check(Near(defaultCover.coverSize, 460.0f, 0.01f) &&
+              defaultCover.cover.right > defaultCover.cover.left,
+          "audio layout always reserves cover area for default cover");
+    Check(Near(defaultCover.title.left, defaultCover.cover.right + 44.0f, 0.01f),
+          "audio layout text column follows default cover");
+    Check(defaultCover.play.right <= defaultCover.content.right,
+          "audio layout controls fit with default cover");
 
     // 错误动作只在错误态生成命中区；正常播放时同一位置落到内容区。
     {
@@ -210,7 +192,7 @@ int RunAudioLayoutTests() {
 
         const AudioLayout normalLayout =
             ComputeAudioLayout(1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, true, false, true, true,
-                               true, true, false);
+                               true, false);
         Check(normalLayout.retry.right == normalLayout.retry.left &&
                   normalLayout.nextTrack.right == normalLayout.nextTrack.left,
               "audio normal layout hides error action rects");
@@ -220,7 +202,7 @@ int RunAudioLayoutTests() {
 
         const AudioLayout errorNoNext =
             ComputeAudioLayout(1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, true, false, true, true,
-                               true, true, true, false);
+                               true, true, false);
         Check(errorNoNext.retry.right > errorNoNext.retry.left &&
                   errorNoNext.nextTrack.right == errorNoNext.nextTrack.left,
               "audio error no next hides next rect");
@@ -231,7 +213,7 @@ int RunAudioLayoutTests() {
 
         const AudioLayout narrowError =
             ComputeAudioLayout(640.0f, 480.0f, 42.0f, 1.0f, 24.0f, true, false, true, true,
-                               true, true, true, true);
+                               true, true, true);
         Check(narrowError.narrow &&
                   narrowError.retry.right > narrowError.retry.left &&
                   narrowError.nextTrack.right > narrowError.nextTrack.left &&
@@ -244,7 +226,7 @@ int RunAudioLayoutTests() {
     {
         const AudioLayout popupHit =
             ComputeAudioLayout(1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, true, true, true, true,
-                               true, true, false);
+                               true, false);
         Check(HitTestAudioLayout(popupHit, popupHit.volumePopup.left + 2.0f,
                                  CenterY(popupHit.volumePopup), true) ==
                   AudioHit::VolumeSlider,
@@ -283,7 +265,7 @@ int RunAudioLayoutTests() {
     {
         const AudioLayout queueLayout =
             ComputeAudioLayout(1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, true, false, true, true,
-                               true, true, false);
+                               true, false);
         Check(HitTestAudioLayout(queueLayout, CenterX(queueLayout.queue),
                                  CenterY(queueLayout.queue), false) == AudioHit::Queue,
               "audio queue button hit");
@@ -293,6 +275,49 @@ int RunAudioLayoutTests() {
         const AudioQueuePanelLayout panel =
             ComputeAudioQueuePanelLayout(1100.0f, 760.0f, 1.0f);
         Check(panel.visible && panel.visibleRows == 15, "queue panel visible rows");
+        Check(Near(panel.panel.left, 16.0f, 0.01f) && Near(panel.panel.right, 396.0f, 0.01f),
+              "queue panel anchored to left edge");
+        Check(Near(panel.panel.top, 54.0f, 0.01f) && Near(panel.panel.bottom, 744.0f, 0.01f),
+              "queue panel vertical geometry");
+        Check(Near(panel.rowHeight, 44.0f, 0.01f), "queue panel row height");
+        Check(Near(kAudioQueueWheelStepDip, panel.rowHeight, 0.01f),
+              "queue wheel step matches row height");
+        const AudioQueuePanelLayout panelScaled =
+            ComputeAudioQueuePanelLayout(1100.0f, 760.0f, 2.0f);
+        Check(panelScaled.visible && Near(panelScaled.panel.left, 32.0f, 0.01f) &&
+                  Near(panelScaled.panel.right, 792.0f, 0.01f) &&
+                  Near(panelScaled.rowHeight, 88.0f, 0.01f),
+              "queue panel scales with dpi");
+        const AudioQueuePanelLayout panelNarrow =
+            ComputeAudioQueuePanelLayout(320.0f, 760.0f, 1.0f);
+        Check(panelNarrow.visible && Near(panelNarrow.panel.left, 16.0f, 0.01f) &&
+                  Near(panelNarrow.panel.right, 304.0f, 0.01f),
+              "queue panel shrinks within narrow window");
+        Check(Near(ComputeAudioQueuePanelOffsetX(0.0f, 1.0f), -24.0f, 0.01f) &&
+                  Near(ComputeAudioQueuePanelOffsetX(1.0f, 1.0f), 0.0f, 0.01f) &&
+                  ComputeAudioQueuePanelOffsetX(0.5f, 2.0f) < 0.0f &&
+                  ComputeAudioQueuePanelOffsetX(0.5f, 2.0f) > -48.0f,
+              "queue panel slides in from left");
+        const AudioQueueRowColumns columns = ComputeAudioQueueRowColumns(
+            panel.list.right - panel.list.left, panel.rowHeight, 1.0f);
+        Check(Near(columns.indexOffset, 14.0f, 0.01f) &&
+                  Near(columns.indexWidth, 22.0f, 0.01f) &&
+                  Near(columns.durationOffset, 312.0f, 0.01f) &&
+                  Near(columns.durationWidth, 48.0f, 0.01f) &&
+                  Near(columns.artistWidth, 93.8f, 0.01f) &&
+                  Near(columns.titleOffset, 44.0f, 0.01f) &&
+                  Near(columns.titleWidth, 162.2f, 0.01f) &&
+                  Near(columns.textHeight, 29.0f, 0.01f),
+              "queue row columns stable geometry");
+        const AudioQueueRowColumns scaledColumns = ComputeAudioQueueRowColumns(
+            panelScaled.list.right - panelScaled.list.left, panelScaled.rowHeight, 2.0f);
+        Check(Near(scaledColumns.indexWidth, 44.0f, 0.01f) &&
+                  Near(scaledColumns.durationOffset, 624.0f, 0.01f) &&
+                  Near(scaledColumns.artistWidth, 187.6f, 0.01f) &&
+                  Near(scaledColumns.titleOffset, 88.0f, 0.01f) &&
+                  Near(scaledColumns.titleWidth, 324.4f, 0.01f) &&
+                  Near(scaledColumns.textHeight, 58.0f, 0.01f),
+              "queue row columns scale with dpi");
         const float firstY = panel.list.top + 10.0f;
         Check(HitTestAudioQueueRow(panel, panel.panel.left + 20.0f, firstY, 0.0f, 5) == 0,
               "queue panel first row hit");
@@ -316,8 +341,8 @@ int RunAudioLayoutTests() {
     // 默认播放器提示行在空态与有曲目布局下都可命中。
     {
         const AudioLayout promptTrack = ComputeAudioLayout(
-            1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, true, false, true, true, true, true, false,
-            true, true);
+            1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, true, false, true, true, true, false, true,
+            true);
         Check(promptTrack.defaultPlayerLine.right > promptTrack.defaultPlayerLine.left,
               "default player prompt visible with track");
         Check(HitTestAudioLayout(promptTrack, CenterX(promptTrack.defaultPlayerLine),
@@ -327,7 +352,7 @@ int RunAudioLayoutTests() {
 
         const AudioLayout promptEmpty = ComputeAudioLayout(
             1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, false, false, false, false, false, false,
-            false, true, true);
+            true, true);
         Check(promptEmpty.defaultPlayerLine.right > promptEmpty.defaultPlayerLine.left,
               "default player prompt visible empty");
         Check(HitTestAudioLayout(promptEmpty, CenterX(promptEmpty.defaultPlayerLine),
@@ -337,7 +362,7 @@ int RunAudioLayoutTests() {
 
         const AudioLayout emptyError =
             ComputeAudioLayout(1100.0f, 760.0f, 42.0f, 1.0f, 24.0f, false, false, false,
-                               false, false, false, false, true, true, true);
+                               false, false, false, true, true, true);
         Check(emptyError.emptyError.bottom > emptyError.emptyError.top &&
                   emptyError.emptyError.bottom < emptyError.emptyAction.top &&
                   emptyError.defaultPlayerLine.top > emptyError.emptyAction.bottom,

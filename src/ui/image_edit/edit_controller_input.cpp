@@ -26,13 +26,19 @@ bool EditController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return true;
     }
     if (message == WM_MOUSELEAVE) {
-        // 指针离开窗口后立即撤销悬停与提示计时，避免延迟后弹出幽灵提示。
+        // 指针离开窗口后立即撤销悬停、按下与提示计时，避免延迟后弹出幽灵提示或残留按压态。
         hoverAction_ = EditAction::None;
+        pressedAction_ = EditAction::None;
         hoverSaveCancel_ = false;
         hoverCropTransform_ = -1;
         hoverCropRatio_ = -1;
         hoverCropButton_ = 0;
-        hoverHint_.SetTarget(-1);
+        hoverCropHit_ = CropHit::None;
+        hoverHint_.Reset();
+        // 拖拽中保留鼠标捕获，避免指针越过窗口边缘时中断裁剪/角度拖拽；仅非拖拽态释放残留捕获。
+        if (GetCapture() == hwnd_ && !angleDragging_ && !cropDragging_) {
+            ReleaseCapture();
+        }
         RequestRender();
         return false;
     }
@@ -65,6 +71,9 @@ bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lP
         case WM_LBUTTONDOWN: {
             const float x = static_cast<float>(GET_X_LPARAM(lParam));
             const float y = static_cast<float>(GET_Y_LPARAM(lParam));
+            if (y < topBarHeight_) {
+                return false;
+            }
             if (popup_ != EditPopup::None) {
                 const EditOverlayHit hit =
                     HitTestEditOverlay(layout, popup_, saving_, x, y);
@@ -88,10 +97,16 @@ bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lP
             }
             const EditOverlayHit hit = HitTestEditOverlay(layout, popup_, saving_, x, y);
             if (hit.insideToolbar) {
-                if (hit.action != EditAction::None &&
-                    ToolbarActionEnabled(hit.action)) {
+                const bool cancelSaveEnabled =
+                    hit.action == EditAction::CancelSave && saving_ && !saveCancel_.load();
+                const bool actionEnabled =
+                    hit.action == EditAction::CancelSave
+                        ? cancelSaveEnabled
+                        : (hit.action != EditAction::None && ToolbarActionEnabled(hit.action));
+                if (actionEnabled) {
+                    // 离散按钮按下仅进入 Pressed 并捕获，抬起仍命中同一目标再执行。
                     pressedAction_ = hit.action;
-                    ApplyAction(hit.action);
+                    SetCapture(hwnd_);
                     RequestRender();
                 }
                 return true;
@@ -106,7 +121,31 @@ bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lP
                 ReleaseCapture();
                 return true;
             }
-            pressedAction_ = EditAction::None;
+            if (pressedAction_ != EditAction::None) {
+                // 先保存并清空按压动作，再释放捕获：ReleaseCapture 会同步触发
+                // WM_CAPTURECHANGED 清空 pressedAction_，顺序颠倒会导致点击全部失效。
+                const EditAction pressed = pressedAction_;
+                pressedAction_ = EditAction::None;
+                if (GetCapture() == hwnd_) {
+                    ReleaseCapture();
+                }
+                const EditOverlayHit hit = HitTestEditOverlay(layout, popup_, saving_, x, y);
+                if (hit.insideToolbar && hit.action == pressed) {
+                    const bool cancelSaveEnabled =
+                        pressed == EditAction::CancelSave && saving_ && !saveCancel_.load();
+                    const bool enabled =
+                        pressed == EditAction::CancelSave ? cancelSaveEnabled
+                                                          : ToolbarActionEnabled(pressed);
+                    if (enabled) {
+                        ApplyAction(pressed);
+                    }
+                }
+                RequestRender();
+                return true;
+            }
+            if (GetCapture() == hwnd_) {
+                ReleaseCapture();
+            }
             const EditOverlayHit hit = HitTestEditOverlay(layout, popup_, saving_, x, y);
             return hit.insideToolbar || hit.insidePopup;
         }
@@ -133,13 +172,25 @@ bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lP
                 const EditOverlayHit hit =
                     HitTestEditOverlay(layout, popup_, saving_, static_cast<float>(point.x),
                                        static_cast<float>(point.y));
-                // 不可用按钮保持箭头光标，只有可执行项才提示可点击。
-                const bool hand =
-                    hit.insidePopup ||
-                    (hit.insideToolbar && hit.action != EditAction::None &&
-                     ToolbarActionEnabled(hit.action));
+                // 可执行项手型；禁用项 IDC_NO；空白区域箭头。
+                const bool cancelSaveHit = hit.action == EditAction::CancelSave;
+                const bool cancelSaveEnabled = cancelSaveHit && saving_ && !saveCancel_.load();
+                const bool actionEnabled =
+                    cancelSaveHit ? cancelSaveEnabled
+                                  : (hit.action != EditAction::None &&
+                                     ToolbarActionEnabled(hit.action));
+                const bool onAngleTrack =
+                    popup_ == EditPopup::Angle &&
+                    PointInRect(layout.angleTrack, static_cast<float>(point.x),
+                                static_cast<float>(point.y));
+                const bool hand = actionEnabled || onAngleTrack;
                 if (hand) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return true;
+                }
+                if ((hit.insideToolbar || hit.insidePopup) &&
+                    hit.action != EditAction::None) {
+                    SetCursor(LoadCursorW(nullptr, IDC_NO));
                     return true;
                 }
                 if (hit.insideToolbar || hit.insidePopup) {
@@ -151,8 +202,16 @@ bool EditController::HandleToolbarMessage(UINT message, WPARAM wParam, LPARAM lP
         }
         case WM_CAPTURECHANGED:
             angleDragging_ = false;
+            pressedAction_ = EditAction::None;
+            hoverHint_.Reset();
             return false;
         case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE && saving_) {
+                if (!saveCancel_.load()) {
+                    ApplyAction(EditAction::CancelSave);
+                }
+                return true;
+            }
             if (wParam == VK_ESCAPE && popup_ != EditPopup::None) {
                 popup_ = EditPopup::None;
                 closeAfterSave_ = false;
@@ -178,7 +237,14 @@ bool EditController::HandleCropMessage(UINT message, WPARAM wParam, LPARAM lPara
                 return true;
             }
             if (y < topBar) {
-                return false;
+                // 指针进入标题栏：清理裁剪悬停与提示并消费，禁止穿透到照片平移缩放。
+                hoverCropTransform_ = -1;
+                hoverCropRatio_ = -1;
+                hoverCropButton_ = 0;
+                hoverCropHit_ = CropHit::None;
+                hoverHint_.Reset();
+                RequestRender();
+                return true;
             }
             if (cropDragging_) {
                 const D2D1_POINT_2F point = viewState_.ScreenToContent(x, y);
@@ -246,7 +312,7 @@ bool EditController::HandleCropMessage(UINT message, WPARAM wParam, LPARAM lPara
             const float x = static_cast<float>(GET_X_LPARAM(lParam));
             const float y = static_cast<float>(GET_Y_LPARAM(lParam));
             if (y < topBar) {
-                return false;
+                return true;
             }
             // 底栏控件先于弹层判定：弹层打开时点击底栏应一次生效，而不是先被用来关闭弹层。
             for (int index = 0; index < 5; ++index) {
@@ -326,21 +392,17 @@ bool EditController::HandleCropMessage(UINT message, WPARAM wParam, LPARAM lPara
                 ReleaseCapture();
                 return true;
             }
-            const float y = static_cast<float>(GET_Y_LPARAM(lParam));
-            if (y < topBar) {
-                return false;
-            }
             if (cropDragging_) {
                 cropDragging_ = false;
-                ReleaseCapture();
+                if (GetCapture() == hwnd_) {
+                    ReleaseCapture();
+                }
                 RequestRender();
             }
             return true;
         }
-        case WM_LBUTTONDBLCLK: {
-            const float y = static_cast<float>(GET_Y_LPARAM(lParam));
-            return y >= topBar;
-        }
+        case WM_LBUTTONDBLCLK:
+            return true;
         case WM_MOUSEWHEEL:
             return true;
         case WM_CAPTURECHANGED:

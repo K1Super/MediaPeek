@@ -114,12 +114,7 @@ bool EditController::Initialize(HINSTANCE instance, ID2D1DeviceContext* context,
     }
     CreateVisuals();
     CreateTextFormats();
-    return textBrush_ && secondaryBrush_ && hairlineBrush_ && hoverBrush_ && pressedBrush_ &&
-           buttonHoverBrush_ && surfaceBrush_ && glassPanelBrush_ && glassBrush_ &&
-           glassHoverBrush_ && glassStrongBrush_ && glassBorderBrush_ &&
-           glassBorderStrongBrush_ && inverseBrush_ && dimBrush_ && gridBrush_ &&
-           errorBrush_ && disabledBrush_ && labelFormat_ && valueFormat_ && buttonFormat_ &&
-           smallFormat_;
+    return HasVisuals();
 }
 
 void EditController::Shutdown() {
@@ -146,24 +141,20 @@ void EditController::CreateVisuals() {
                                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>& brush) {
         context_->CreateSolidColorBrush(D2D1::ColorF(color, alpha), &brush);
     };
-    create(0x1A1A1A, 1.0f, textBrush_);
-    create(0x6E6E6E, 1.0f, secondaryBrush_);
-    create(0xE5E5E5, 1.0f, hairlineBrush_);
-    create(0xF4F4F4, 1.0f, hoverBrush_);
-    create(0xEAEAEA, 1.0f, pressedBrush_);
-    create(0xE0E0E0, 1.0f, buttonHoverBrush_);
-    create(0xFFFFFF, 1.0f, surfaceBrush_);
-    create(0xFFFFFF, kGlassPanelAlpha, glassPanelBrush_);
-    create(0xFFFFFF, kGlassSurfaceAlpha, glassBrush_);
-    create(0xFFFFFF, kGlassHoverAlpha, glassHoverBrush_);
-    create(0xFFFFFF, kGlassStrongAlpha, glassStrongBrush_);
-    create(0x000000, kGlassBorderAlpha, glassBorderBrush_);
-    create(0x000000, kGlassBorderStrongAlpha, glassBorderStrongBrush_);
-    create(0xFFFFFF, 1.0f, inverseBrush_);
+    // 右侧 dock、裁剪底栏、保存条与弹层统一采用视频同款暗场玻璃，内部墨色切换为浅色。
+    create(kDarkTextColor, kDarkTextAlpha, textBrush_);
+    create(kDarkTextColor, kDarkSecondaryTextAlpha, secondaryBrush_);
+    create(kDarkTextColor, kDarkHairlineAlpha, hairlineBrush_);
+    create(kDarkTextColor, kDarkHoverFillAlpha, hoverBrush_);
+    create(kDarkTextColor, kDarkPressedFillAlpha, pressedBrush_);
+    create(kButtonPrimaryColor, 1.0f, buttonPrimaryBrush_);
+    create(kButtonPrimaryHoverColor, 1.0f, buttonHoverBrush_);
+    create(kTextColor, 1.0f, darkTextBrush_);
+    create(kCanvasColor, 1.0f, inverseBrush_);
     create(0x000000, 0.32f, dimBrush_);
-    create(0xFFFFFF, 0.55f, gridBrush_);
-    create(0xB3261E, 1.0f, errorBrush_);
-    create(0xBFBFBF, 1.0f, disabledBrush_);
+    create(kCanvasColor, 0.55f, gridBrush_);
+    create(kDarkDangerColor, 1.0f, errorBrush_);
+    create(kDarkTextColor, kDarkMutedTextAlpha, disabledBrush_);
 }
 
 void EditController::ShutdownVisuals() {
@@ -176,14 +167,9 @@ void EditController::ShutdownVisuals() {
     hairlineBrush_.Reset();
     hoverBrush_.Reset();
     pressedBrush_.Reset();
+    buttonPrimaryBrush_.Reset();
     buttonHoverBrush_.Reset();
-    surfaceBrush_.Reset();
-    glassPanelBrush_.Reset();
-    glassBrush_.Reset();
-    glassHoverBrush_.Reset();
-    glassStrongBrush_.Reset();
-    glassBorderBrush_.Reset();
-    glassBorderStrongBrush_.Reset();
+    darkTextBrush_.Reset();
     inverseBrush_.Reset();
     dimBrush_.Reset();
     gridBrush_.Reset();
@@ -243,11 +229,18 @@ bool EditController::Reinitialize(ID2D1DeviceContext* context) {
     }
     CreateVisuals();
     CreateTextFormats();
-    if (!textBrush_ || !surfaceBrush_ || !disabledBrush_ || !labelFormat_ || !buttonFormat_) {
+    if (!HasVisuals()) {
         return false;
     }
     RequestRender();
     return true;
+}
+
+bool EditController::HasVisuals() const {
+    return context_ && textBrush_ && secondaryBrush_ && hairlineBrush_ && hoverBrush_ &&
+           pressedBrush_ && buttonPrimaryBrush_ && buttonHoverBrush_ && darkTextBrush_ &&
+           inverseBrush_ && dimBrush_ && gridBrush_ && errorBrush_ && disabledBrush_ &&
+           labelFormat_ && valueFormat_ && buttonFormat_ && smallFormat_;
 }
 
 void EditController::RequestRender() {
@@ -260,6 +253,31 @@ const ImageBitmap* EditController::CurrentImage() const { return session_.image(
 
 float EditController::CropReservedPixels() const {
     return cropping_ ? 60.0f * std::max(1.0f, dpiScale_) : 0.0f;
+}
+
+bool EditController::EditCanvasActive() const {
+    // 退出过渡期间画面仍从裁剪画布收敛，背景保持编辑画布直到过渡收束。
+    return cropping_ || saving_ || (transitionActive_ && transitionExiting_);
+}
+
+float EditController::BackgroundDotOpacity() const {
+    if (!transitionActive_) {
+        return 1.0f;
+    }
+    if (transitionExiting_) {
+        return 1.0f - SmoothStep(transitionRaw_ / 0.5f);
+    }
+    return SmoothStep((transitionRaw_ - 0.5f) / 0.5f);
+}
+
+float EditController::BackgroundDecorationOpacity() const {
+    if (!transitionActive_) {
+        return cropping_ ? 0.0f : 1.0f;
+    }
+    if (transitionExiting_) {
+        return EaseOutCubic(transitionRaw_ / 0.45f);
+    }
+    return 1.0f - EaseOutCubic(transitionRaw_ / 0.45f);
 }
 
 void EditController::RefreshSource() {
@@ -415,9 +433,6 @@ bool EditController::CanLeave(std::function<void()> proceed) {
         }
         return false;
     }
-    if (cropping_) {
-        ExitCrop(false);
-    }
     if (popup_ != EditPopup::None) {
         popup_ = EditPopup::None;
         closeAfterSave_ = false;
@@ -425,8 +440,12 @@ bool EditController::CanLeave(std::function<void()> proceed) {
         RequestRender();
     }
     if (!dirty_) {
+        if (cropping_) {
+            ExitCrop(false);
+        }
         return true;
     }
+    // 已修改：先询问保存/放弃/返回；选择「返回」必须完整保留当前裁剪会话与工具。
     if (!showDialog_ || !showDialog_(UnsavedDialogRequest(), [this, proceed](int index) {
             OnLeaveDialogResult(index, proceed);
         })) {
@@ -439,6 +458,9 @@ bool EditController::CanLeave(std::function<void()> proceed) {
 
 void EditController::OnLeaveDialogResult(int index, std::function<void()> proceed) {
     if (index == kUnsavedSave) {
+        if (cropping_) {
+            ExitCrop(true);
+        }
         pendingLeaveAction_ = std::move(proceed);
         RequestSave();
         // 未真正进入保存流程（缺来源、重载中或内存不足）时不能留下悬挂的切换动作。
@@ -446,6 +468,9 @@ void EditController::OnLeaveDialogResult(int index, std::function<void()> procee
             pendingLeaveAction_ = nullptr;
         }
     } else if (index == kUnsavedDiscard) {
+        if (cropping_) {
+            ExitCrop(false);
+        }
         pendingLeaveAction_ = nullptr;
         ResetState();
         SyncViewToState();
@@ -477,9 +502,6 @@ bool EditController::RequestClose() {
         }
         return false;
     }
-    if (cropping_) {
-        ExitCrop(false);
-    }
     if (popup_ != EditPopup::None) {
         popup_ = EditPopup::None;
         closeAfterSave_ = false;
@@ -487,16 +509,25 @@ bool EditController::RequestClose() {
         RequestRender();
     }
     if (!dirty_) {
+        if (cropping_) {
+            ExitCrop(false);
+        }
         return true;
     }
     if (!showDialog_ || !showDialog_(UnsavedDialogRequest(), [this](int index) {
             if (index == kUnsavedSave) {
+                if (cropping_) {
+                    ExitCrop(true);
+                }
                 closeAfterSave_ = true;
                 RequestSave();
                 if (!saving_ && popup_ == EditPopup::None) {
                     closeAfterSave_ = false;
                 }
             } else if (index == kUnsavedDiscard) {
+                if (cropping_) {
+                    ExitCrop(false);
+                }
                 ResetState();
                 SyncViewToState();
                 PostMessageW(hwnd_, WM_CLOSE, 0, 0);
@@ -547,8 +578,10 @@ void EditController::UpdateHover(float x, float y) {
             nextAction = EditAction::None;
         }
         if (saving_) {
-            if (hoverSaveCancel_ != (hit.action == EditAction::CancelSave)) {
-                hoverSaveCancel_ = hit.action == EditAction::CancelSave;
+            const bool cancelHover =
+                hit.action == EditAction::CancelSave && !saveCancel_.load();
+            if (hoverSaveCancel_ != cancelHover) {
+                hoverSaveCancel_ = cancelHover;
                 changed = true;
             }
         }

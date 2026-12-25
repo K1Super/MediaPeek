@@ -64,12 +64,20 @@ void MainWindow::Render() {
         return;
     }
 
+    // 背景：纯色基底（亮场纯白 / 视频深空）+ 编辑态点阵，在媒体与界面之前绘制；
+    // 点阵与照片装饰的透明度跟随进出编辑的过渡进度，避免背景瞬间切换。
+    const float dotOpacity = editController_ ? editController_->BackgroundDotOpacity() : 1.0f;
+    const float decorationOpacity =
+        editController_ ? editController_->BackgroundDecorationOpacity() : 1.0f;
+    uiBackground_.Draw(renderer_.d2d_context(), CurrentBackgroundMode(),
+                       static_cast<float>(width), static_cast<float>(height), dpiScale_,
+                       dotOpacity, decorationOpacity);
+
     const bool preview = !audioMode && editController_ && editController_->HasPreview();
     if (audioMode) {
         if (audioController_) {
             audioController_->BeginFrame(static_cast<float>(width), static_cast<float>(height),
-                                         TopBarHeight(), dpiScale_, ContentMargin(),
-                                         audioCoverBitmap_ != nullptr);
+                                         TopBarHeight(), dpiScale_, ContentMargin());
         }
         AudioRenderState audioState;
         audioState.width = static_cast<float>(width);
@@ -129,35 +137,46 @@ void MainWindow::Render() {
             audioState.queuePressedRow = audioController_->queue_pressed_row();
         }
         audioState.queue = audioSession_ ? &audioSession_->queue() : nullptr;
-        audioState.hasCover = audioCoverBitmap_ != nullptr;
         audioState.cover =
             audioCoverBitmap_ ? audioCoverBitmap_->bitmap.Get() : nullptr;
         if (audioRenderer_) {
             audioRenderer_->Draw(audioState);
         }
     } else if (videoActive) {
+        // 进出编辑的过渡帧由控制器统一给出：视频画面与裁剪遮罩、底栏共用同一几何与时间轴。
+        VideoCanvasFrame transitionFrame{};
+        const VideoCanvasFrame* transitionPtr = nullptr;
+        if (videoEditController_ &&
+            videoEditController_->TransitionDrawFrame(transitionFrame)) {
+            transitionPtr = &transitionFrame;
+        }
         video->Draw(renderer_, TopBarHeight(), videoBottomInset,
                     videoEditController_ ? videoEditController_->PreviewCrop() : nullptr,
-                    videoEditController_ ? videoEditController_->CanvasProgress() : 1.0f);
+                    transitionPtr);
     } else if (!videoSession) {
         viewState_.SetViewport(
             std::max(1.0f, static_cast<float>(width)),
             std::max(1.0f, static_cast<float>(height) - ViewportBottomInset()),
             ViewportTop(), ContentMargin());
         if (const ImageBitmap* image = mediaSession_ ? mediaSession_->image() : nullptr) {
-            D2D1_MATRIX_3X2_F transform = viewState_.Transform();
+            const D2D1_MATRIX_3X2_F viewTransform = viewState_.Transform();
+            D2D1_MATRIX_3X2_F transform = viewTransform;
             bool clipPreview = false;
             uint32_t outputWidth = 0;
             uint32_t outputHeight = 0;
+            D2D1_RECT_F animatedClip{};
+            bool hasAnimatedClip = false;
             if (preview) {
-                // 进入裁剪的过渡期间使用照片控制器提供的插值总变换，避免画面瞬移。
-                // 过渡帧只展示整幅画面，不做预览裁剪，保证变换连续且不被裁切。
+                // 进出裁剪的过渡期间使用照片控制器提供的插值总变换与可见区域，
+                // 画面与裁剪遮罩共用同一几何，过渡收束后与常规预览完全衔接。
                 D2D1_MATRIX_3X2_F animated = transform;
                 const bool transitioning =
                     editController_ &&
-                    editController_->AnimatedPreviewTransform(transform, animated);
+                    editController_->AnimatedPreviewTransform(viewTransform, animated);
                 if (transitioning) {
                     transform = animated;
+                    hasAnimatedClip =
+                        editController_->AnimatedClipRect(viewTransform, animatedClip);
                 } else {
                     transform = editController_->PreviewMatrix() * transform;
                     clipPreview =
@@ -166,7 +185,12 @@ void MainWindow::Render() {
             }
             ID2D1DeviceContext* context = renderer_.d2d_context();
             bool clipped = false;
-            if (clipPreview && context != nullptr) {
+            D2D1_RECT_F clipRect{};
+            bool hasClip = false;
+            if (hasAnimatedClip) {
+                clipRect = animatedClip;
+                hasClip = clipRect.right > clipRect.left && clipRect.bottom > clipRect.top;
+            } else if (clipPreview) {
                 const auto mapPoint = [&](float x, float y, float& mappedX, float& mappedY) {
                     mappedX = x * transform._11 + y * transform._21 + transform.dx;
                     mappedY = x * transform._12 + y * transform._22 + transform.dy;
@@ -188,12 +212,12 @@ void MainWindow::Render() {
                     maxX = std::max(maxX, cornersX[index]);
                     maxY = std::max(maxY, cornersY[index]);
                 }
-                if (maxX > minX && maxY > minY) {
-                    context->PushAxisAlignedClip(
-                        D2D1::RectF(minX, minY, maxX, maxY),
-                        D2D1_ANTIALIAS_MODE_ALIASED);
-                    clipped = true;
-                }
+                clipRect = D2D1::RectF(minX, minY, maxX, maxY);
+                hasClip = maxX > minX && maxY > minY;
+            }
+            if (hasClip && context != nullptr) {
+                context->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
+                clipped = true;
             }
             renderer_.DrawImage(*image, transform,
                                 preview ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
@@ -228,12 +252,7 @@ void MainWindow::Render() {
     chrome.audioMode = audioMode;
     chrome.hasMedia = audioMode ? (audioSession_ && audioSession_->has_track())
                                 : (mediaSession_ && !mediaSession_->current_path().empty());
-    chrome.nowPlayingVisible = !audioMode && !fullscreen_ && audioSession_ &&
-                               audioSession_->has_track();
-    chrome.nowPlayingCompact =
-        chrome.nowPlayingVisible &&
-        static_cast<float>(width) < kNowPlayingChipCompactBreakpointDip * dpiScale_;
-    chrome.nowPlayingTitle = AudioTitleText();
+    chrome.homeEmpty = !audioMode && !videoSession && !videoActive && !chrome.hasMedia;
     const bool suppressBar =
         videoEditController_ && videoEditController_->SuppressStandardBar();
     chrome.videoActive =
@@ -255,14 +274,23 @@ void MainWindow::Render() {
             KillTimer(hwnd_, kVideoBarIdleTimerId);
             StartVideoBarAnimation(0.0f);
         }
+        videoBarSuppressed_ = true;
+    } else if (videoBarSuppressed_) {
+        // 退出编辑或导出回到浏览态：控制栏沿既有展开动画滑入回归，与退出过渡同步。
+        videoBarSuppressed_ = false;
+        ShowVideoBar();
     }
     chrome.title = audioMode
                        ? AudioTitleText()
                        : (chrome.hasMedia ? GetFileName(mediaSession_->current_path())
                                           : L"MediaPeek");
+    // 图片/视频编辑画布、保存/导出与进出过渡期间统一隐藏媒体索引，避免与编辑层重叠。
+    const bool videoEditBusy =
+        !audioMode && videoSession && videoEditController_ &&
+        (videoEditController_->IsEditing() || videoEditController_->IsExporting() ||
+         videoEditController_->EditCanvasActive());
     const bool editOverlayBusy =
-        !audioMode && editController_ &&
-        (editController_->cropping() || editController_->saving());
+        !audioMode && ((editController_ && editController_->EditCanvasActive()) || videoEditBusy);
     std::wstring counterText;
     bool silentCounterUpdate = false;
     if (!editOverlayBusy) {
@@ -327,8 +355,6 @@ void MainWindow::Render() {
     chrome.contextMenuPressed = contextMenuPressed_;
     chrome.propertyPanelOpen = propertyPanelOpen_;
     chrome.propertyPanelRows = propertyPanelRows_;
-    // 芯片命中与绘制同源：每帧把可见性同步给标题栏状态机。
-    chrome_.SetNowPlaying(chrome.nowPlayingVisible, chrome.nowPlayingCompact);
     if (videoActive) {
         const VideoPresenter::PlaybackState playback = video->GetPlaybackState();
         chrome.paused = playback.paused;
@@ -374,6 +400,7 @@ void MainWindow::Render() {
             presentationClock_->RequestPresent(1000);
         } else if (result == PresentResult::Occluded) {
             // 窗口被遮挡时停止时钟；激活/恢复可见后再重新武装。
+            presentationOccluded_ = true;
             presentationClock_->Stop();
         } else if (result == PresentResult::DeviceLost) {
             HandleDeviceLost();
@@ -401,6 +428,26 @@ void MainWindow::Render() {
     }
     // 动画未结束时链接下一帧，形成与呈现节拍同步的连续动画。
     RequestAnimationFrame();
+}
+
+BackgroundMode MainWindow::CurrentBackgroundMode() const {
+    if (AudioModeActive()) {
+        return BackgroundMode::Audio;
+    }
+    const bool videoSession = mediaSession_ && mediaSession_->CurrentIsVideo();
+    if (videoSession) {
+        if (videoEditController_ && videoEditController_->EditCanvasActive()) {
+            return BackgroundMode::VideoEdit;
+        }
+        return BackgroundMode::Video;
+    }
+    if (editController_ && editController_->EditCanvasActive()) {
+        return BackgroundMode::ImageEdit;
+    }
+    if (mediaSession_ && !mediaSession_->current_path().empty()) {
+        return BackgroundMode::Photo;
+    }
+    return BackgroundMode::Home;
 }
 
 std::wstring MainWindow::IndexText() const {
@@ -481,6 +528,7 @@ void MainWindow::HandleDeviceLost() {
         return;
     }
     uiRenderer_.SetDpiScale(dpiScale_);
+    uiBackground_.Initialize(renderer_.d2d_context());
     if (editController_ && !editController_->Reinitialize(renderer_.d2d_context())) {
         FailAndCloseRenderer(L"界面渲染器恢复失败，窗口即将关闭");
         return;

@@ -13,8 +13,7 @@ bool Contains(const D2D1_RECT_F& rect, float x, float y) {
 
 }  // namespace
 
-ChromeLayout ComputeChromeLayout(float width, float height, float dpiScale,
-                                 float nowPlayingWidth) {
+ChromeLayout ComputeChromeLayout(float width, float height, float dpiScale) {
     const float scale = std::max(1.0f, dpiScale);
     ChromeLayout layout;
     layout.titleBar = D2D1::RectF(0.0f, 0.0f, width, std::min(height, kTitleBarHeightDip * scale));
@@ -32,29 +31,14 @@ ChromeLayout ComputeChromeLayout(float width, float height, float dpiScale,
     layout.logo = D2D1::RectF(padding, (barHeight - logoSize) * 0.5f, padding + logoSize,
                              (barHeight + logoSize) * 0.5f);
 
-    float metaRight = layout.minimizeButton.left - 14.0f * scale;
-    if (nowPlayingWidth > 0.0f) {
-        metaRight -= nowPlayingWidth + kNowPlayingChipGapDip * scale;
-    }
-    layout.title = D2D1::RectF(layout.logo.right + 12.0f * scale, 0.0f,
-                               std::max(layout.logo.right + 12.0f * scale, metaRight),
+    const float metaRight = layout.minimizeButton.left - 14.0f * scale;
+    layout.title = D2D1::RectF(layout.logo.right + kTitleGapDip * scale, 0.0f,
+                               std::max(layout.logo.right + kTitleGapDip * scale, metaRight),
                                barHeight);
     return layout;
 }
 
-D2D1_RECT_F ComputeNowPlayingChipRect(float clientWidth, float dpiScale, bool compact) {
-    const float scale = std::max(1.0f, dpiScale);
-    const float chipWidth =
-        (compact ? kNowPlayingChipCompactWidthDip : kNowPlayingChipWidthDip) * scale;
-    const float chipHeight = kNowPlayingChipHeightDip * scale;
-    const float right =
-        clientWidth - kCaptionButtonWidthDip * 3.0f * scale - kNowPlayingChipGapDip * scale;
-    const float top = (kTitleBarHeightDip * scale - chipHeight) * 0.5f;
-    return D2D1::RectF(right - chipWidth, top, right, top + chipHeight);
-}
-
-ChromeButton HitTestChromeButton(const ChromeLayout& layout, float x, float y,
-                                 const D2D1_RECT_F* nowPlaying) {
+ChromeButton HitTestChromeButton(const ChromeLayout& layout, float x, float y) {
     if (Contains(layout.closeButton, x, y)) {
         return ChromeButton::Close;
     }
@@ -63,9 +47,6 @@ ChromeButton HitTestChromeButton(const ChromeLayout& layout, float x, float y,
     }
     if (Contains(layout.minimizeButton, x, y)) {
         return ChromeButton::Minimize;
-    }
-    if (nowPlaying != nullptr && Contains(*nowPlaying, x, y)) {
-        return ChromeButton::NowPlaying;
     }
     return ChromeButton::None;
 }

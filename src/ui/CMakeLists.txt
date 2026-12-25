@@ -22,6 +22,7 @@ mediapeek_layer_library(mediapeek_ui
         video_edit/video_edit_controller_probe.cpp
         audio/audio_controller.cpp
         audio/audio_controller_queue.cpp
+        audio/audio_queue_renderer.cpp
         audio/audio_renderer.cpp
         widgets/media_counter.cpp
         widgets/modal_dialog.cpp
@@ -36,6 +37,7 @@ mediapeek_layer_library(mediapeek_ui
         mediapeek_audio_engine
         mediapeek_video_engine
         mediapeek_design
+        mediapeek_components
         mediapeek_interaction
         mediapeek_render
     PRIVATE_DEPS

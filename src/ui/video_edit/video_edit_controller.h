@@ -50,10 +50,11 @@ public:
 
     bool HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
     void DrawOverlay(ID2D1DeviceContext* context, float width, float height, float topBar);
-    // 进入编辑会话的画布过渡：由主窗口渲染循环逐帧推进，与呈现节拍同步。
+    // 进出编辑会话的画布过渡：由主窗口渲染循环逐帧推进，与呈现节拍同步。
     void UpdateTransition();
-    bool TransitionActive() const { return transitionActive_; }
-    float CanvasProgress() const { return canvasProgress_; }
+    bool TransitionActive() const { return transitionPhase_ != TransitionPhase::None; }
+    // 本帧画布过渡帧；返回 true 时视频绘制必须按该帧执行，保证与裁剪遮罩同源。
+    bool TransitionDrawFrame(VideoCanvasFrame& frame) const;
 
     void OnMediaOpened();
     void OnMediaCleared();
@@ -64,6 +65,8 @@ public:
     bool SuppressStandardBar() const;
     bool IsEditing() const;
     bool IsExporting() const;
+    // 退出过渡期间仍占用编辑画布背景，直到画面收敛回浏览态。
+    bool EditCanvasActive() const;
 
     // 已应用裁剪的预览子矩形；未裁剪或正在裁剪编辑时返回 nullptr。
     const VideoCropRect* PreviewCrop() const;
@@ -78,6 +81,7 @@ private:
     enum class Mode { None, Editing, Exporting };
     enum class ExportPhase { None, Preparing, Running, Resuming };
     enum class Popup { None, Overwrite, DropItems };
+    enum class TransitionPhase { None, Entering, Exiting };
     enum class CropTarget {
         None,
         Move,
@@ -101,8 +105,7 @@ private:
         std::wstring error;
     };
 
-    // 进入编辑会话的过渡时长：画布收敛、遮罩与底栏浮现共用同一时间轴。
-    static constexpr ULONGLONG kEnterTransitionMs = 260;
+    // 进出编辑会话的过渡时长统一取自 interaction_policy.h（kEditTransitionMs）。
 
     struct ProbeRequest {
         std::wstring path;
@@ -159,8 +162,12 @@ private:
     void ApplyDockAction(VideoDockAction action);
     void EnterEdit();
     void ExitEdit(bool apply);
-    void BeginEnterTransition();
+    // 过渡以画布帧插值推进：起点取当前显示帧，终点取进入编辑或退出后的目标帧。
+    void BeginTransition(TransitionPhase phase, const VideoCanvasFrame& target);
     void EndTransition();
+    VideoCanvasFrame BrowseCanvasFrame() const;
+    VideoCanvasFrame EditCanvasFrame() const;
+    VideoCanvasFrame CurrentCanvasFrame() const;
     static float EaseOutCubic(float t);
     static float SmoothStep(float t);
     void ResetEdits();
@@ -191,8 +198,6 @@ private:
     VideoExportLayout ExportLayout() const;
     VideoConfirmLayout ConfirmLayout() const;
     D2D1_RECT_F VideoContentRect() const;
-    // 过渡期间随视频一起收敛的画面矩形；静态时等同 VideoContentRect。
-    D2D1_RECT_F AnimatedVideoContentRect() const;
 
     CropTarget HitTestCrop(float x, float y) const;
     void UpdateCropDrag(float x, float y);
@@ -201,13 +206,13 @@ private:
 
     void DrawDock(ID2D1DeviceContext* context, float opacity = 1.0f);
     void DrawCropMode(ID2D1DeviceContext* context);
-    void DrawTrimMode(ID2D1DeviceContext* context);
+    void DrawTrimMode(ID2D1DeviceContext* context, float opacity = 1.0f);
     void DrawExporting(ID2D1DeviceContext* context);
     void DrawConfirmPopup(ID2D1DeviceContext* context);
     void DrawCropFrame(ID2D1DeviceContext* context, const D2D1_RECT_F& video,
                        const D2D1_RECT_F& frame, float opacity);
     void DrawGlassChip(ID2D1DeviceContext* context, const D2D1_RECT_F& rect,
-                       bool highlighted, bool strong);
+                       bool highlighted, bool strong, float opacity = 1.0f);
     // 裁剪底栏整组绘制前统一设置透明度，保证玻璃与文字同步淡入淡出。
     void SetCropBarOpacity(float opacity);
 
@@ -245,11 +250,15 @@ private:
     int cropPreset_ = 0;
     CropTarget cropTarget_ = CropTarget::None;
     D2D1_POINT_2F cropDragLast_{};
+    // 拖拽起点快照：Esc 或捕获丢失时恢复按下前的裁剪框/时长区间。
+    VideoCropRect cropDragStartRect_{};
     bool cropDragging_ = false;
     bool hoverCropLength_ = false;
 
     double trimIn_ = 0.0;
     double trimOut_ = 0.0;
+    double trimDragStartIn_ = 0.0;
+    double trimDragStartOut_ = 0.0;
     bool trimPanel_ = false;
     TrimPart trimHover_ = TrimPart::None;
     TrimPart trimPressed_ = TrimPart::None;
@@ -273,11 +282,18 @@ private:
     VideoDockAction hoverAction_ = VideoDockAction::None;
     VideoDockAction pressedAction_ = VideoDockAction::None;
     HoverHintGate hoverHint_;
-    // 进入编辑会话的画布过渡状态：raw 为线性时间进度，canvasProgress_ 为缓动后的几何进度。
-    bool transitionActive_ = false;
+    // 进出编辑的画布过渡状态：raw 为线性时间进度，ease 为缓动后的几何进度。
+    TransitionPhase transitionPhase_ = TransitionPhase::None;
     ULONGLONG transitionStartMs_ = 0;
     float transitionRaw_ = 0.0f;
-    float canvasProgress_ = 0.0f;
+    float transitionEase_ = 0.0f;
+    VideoCanvasFrame transitionFrom_{};
+    VideoCanvasFrame transitionTo_{};
+    // 退出过渡开始时的窗口客户区尺寸；尺寸变化时立即收束过渡，避免帧几何与窗口错位。
+    float transitionClientWidth_ = 0.0f;
+    float transitionClientHeight_ = 0.0f;
+    // 退出时若停留在时长工具，底栏按截取条样式淡出而不是切回裁剪底栏。
+    bool exitTrimPanel_ = false;
     int hoverCropRatio_ = -1;
     int hoverCropButton_ = 0;
     int pressedCropButton_ = 0;
@@ -294,16 +310,13 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> secondaryBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hairlineBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hoverBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pressedBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dockHoverBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dockPressedBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> buttonHoverBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> surfaceBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primaryBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> trackBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassPanelBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassHoverBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassStrongBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassBorderBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> glassBorderStrongBrush_;
+    // 亮场浅灰按钮（确认弹层主按钮）上的深色文字。
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> darkTextBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> inverseBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> dimBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> gridBrush_;

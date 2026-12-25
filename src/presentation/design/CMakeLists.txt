@@ -13,3 +13,5 @@ mediapeek_layer_library(mediapeek_design
     PRIVATE_DEPS
         d2d1
 )
+
+add_subdirectory(components)

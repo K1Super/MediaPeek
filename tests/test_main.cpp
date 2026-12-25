@@ -27,6 +27,7 @@
 #include "presentation/design/context_menu.h"
 #include "presentation/design/edit_overlay_layout.h"
 #include "presentation/interaction/navigation_coalescer.h"
+#include "presentation/design/components/interaction_policy.h"
 #include "presentation/design/video_edit_layout.h"
 #include "presentation/design/ui_theme.h"
 #include "presentation/interaction/view_state.h"
@@ -559,8 +560,8 @@ void TestVideoSeekRatio() {
     const mediapeek::VideoBarLayout layout =
         ComputeVideoBarLayout(width, height, dpi, true);
     Expect(layout.seek.right > layout.seek.left, "video seek rect valid");
-    Expect(layout.startTime.left < layout.seek.left, "video start time left of seek");
-    Expect(layout.endTime.right > layout.seek.right, "video end time right of seek");
+    Expect(layout.time.right <= layout.seek.left, "video time left of seek on same row");
+    Expect(layout.seek.right <= layout.volume.left, "video seek left of volume on same row");
     Expect(layout.speed.right > layout.speed.left, "video speed chip valid");
     Expect(layout.speed.right <= layout.repeat.left, "video speed chip before repeat");
     Expect(layout.repeat.right <= layout.volume.left, "video buttons group fits panel");
@@ -615,7 +616,8 @@ void TestVideoSeekRatio() {
     Expect(std::abs(ComputeVideoVolumeRatio(layout, trackTop) - 1.0) < 0.0001,
            "video volume ratio top");
     const float slide = mediapeek::VideoBarSlideOffset(0.5f, 1.0f);
-    Expect(std::abs(slide - mediapeek::kVideoBarHeightDip * 0.5f) < 0.0001f,
+    Expect(std::abs(slide - (mediapeek::kVideoBarHeightDip + mediapeek::kVideoBarBottomDip) * 0.5f) <
+               0.0001f,
            "video bar slide offset half");
     mediapeek::VideoBarLayout shifted = layout;
     mediapeek::TranslateVideoBarLayout(shifted, slide);
@@ -763,12 +765,9 @@ void TestVideoBarHitTest() {
     Expect(HitTestVideoBar(centerX(layout.seek), centerY(layout.seek), width, height, dpi) ==
                VideoBarHit::SeekBar,
            "video hit seek bar");
-    Expect(HitTestVideoBar(centerX(layout.startTime), centerY(layout.startTime), width, height,
-                           dpi) == VideoBarHit::None,
-           "video hit start time zone");
-    Expect(HitTestVideoBar(centerX(layout.endTime), centerY(layout.endTime), width, height,
-                           dpi) == VideoBarHit::None,
-           "video hit end time zone");
+    Expect(HitTestVideoBar(centerX(layout.time), centerY(layout.time), width, height, dpi) ==
+               VideoBarHit::None,
+           "video hit time zone");
     Expect(HitTestVideoBar(static_cast<int>(layout.panel.left) - 4, centerY(layout.play),
                            width, height, dpi) == VideoBarHit::None,
            "video hit outside bar");
@@ -1012,6 +1011,112 @@ void TestEditOverlayLayout() {
     ExpectNear(cropped.bottom, 600.0f - 60.0f, 0.001f, "content rect bottom inset");
     ExpectNear((cropped.left + cropped.right) * 0.5f, 500.0f, 0.001f,
                "content rect centered");
+}
+
+void TestVideoCanvasFrameGeometry() {
+    using namespace mediapeek;
+    constexpr float width = 1000.0f;
+    constexpr float height = 600.0f;
+    constexpr float topBar = 56.0f;
+    constexpr float bottomInset = 60.0f;
+
+    const D2D1_RECT_F contentSource =
+        ComputeVideoContentRect(width, height - topBar, 0.0f, 0.0f, 1920, 1080);
+    const D2D1_RECT_F browseRect =
+        ComputeVideoContentRect(width, height, topBar, 0.0f, 1920, 1080);
+    const D2D1_RECT_F editRect =
+        ComputeVideoContentRect(width, height, topBar, bottomInset, 1920, 1080);
+
+    // 浏览无裁剪帧：整幅源矩形映射到浏览画面矩形，底色与纹理黑边同色。
+    const VideoCanvasFrame browse = ComputeVideoBrowseFrame(width, height, topBar, 1920, 1080, nullptr);
+    ExpectNear(browse.destination.left, browseRect.left, 0.001f, "browse frame destination left");
+    ExpectNear(browse.destination.bottom, browseRect.bottom, 0.001f, "browse frame destination bottom");
+    ExpectNear(browse.source.left, contentSource.left, 0.001f, "browse frame source left");
+    ExpectNear(browse.source.bottom, contentSource.bottom, 0.001f, "browse frame source bottom");
+    ExpectNear(browse.contentSource.right - browse.contentSource.left,
+               contentSource.right - contentSource.left, 0.001f, "browse frame content source width");
+    ExpectNear(browse.backdropAlpha, 1.0f, 0.001f, "browse frame backdrop alpha");
+    Expect(browse.backdropColor == 0x000000, "browse frame backdrop color");
+
+    // 浏览裁剪帧：源矩形为裁剪子区域，画面居中放大且底色取深空背景。
+    const VideoCropRect crop{0.25f, 0.25f, 0.75f, 0.75f};
+    const VideoCanvasFrame cropped =
+        ComputeVideoBrowseFrame(width, height, topBar, 1920, 1080, &crop);
+    ExpectNear(cropped.source.left - contentSource.left,
+               (contentSource.right - contentSource.left) * 0.25f, 0.01f,
+               "crop frame source left");
+    ExpectNear(cropped.source.right - contentSource.left,
+               (contentSource.right - contentSource.left) * 0.75f, 0.01f,
+               "crop frame source right");
+    ExpectNear((cropped.destination.left + cropped.destination.right) * 0.5f, width * 0.5f, 0.01f,
+               "crop frame centered x");
+    ExpectNear((cropped.destination.top + cropped.destination.bottom) * 0.5f,
+               topBar + (height - topBar) * 0.5f, 0.01f, "crop frame centered y");
+    ExpectNear((cropped.destination.right - cropped.destination.left) /
+                   (cropped.destination.bottom - cropped.destination.top),
+               960.0f / 540.0f, 0.001f, "crop frame aspect preserved");
+    ExpectNear(cropped.destination.bottom - cropped.destination.top, height - topBar, 0.01f,
+               "crop frame fills content height");
+    Expect(cropped.backdropColor == kDarkCanvasColor, "crop frame backdrop color");
+    // 裁剪帧下裁剪框映射覆盖整个画面：终态裁剪框即整个放大画面。
+    const D2D1_RECT_F cropMapped = MapVideoCropFrame(crop, cropped);
+    ExpectNear(cropMapped.left, cropped.destination.left, 0.01f, "crop frame map left");
+    ExpectNear(cropMapped.right, cropped.destination.right, 0.01f, "crop frame map right");
+    ExpectNear(cropMapped.top, cropped.destination.top, 0.01f, "crop frame map top");
+    ExpectNear(cropMapped.bottom, cropped.destination.bottom, 0.01f, "crop frame map bottom");
+
+    // 编辑画布帧：底部让出编辑底栏，不铺底色遮罩。
+    const VideoCanvasFrame edit =
+        ComputeVideoEditFrame(width, height, topBar, bottomInset, 1920, 1080);
+    ExpectNear(edit.destination.bottom, editRect.bottom, 0.001f, "edit frame destination bottom");
+    ExpectNear(edit.destination.left, editRect.left, 0.001f, "edit frame destination left");
+    ExpectNear(edit.source.left, contentSource.left, 0.001f, "edit frame source left");
+    ExpectNear(edit.backdropAlpha, 0.0f, 0.001f, "edit frame backdrop alpha");
+
+    // 编辑画布帧下裁剪框按比例落在画面内，与裁剪命中区域一致。
+    const D2D1_RECT_F editCrop = MapVideoCropFrame(crop, edit);
+    const float editWidth = editRect.right - editRect.left;
+    const float editHeight = editRect.bottom - editRect.top;
+    ExpectNear(editCrop.left, editRect.left + editWidth * 0.25f, 0.01f, "edit crop map left");
+    ExpectNear(editCrop.right, editRect.left + editWidth * 0.75f, 0.01f, "edit crop map right");
+    ExpectNear(editCrop.top, editRect.top + editHeight * 0.25f, 0.01f, "edit crop map top");
+    ExpectNear(editCrop.bottom, editRect.top + editHeight * 0.75f, 0.01f, "edit crop map bottom");
+
+    // 插值端点与中点：几何、透明度与底色连续变化。
+    const VideoCanvasFrame start = LerpVideoCanvasFrame(browse, edit, 0.0f);
+    const VideoCanvasFrame end = LerpVideoCanvasFrame(browse, edit, 1.0f);
+    ExpectNear(start.destination.bottom, browse.destination.bottom, 0.001f, "lerp start");
+    ExpectNear(end.destination.bottom, edit.destination.bottom, 0.001f, "lerp end");
+    const VideoCanvasFrame mid = LerpVideoCanvasFrame(cropped, edit, 0.5f);
+    ExpectNear(mid.destination.bottom,
+               (cropped.destination.bottom + edit.destination.bottom) * 0.5f, 0.001f,
+               "lerp midpoint destination");
+    ExpectNear(mid.source.left, (cropped.source.left + edit.source.left) * 0.5f, 0.001f,
+               "lerp midpoint source");
+    ExpectNear(mid.backdropAlpha, 0.5f, 0.001f, "lerp midpoint backdrop alpha");
+    const VideoCanvasFrame colorMid = LerpVideoCanvasFrame(
+        cropped, VideoCanvasFrame{browse.destination, browse.source, browse.contentSource, 0.0f,
+                                  0x000000},
+        0.5f);
+    Expect(((colorMid.backdropColor >> 16) & 0xFF) == 0x04 &&
+               ((colorMid.backdropColor >> 8) & 0xFF) == 0x04 &&
+               (colorMid.backdropColor & 0xFF) == 0x04,
+           "lerp midpoint backdrop color");
+
+    // 退出无裁剪的终点帧与整幅浏览几何完全一致；进入终点与编辑画布稳态一致。
+    ExpectNear(edit.destination.top, browseRect.top, 0.001f, "edit frame top aligns browse top");
+    const VideoCanvasFrame exitTarget = ComputeVideoBrowseFrame(width, height, topBar, 1920, 1080, nullptr);
+    ExpectNear(exitTarget.destination.left, browse.destination.left, 0.001f,
+               "exit target aligns browse frame");
+    // 源矩形与裁剪预览一致：过渡帧源区域等于旧裁剪预览公式的源区域。
+    const float videoLeft = browseRect.left;
+    const float videoTop = browseRect.top - topBar;
+    const float videoWidth = browseRect.right - browseRect.left;
+    const float videoHeight = browseRect.bottom - browseRect.top;
+    ExpectNear(cropped.source.left, videoLeft + crop.left * videoWidth, 0.01f,
+               "crop frame source matches preview formula left");
+    ExpectNear(cropped.source.top, videoTop + crop.top * videoHeight, 0.01f,
+               "crop frame source matches preview formula top");
 }
 
 void TestEditToolbarAvailability() {
@@ -1823,6 +1928,35 @@ void TestVideoExportPlan() {
     DeleteFileW(targetPath.c_str());
 }
 
+void TestInteractionPolicy() {
+    using namespace mediapeek::interaction;
+    Expect(kHoverHintDelayMs == 1000, "interaction hint delay");
+    Expect(kWheelSettleMs == 120, "interaction wheel settle");
+    Expect(kEditTransitionMs == 260, "interaction edit transition");
+    Expect(kVideoBarIdleMs == 3000, "interaction video bar idle");
+    Expect(kToastHoldMs == 2000 && kToastFadeInMs == 160 && kToastFadeOutMs == 220,
+           "interaction toast timing");
+    Expect(kCounterHoldMs == 1000 && kCounterFadeOutMs == 200, "interaction counter timing");
+    Expect(IsActionable(State::Default) && IsActionable(State::Hover) &&
+               IsActionable(State::Pressed) && IsActionable(State::Selected) &&
+               IsActionable(State::Dragging),
+           "interaction actionable states");
+    Expect(!IsActionable(State::Disabled) && !IsActionable(State::Busy),
+           "interaction blocked states");
+    Expect(ResolveEsc(true, false, false, false) == EscAction::CloseLayer,
+           "interaction esc closes layer");
+    Expect(ResolveEsc(false, true, false, false) == EscAction::CancelDrag,
+           "interaction esc cancels drag");
+    Expect(ResolveEsc(false, false, true, false) == EscAction::ExitFullscreen,
+           "interaction esc exits fullscreen");
+    Expect(ResolveEsc(false, false, false, false) == EscAction::CloseWindow,
+           "interaction esc closes window");
+    Expect(ResolveEsc(false, false, true, true) == EscAction::Consumed,
+           "interaction esc locked consumes");
+    Expect(ResolveEsc(false, false, false, true) == EscAction::Consumed,
+           "interaction esc busy consumes");
+}
+
 }  // namespace
 
 void TestBackgroundServiceShutdown() {
@@ -1847,6 +1981,7 @@ int RunAudioQueueTests();
 int RunAudioLayoutTests();
 int RunAudioSessionTests();
 int RunAudioScanTests(const std::wstring& directory);
+int RunSmoothScrollTests();
 
 int main() {
     wchar_t tempPath[MAX_PATH]{};
@@ -1879,6 +2014,7 @@ int main() {
     TestCropGeometry();
     TestD2DMatrixOrder();
     TestEditOverlayLayout();
+    TestVideoCanvasFrameGeometry();
     TestEditToolbarAvailability();
     TestEditGeometry();
     TestDihedralComposition();
@@ -1891,6 +2027,7 @@ int main() {
     TestWicTransform();
     TestJpegReencodeColors();
     TestFileCommit();
+    TestInteractionPolicy();
     TestBackgroundServiceShutdown();
     TestVideoEditStateGeometry();
     TestVideoExportPlan();
@@ -1900,6 +2037,7 @@ int main() {
     failures += RunAudioLayoutTests();
     failures += RunAudioSessionTests();
     failures += RunAudioScanTests(g_testDirectory);
+    failures += RunSmoothScrollTests();
 
     if (SUCCEEDED(comResult)) {
         CoUninitialize();

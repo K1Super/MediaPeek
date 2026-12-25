@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cwchar>
 
+#include "presentation/design/components/ui_components.h"
 #include "presentation/design/edit_icons.h"
 #include "presentation/design/ui_theme.h"
 
@@ -21,7 +22,7 @@ bool IsHovered(EditAction current, EditAction action, EditAction pressed) {
 
 void EditController::DrawOverlay(ID2D1DeviceContext* context, float width, float height,
                                  float topBar) {
-    if (context == nullptr || !surfaceBrush_) {
+    if (context == nullptr || !HasVisuals()) {
         return;
     }
     context_ = context;
@@ -29,21 +30,36 @@ void EditController::DrawOverlay(ID2D1DeviceContext* context, float width, float
     const EditOverlayLayout layout = ComputeEditOverlayLayout(
         width, height, topBar, dpiScale_, saving_, cropping_);
     context->SetTransform(D2D1::Matrix3x2F::Identity());
-    if (cropping_) {
-        // 进入裁剪的画布过渡：工具栏淡出、遮罩与裁剪框后段浮现、底栏自下方浮起。
-        const float raw = transitionActive_ ? transitionRaw_ : 1.0f;
-        const float maskOpacity =
-            transitionActive_ ? SmoothStep((raw - 0.5f) / 0.5f) : 1.0f;
-        const float toolbarOpacity =
-            transitionActive_ ? 1.0f - EaseOutCubic(raw / 0.45f) : 0.0f;
-        const float barOpacity =
-            transitionActive_ ? EaseOutCubic((raw - 0.3f) / 0.7f) : 1.0f;
+    const bool cropOverlay =
+        cropping_ || (transitionActive_ && transitionExiting_ && !saving_);
+    if (cropOverlay) {
+        // 进出裁剪共用同一时间轴：进入时工具栏淡出、遮罩后段浮现、底栏自下方浮起；
+        // 退出时遮罩先隐、底栏滑落淡出、工具栏回归，与画布插值同步收束。
+        float maskOpacity = 1.0f;
+        float toolbarOpacity = 0.0f;
+        float barOpacity = 1.0f;
+        if (transitionActive_) {
+            const float raw = transitionRaw_;
+            if (transitionExiting_) {
+                maskOpacity = 1.0f - SmoothStep(raw / 0.5f);
+                toolbarOpacity = EaseOutCubic(raw / 0.45f);
+                barOpacity = 1.0f - EaseOutCubic(raw / 0.7f);
+            } else {
+                maskOpacity = SmoothStep((raw - 0.5f) / 0.5f);
+                toolbarOpacity = 1.0f - EaseOutCubic(raw / 0.45f);
+                barOpacity = EaseOutCubic((raw - 0.3f) / 0.7f);
+            }
+        }
         if (toolbarOpacity > 0.01f) {
             DrawToolbar(context, layout, toolbarOpacity);
         }
-        DrawCropOverlay(context, layout, maskOpacity);
-        DrawCropBar(context, layout, barOpacity);
-        if (popup_ == EditPopup::Angle) {
+        if (maskOpacity > 0.01f) {
+            DrawCropOverlay(context, layout, maskOpacity);
+        }
+        if (barOpacity > 0.01f) {
+            DrawCropBar(context, layout, barOpacity);
+        }
+        if (popup_ == EditPopup::Angle && cropping_) {
             DrawAnglePopup(context, layout);
         }
         return;
@@ -67,11 +83,9 @@ void EditController::DrawOverlay(ID2D1DeviceContext* context, float width, float
     } else {
         const int hoverIndex = edit_icons::ActionToIndex(hoverAction_);
         if (hoverIndex >= 0 && hoverHint_.Visible()) {
-            edit_icons::DrawTooltip(context, layout.content, layout.toolbarItems[hoverIndex],
-                                    edit_icons::ToolbarLabel(hoverIndex),
-                                    std::max(1.0f, dpiScale_), surfaceBrush_.Get(),
-                                    hairlineBrush_.Get(), secondaryBrush_.Get(),
-                                    smallFormat_.Get());
+            ui::DrawTooltip(context, layout.content, layout.toolbarItems[hoverIndex],
+                            edit_icons::ToolbarLabel(hoverIndex), std::max(1.0f, dpiScale_),
+                            smallFormat_.Get());
         }
     }
 }
@@ -86,25 +100,16 @@ void EditController::DrawToolbar(ID2D1DeviceContext* context,
                 brush->SetOpacity(alpha);
             }
         };
-        apply(glassPanelBrush_.Get());
-        apply(glassBorderBrush_.Get());
         apply(hoverBrush_.Get());
         apply(pressedBrush_.Get());
         apply(textBrush_.Get());
         apply(disabledBrush_.Get());
         apply(errorBrush_.Get());
-        apply(surfaceBrush_.Get());
-        apply(hairlineBrush_.Get());
-        apply(secondaryBrush_.Get());
     }
     const float scale = std::max(1.0f, dpiScale_);
-    const float panelRadius = kGlassPanelRadiusDip * scale;
-    context->FillRoundedRectangle(
-        D2D1::RoundedRect(layout.toolbar, panelRadius, panelRadius),
-        glassPanelBrush_.Get());
-    context->DrawRoundedRectangle(
-        D2D1::RoundedRect(layout.toolbar, panelRadius, panelRadius),
-        glassBorderBrush_.Get(), 1.0f);
+    const float panelRadius = kPanelRadiusDip * scale;
+    // 右侧 dock 与视频底栏同款暗场玻璃。
+    ui::DrawGlassPanel(context, layout.toolbar, panelRadius, scale, alpha);
 
     const EditAction itemActions[5] = {
         EditAction::ToggleCrop, EditAction::Reset, EditAction::Save,
@@ -150,24 +155,18 @@ void EditController::DrawToolbar(ID2D1DeviceContext* context,
                 brush->SetOpacity(1.0f);
             }
         };
-        restore(glassPanelBrush_.Get());
-        restore(glassBorderBrush_.Get());
         restore(hoverBrush_.Get());
         restore(pressedBrush_.Get());
         restore(textBrush_.Get());
         restore(disabledBrush_.Get());
         restore(errorBrush_.Get());
-        restore(surfaceBrush_.Get());
-        restore(hairlineBrush_.Get());
-        restore(secondaryBrush_.Get());
     }
 }
 
 void EditController::DrawSaveBar(ID2D1DeviceContext* context,
                                  const EditOverlayLayout& layout) {
     const float scale = std::max(1.0f, dpiScale_);
-    edit_icons::DrawSurface(context, layout.saveBar, scale, surfaceBrush_.Get(),
-                            hairlineBrush_.Get());
+    ui::DrawGlassPanel(context, layout.saveBar, kPanelRadiusDip * scale, scale);
     const float centerX = (layout.saveBar.left + layout.saveBar.right) * 0.5f;
     const float centerY = layout.saveBar.top + 40.0f * scale;
     const float radius = 15.0f * scale;
@@ -191,31 +190,33 @@ void EditController::DrawSaveBar(ID2D1DeviceContext* context,
             previous = point;
         }
     }
+    const bool cancelling = saveCancel_.load();
     wchar_t percent[16]{};
     swprintf_s(percent, L"%d%%", std::clamp(savePercent_, 0, 100));
+    const wchar_t* statusText = cancelling ? L"正在取消…" : percent;
     if (buttonFormat_) {
         const D2D1_RECT_F textRect =
             D2D1::RectF(layout.saveBar.left, centerY - 10.0f * scale,
                         layout.saveBar.right, centerY + 10.0f * scale);
-        context->DrawText(percent, static_cast<UINT32>(wcslen(percent)),
-                          buttonFormat_.Get(), textRect, textBrush_.Get(),
+        context->DrawText(statusText, static_cast<UINT32>(wcslen(statusText)),
+                          buttonFormat_.Get(), textRect,
+                          cancelling ? secondaryBrush_.Get() : textBrush_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
     edit_icons::DrawHoverFill(context, layout.saveCancel, scale, hoverBrush_.Get(),
-                              hoverSaveCancel_);
-    edit_icons::DrawCloseGlyph(context, layout.saveCancel, scale, textBrush_.Get());
+                              hoverSaveCancel_ && !cancelling);
+    edit_icons::DrawCloseGlyph(context, layout.saveCancel, scale,
+                               cancelling ? disabledBrush_.Get() : textBrush_.Get());
     if (hoverSaveCancel_ && hoverHint_.Visible()) {
-        edit_icons::DrawTooltip(context, layout.content, layout.saveCancel, L"取消保存",
-                                scale, surfaceBrush_.Get(), hairlineBrush_.Get(),
-                                secondaryBrush_.Get(), smallFormat_.Get());
+        ui::DrawTooltip(context, layout.content, layout.saveCancel, L"取消保存", scale,
+                        smallFormat_.Get());
     }
 }
 
 void EditController::DrawAnglePopup(ID2D1DeviceContext* context,
                                     const EditOverlayLayout& layout) {
     const float scale = std::max(1.0f, dpiScale_);
-    edit_icons::DrawSurface(context, layout.anglePopup, scale, surfaceBrush_.Get(),
-                            hairlineBrush_.Get());
+    ui::DrawGlassPanel(context, layout.anglePopup, kPanelRadiusDip * scale, scale);
     if (labelFormat_) {
         const D2D1_RECT_F labelRect =
             D2D1::RectF(layout.anglePopup.left + 14.0f * scale,
@@ -269,8 +270,7 @@ void EditController::DrawAnglePopup(ID2D1DeviceContext* context,
 void EditController::DrawConfirmPopup(ID2D1DeviceContext* context,
                                       const EditOverlayLayout& layout) {
     const float scale = std::max(1.0f, dpiScale_);
-    edit_icons::DrawSurface(context, layout.confirmPopup, scale, surfaceBrush_.Get(),
-                            hairlineBrush_.Get());
+    ui::DrawGlassPanel(context, layout.confirmPopup, kPanelRadiusDip * scale, scale);
     const wchar_t* message =
         popup_ == EditPopup::Overwrite ? L"覆盖原文件并保存？" : L"该 JPEG 无法无损旋转";
     const wchar_t* detail =
@@ -308,13 +308,14 @@ void EditController::DrawConfirmPopup(ID2D1DeviceContext* context,
         hoverAction_ == primaryAction || pressedAction_ == primaryAction;
     context->FillRoundedRectangle(
         D2D1::RoundedRect(layout.confirmPrimary, 7.0f * scale, 7.0f * scale),
-        primaryHovered ? buttonHoverBrush_.Get() : pressedBrush_.Get());
+        primaryHovered ? buttonHoverBrush_.Get() : buttonPrimaryBrush_.Get());
     const wchar_t* primaryText =
         popup_ == EditPopup::Overwrite ? L"覆盖" : L"另存为 PNG";
     if (buttonFormat_) {
+        // 主按钮保持浅灰填充，文字使用深色以保证亮底可读。
         context->DrawText(primaryText, static_cast<UINT32>(wcslen(primaryText)),
                           buttonFormat_.Get(), layout.confirmPrimary,
-                          textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                          darkTextBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP,
                           DWRITE_MEASURING_MODE_NATURAL);
     }
 
@@ -478,39 +479,25 @@ void EditController::DrawCropBar(ID2D1DeviceContext* context,
             }
         };
         apply(textBrush_.Get());
-        apply(glassPanelBrush_.Get());
-        apply(glassBorderBrush_.Get());
-        apply(glassBrush_.Get());
-        apply(glassHoverBrush_.Get());
-        apply(glassStrongBrush_.Get());
-        apply(glassBorderStrongBrush_.Get());
-        apply(surfaceBrush_.Get());
-        apply(hairlineBrush_.Get());
         apply(secondaryBrush_.Get());
     }
-    const float radius = kGlassChipRadiusDip * scale;
-    const float panelRadius = kGlassPanelRadiusDip * scale;
-    const auto drawGlassChip = [&](const D2D1_RECT_F& rect, ID2D1Brush* fill,
-                                   ID2D1Brush* border) {
-        context->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), fill);
-        context->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), border, 1.0f);
+    const float radius = kControlRadiusDip * scale;
+    const float panelRadius = kPanelRadiusDip * scale;
+    // 裁剪底栏与视频底栏同款暗场玻璃；内部功能键为暗场玻璃芯片（悬停/选中以白 12%/18% 表达）。
+    const auto drawGlassChip = [&](const D2D1_RECT_F& rect, bool emphasized, bool hovered) {
+        const float fillAlpha =
+            emphasized ? kDarkPressedFillAlpha : (hovered ? kDarkHoverFillAlpha : 0.0f);
+        const float borderAlpha =
+            (emphasized || hovered) ? kDarkGlassBorderStrongAlpha : kDarkHairlineAlpha;
+        ui::DrawButtonSurface(context, rect, radius, kDarkTextColor, fillAlpha, true,
+                              kDarkTextColor, borderAlpha, scale, alpha);
     };
-    // 底栏容器保持高通透：轻玻璃底仅用于聚合按键，不遮挡照片。
-    context->FillRoundedRectangle(
-        D2D1::RoundedRect(bar.cropBar, panelRadius, panelRadius),
-        glassPanelBrush_.Get());
-    context->DrawRoundedRectangle(
-        D2D1::RoundedRect(bar.cropBar, panelRadius, panelRadius),
-        glassBorderBrush_.Get(), 1.0f);
+    ui::DrawGlassPanel(context, bar.cropBar, panelRadius, scale, alpha);
     // 功能以独立悬浮玻璃键呈现，照片始终完整可见。
     for (int index = 0; index < 5; ++index) {
         const D2D1_RECT_F& rect = bar.cropTransforms[index];
         const bool active = index == 1 && popup_ == EditPopup::Angle;
-        const bool highlighted = hoverCropTransform_ == index || active;
-        drawGlassChip(rect,
-                      highlighted ? glassStrongBrush_.Get() : glassBrush_.Get(),
-                      highlighted ? glassBorderStrongBrush_.Get()
-                                  : glassBorderBrush_.Get());
+        drawGlassChip(rect, active, hoverCropTransform_ == index);
         ID2D1Brush* brush = textBrush_.Get();
         switch (index) {
             case 0:
@@ -537,13 +524,7 @@ void EditController::DrawCropBar(ID2D1DeviceContext* context,
     for (int index = 0; index < 6; ++index) {
         const bool selected = index == cropPreset_;
         const bool hovered = hoverCropRatio_ == index;
-        ID2D1Brush* fill = hovered ? glassHoverBrush_.Get() : glassBrush_.Get();
-        ID2D1Brush* border = glassBorderBrush_.Get();
-        if (selected) {
-            fill = glassStrongBrush_.Get();
-            border = glassBorderStrongBrush_.Get();
-        }
-        drawGlassChip(bar.cropRatios[index], fill, border);
+        drawGlassChip(bar.cropRatios[index], selected, hovered);
         if (buttonFormat_) {
             context->DrawText(labels[index], static_cast<UINT32>(wcslen(labels[index])),
                               buttonFormat_.Get(), bar.cropRatios[index],
@@ -551,17 +532,13 @@ void EditController::DrawCropBar(ID2D1DeviceContext* context,
                               DWRITE_MEASURING_MODE_NATURAL);
         }
     }
-    drawGlassChip(bar.cropCancel,
-                  hoverCropButton_ == 1 ? glassHoverBrush_.Get() : glassBrush_.Get(),
-                  glassBorderBrush_.Get());
+    drawGlassChip(bar.cropCancel, false, hoverCropButton_ == 1);
     if (buttonFormat_) {
         context->DrawText(L"取消", 2, buttonFormat_.Get(), bar.cropCancel,
                           textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP,
                           DWRITE_MEASURING_MODE_NATURAL);
     }
-    drawGlassChip(bar.cropApply,
-                  hoverCropButton_ == 2 ? surfaceBrush_.Get() : glassStrongBrush_.Get(),
-                  glassBorderStrongBrush_.Get());
+    drawGlassChip(bar.cropApply, true, hoverCropButton_ == 2);
     if (buttonFormat_) {
         context->DrawText(L"应用", 2, buttonFormat_.Get(), bar.cropApply,
                           textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -569,11 +546,8 @@ void EditController::DrawCropBar(ID2D1DeviceContext* context,
     }
     if (popup_ == EditPopup::None && hoverCropTransform_ >= 0 && hoverCropTransform_ < 5 &&
         hoverHint_.Visible()) {
-        edit_icons::DrawTooltip(context, bar.content,
-                                bar.cropTransforms[hoverCropTransform_],
-                                edit_icons::CropToolLabel(hoverCropTransform_), scale,
-                                surfaceBrush_.Get(), hairlineBrush_.Get(),
-                                secondaryBrush_.Get(), smallFormat_.Get());
+        ui::DrawTooltip(context, bar.content, bar.cropTransforms[hoverCropTransform_],
+                        edit_icons::CropToolLabel(hoverCropTransform_), scale, smallFormat_.Get());
     }
     if (alpha < 0.999f) {
         const auto restore = [](ID2D1SolidColorBrush* brush) {
@@ -582,14 +556,6 @@ void EditController::DrawCropBar(ID2D1DeviceContext* context,
             }
         };
         restore(textBrush_.Get());
-        restore(glassPanelBrush_.Get());
-        restore(glassBorderBrush_.Get());
-        restore(glassBrush_.Get());
-        restore(glassHoverBrush_.Get());
-        restore(glassStrongBrush_.Get());
-        restore(glassBorderStrongBrush_.Get());
-        restore(surfaceBrush_.Get());
-        restore(hairlineBrush_.Get());
         restore(secondaryBrush_.Get());
     }
 }

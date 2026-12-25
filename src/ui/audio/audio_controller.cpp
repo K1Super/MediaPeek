@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "domain/audio/audio_format.h"
+#include "presentation/design/components/interaction_policy.h"
 #include "presentation/design/edit_icons.h"
 #include "presentation/design/media_icons.h"
 
@@ -43,13 +44,12 @@ void AudioController::Initialize(RenderCallback renderCallback,
 }
 
 void AudioController::BeginFrame(float width, float height, float topBar, float dpiScale,
-                                 float margin, bool hasCover) {
+                                 float margin) {
     width_ = width;
     height_ = height;
     topBar_ = topBar;
     dpiScale_ = std::max(1.0f, dpiScale);
     margin_ = margin;
-    hasCover_ = hasCover;
     UpdatePlayModeAnimation();
     UpdateVolumePopupAnimation();
     UpdateQueuePanelAnimation();
@@ -120,6 +120,17 @@ void AudioController::RefreshLayout() {
         seeking_ = false;
         volumeDragging_ = false;
     }
+    const AudioQueuePanelLayout previousPanel = queuePanelLayout_;
+    queuePanelLayout_ = ComputeAudioQueuePanelLayout(width_, height_, dpiScale_);
+    const bool queueLayoutChanged =
+        previousPanel.list.left != queuePanelLayout_.list.left ||
+        previousPanel.list.top != queuePanelLayout_.list.top ||
+        previousPanel.list.right != queuePanelLayout_.list.right ||
+        previousPanel.list.bottom != queuePanelLayout_.list.bottom ||
+        previousPanel.rowHeight != queuePanelLayout_.rowHeight;
+    const bool queueDpiScaleChanged =
+        previousPanel.rowHeight > 0.0f && queuePanelLayout_.rowHeight > 0.0f &&
+        previousPanel.rowHeight != queuePanelLayout_.rowHeight;
     if (!CanShowQueueButton()) {
         if (queuePanelOpen_ || queuePanelAnimating_ || queuePanelAnim_ > 0.001f) {
             StartQueuePanelAnimation(false);
@@ -128,10 +139,8 @@ void AudioController::RefreshLayout() {
         queueHoverRow_ = -1;
         CancelQueuePress();
         queueSelected_ = 0;
-        queueScrollPx_ = 0.0f;
-        queueScrollTargetPx_ = 0.0f;
-        queueScrollAnimating_ = false;
-        queueScrollRemainder_ = 0;
+        queueScroll_.Reset();
+        queueScrollLastFrameSeconds_ = 0.0;
     } else {
         const size_t count = session_.visible_count();
         if (count == 0) {
@@ -141,23 +150,39 @@ void AudioController::RefreshLayout() {
             queuePanelOpen_ = false;
             CancelQueuePress();
             queueSelected_ = 0;
-            queueScrollPx_ = 0.0f;
-            queueScrollTargetPx_ = 0.0f;
-            queueScrollAnimating_ = false;
-        } else if (queueSelected_ >= count) {
-            queueSelected_ = count - 1;
+            queueScroll_.Reset();
+            queueScrollLastFrameSeconds_ = 0.0;
+        } else {
+            if (queuePanelOpen_ && queueDpiScaleChanged) {
+                // DPI 变化后按行高比例换算滚动位置，保持当前行仍在视口内。
+                const float ratio = queuePanelLayout_.rowHeight / previousPanel.rowHeight;
+                queueScroll_.SnapTo(ClampAudioQueueScroll(
+                    queueScroll_.position() * ratio, queuePanelLayout_, count));
+                queueScroll_.SetTarget(ClampAudioQueueScroll(
+                    queueScroll_.target() * ratio, queuePanelLayout_, count));
+            }
+            if (queueSelected_ >= count) {
+                queueSelected_ = count - 1;
+                if (queuePanelOpen_) {
+                    EnsureQueueSelectionVisible();
+                }
+            } else if (queuePanelOpen_ && queueLayoutChanged) {
+                EnsureQueueSelectionVisible();
+            }
+        }
+        if (queuePanelOpen_) {
+            // 队列长度变化后重新夹取目标，避免越界露出空白；同目标调用不改变运动状态。
+            SetQueueScrollTarget(queueScroll_.target());
+            // 悬停行随滚动位置与面板滑入偏移逐帧更新，保证高亮、光标与点击命中一致。
+            queueHoverRow_ = QueueHoverRowFromCursor();
         }
     }
     const bool showDefaultPrompt =
         defaultPlayerPrompt_ && !DeletingState(state);
     layout_ = ComputeAudioLayout(width_, height_, topBar_, dpiScale_, margin_, hasTrack,
                                  volume_popup_visible(), hasArtist, hasAlbum, hasFormat,
-                                 hasCover_, ErrorState(state), session_.can_go_next(),
-                                 showDefaultPrompt, !session_.error_text().empty());
-    queuePanelLayout_ = ComputeAudioQueuePanelLayout(width_, height_, dpiScale_);
-    if (queuePanelOpen_) {
-        EnsureQueueSelectionVisible();
-    }
+                                 ErrorState(state), session_.can_go_next(), showDefaultPrompt,
+                                 !session_.error_text().empty());
     SyncHintTarget();
 }
 
@@ -192,10 +217,8 @@ void AudioController::LeaveAudioMode() {
     queuePanelAnimTo_ = 0.0f;
     queueHoverRow_ = -1;
     queuePressedRow_ = -1;
-    queueScrollPx_ = 0.0f;
-    queueScrollTargetPx_ = 0.0f;
-    queueScrollAnimating_ = false;
-    queueScrollRemainder_ = 0;
+    queueScroll_.Reset();
+    queueScrollLastFrameSeconds_ = 0.0;
     if (GetCapture() == hwnd_) {
         ReleaseCapture();
     }
@@ -316,12 +339,15 @@ void AudioController::SetVolumePopupOpen(bool open) {
     }
     volumePopup_ = open;
     if (!open && volumeDragging_) {
+        session_.SetVolume(dragStartVolume_);
         volumeDragging_ = false;
         pressed_ = AudioHit::None;
         if (GetCapture() == hwnd_) {
             ReleaseCapture();
         }
     }
+    hintGate_.Reset();
+    hintTarget_ = -1;
     StartVolumePopupAnimation(open);
     RefreshLayout();
 }
@@ -334,6 +360,31 @@ void AudioController::CloseVolumePopup() {
     if (renderCallback_) {
         renderCallback_();
     }
+}
+
+void AudioController::CloseTransientLayers() {
+    if (volumePopup_ || volumePopupAnimating_ || volumePopupAnim_ > 0.001f) {
+        CloseVolumePopup();
+    }
+    if (queuePanelOpen_ || queuePanelAnimating_ || queuePanelAnim_ > 0.001f) {
+        CloseQueuePanel();
+    }
+    hintGate_.Reset();
+    hintTarget_ = -1;
+}
+
+void AudioController::ClearPendingWheel() {
+    if (hwnd_ != nullptr) {
+        KillTimer(hwnd_, kAudioWheelTimerId);
+    }
+    wheel_.TakePendingSteps();
+}
+
+void AudioController::ResetInteraction() {
+    CancelDrag();
+    ClearHover();
+    CloseTransientLayers();
+    ClearPendingWheel();
 }
 
 void AudioController::Activate(AudioHit hit, int x, int y) {
@@ -383,6 +434,7 @@ void AudioController::Activate(AudioHit hit, int x, int y) {
         case AudioHit::VolumeSlider:
             SetVolumePopupOpen(true);
             volumeDragging_ = true;
+            dragStartVolume_ = session_.volume();
             pressed_ = AudioHit::VolumeSlider;
             session_.SetVolume(
                 static_cast<double>(ComputeAudioVolumeRatio(layout_, static_cast<float>(y))) *
@@ -441,7 +493,6 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
                 const int row = QueueRowAt(x, y);
                 if (row >= 0) {
                     queueSelected_ = static_cast<size_t>(row);
-                    queueScrollRemainder_ = 0;
                     queuePressedRow_ = row;
                     SetCapture(hwnd_);
                     session_.PlayQueuePosition(queueSelected_);
@@ -467,23 +518,37 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
             if (DeletingState(session_.state())) {
                 return true;
             }
-            Activate(hit, x, y);
+            // 离散控件按下仅进入 Pressed 并捕获，抬起同目标再执行；滑条按下即进入拖拽。
             if (InteractiveHit(hit) && ControlEnabled(hit) && hit != AudioHit::SeekBar &&
-                hit != AudioHit::VolumeSlider && hit != AudioHit::Volume) {
+                hit != AudioHit::VolumeSlider) {
                 pressed_ = hit;
                 SetCapture(hwnd_);
+                hover_ = hit;
+                SyncHintTarget();
+                if (renderCallback_) {
+                    renderCallback_();
+                }
+                return true;
             }
+            Activate(hit, x, y);
             hover_ = hit;
             SyncHintTarget();
             return true;
         }
         case WM_LBUTTONUP: {
             if (queuePanelOpen_) {
+                // 队列面板行点击保持既有交互（豁免）；抬起时清理按压态与捕获。
+                if (pressed_ != AudioHit::None) {
+                    pressed_ = AudioHit::None;
+                    if (GetCapture() == hwnd_) {
+                        ReleaseCapture();
+                    }
+                }
                 if (queuePressedRow_ != -1) {
                     CancelQueuePress();
-                    if (renderCallback_) {
-                        renderCallback_();
-                    }
+                }
+                if (renderCallback_) {
+                    renderCallback_();
                 }
                 return true;
             }
@@ -513,6 +578,7 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
                 return true;
             }
             if (pressed_ != AudioHit::None) {
+                const AudioHit pressedHit = pressed_;
                 pressed_ = AudioHit::None;
                 if (GetCapture() == hwnd_) {
                     ReleaseCapture();
@@ -520,7 +586,11 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
                 const AudioHit hit =
                     HitTestAudioLayout(layout_, static_cast<float>(x), static_cast<float>(y),
                                        volumePopup_);
-                SetHover(hit);
+                if (hit == pressedHit && InteractiveHit(hit) && ControlEnabled(hit)) {
+                    Activate(hit, x, y);
+                }
+                // 点击队列按钮展开面板后不重新武装按钮悬停提示，避免提示浮层压在面板上。
+                SetHover(queuePanelOpen_ ? AudioHit::None : hit);
                 if (renderCallback_) {
                     renderCallback_();
                 }
@@ -538,20 +608,25 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
             const AudioHit hit =
                 HitTestAudioLayout(layout_, static_cast<float>(x), static_cast<float>(y),
                                    volumePopup_);
+            if (InteractiveHit(hit)) {
+                // 第二击不重复触发控件动作。
+                return true;
+            }
             if (hit == AudioHit::Content || hit == AudioHit::None) {
                 if (fullscreenCallback_) {
                     fullscreenCallback_();
                 }
-                return true;
-            }
-            if (!DeletingState(session_.state())) {
-                Activate(hit, x, y);
             }
             return true;
         }
         case WM_MOUSEWHEEL: {
             const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (delta == 0 || DeletingState(session_.state())) {
+                return true;
+            }
+            if (volumePopup_) {
+                // 音量弹层打开时滚轮只调音量，不切歌。
+                session_.AdjustVolume(static_cast<double>(delta) / 120.0 * 5.0);
                 return true;
             }
             if (queuePanelOpen_ && (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
@@ -563,6 +638,8 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
         }
         case WM_MOUSELEAVE:
             ClearHover();
+            hintGate_.Reset();
+            hintTarget_ = -1;
             if (queueHoverRow_ != -1) {
                 queueHoverRow_ = -1;
                 if (renderCallback_) {
@@ -570,18 +647,51 @@ bool AudioController::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) 
                 }
             }
             return false;
-        case WM_CAPTURECHANGED:
+        case WM_CAPTURECHANGED: {
+            // 捕获丢失按取消处理：音量拖拽恢复按下前音量，提示计时重置。
+            if (volumeDragging_) {
+                session_.SetVolume(dragStartVolume_);
+            }
             seeking_ = false;
             volumeDragging_ = false;
             pressed_ = AudioHit::None;
             queuePressedRow_ = -1;
+            hintGate_.Reset();
+            hintTarget_ = -1;
             if (renderCallback_) {
                 renderCallback_();
             }
             return true;
+        }
         case WM_KEYDOWN: {
-            if (DeletingState(session_.state()) && wParam != VK_ESCAPE) {
+            if (DeletingState(session_.state())) {
                 return true;
+            }
+            if (wParam == VK_ESCAPE) {
+                // Esc 优先取消当前拖拽并恢复按下前状态，不直接关闭窗口。
+                if (seeking_) {
+                    seeking_ = false;
+                    pressed_ = AudioHit::None;
+                    if (GetCapture() == hwnd_) {
+                        ReleaseCapture();
+                    }
+                    if (renderCallback_) {
+                        renderCallback_();
+                    }
+                    return true;
+                }
+                if (volumeDragging_) {
+                    session_.SetVolume(dragStartVolume_);
+                    volumeDragging_ = false;
+                    pressed_ = AudioHit::None;
+                    if (GetCapture() == hwnd_) {
+                        ReleaseCapture();
+                    }
+                    if (renderCallback_) {
+                        renderCallback_();
+                    }
+                    return true;
+                }
             }
             switch (wParam) {
                 case VK_SPACE:
@@ -720,9 +830,13 @@ bool AudioController::UpdateCursor() {
 }
 
 void AudioController::CancelDrag() {
+    if (volumeDragging_) {
+        session_.SetVolume(dragStartVolume_);
+    }
     seeking_ = false;
     volumeDragging_ = false;
     pressed_ = AudioHit::None;
+    queuePressedRow_ = -1;
     if (renderCallback_) {
         renderCallback_();
     }
@@ -739,13 +853,13 @@ void AudioController::HandleWheel(short delta) {
     if (steps == 0) {
         return;
     }
-    SetTimer(hwnd_, kAudioWheelTimerId, kAudioWheelSettleMs, nullptr);
+    SetTimer(hwnd_, kAudioWheelTimerId, interaction::kWheelSettleMs, nullptr);
 }
 
 void AudioController::ApplyPendingWheel() {
     KillTimer(hwnd_, kAudioWheelTimerId);
     const int steps = wheel_.TakePendingSteps();
-    if (steps == 0) {
+    if (steps == 0 || DeletingState(session_.state())) {
         return;
     }
     session_.Skip(steps);

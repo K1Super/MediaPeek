@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cwchar>
 
+#include "presentation/design/components/ui_components.h"
 #include "presentation/design/edit_icons.h"
 #include "ui/session/media_session.h"
 #include "presentation/design/ui_theme.h"
@@ -67,33 +68,29 @@ void VideoEditController::CreateVisuals() {
                                Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>& brush) {
         context_->CreateSolidColorBrush(D2D1::ColorF(color, alpha), &brush);
     };
-    create(0x1A1A1A, 1.0f, textBrush_);
-    create(0x6E6E6E, 1.0f, secondaryBrush_);
-    create(0xE5E5E5, 1.0f, hairlineBrush_);
-    create(0xF4F4F4, 1.0f, hoverBrush_);
-    create(0xEAEAEA, 1.0f, pressedBrush_);
-    create(0xE0E0E0, 1.0f, buttonHoverBrush_);
-    create(0xFFFFFF, 1.0f, surfaceBrush_);
-    create(0xD8D8D8, 1.0f, trackBrush_);
-    create(0xFFFFFF, kGlassPanelAlpha, glassPanelBrush_);
-    create(0xFFFFFF, kGlassSurfaceAlpha, glassBrush_);
-    create(0xFFFFFF, kGlassHoverAlpha, glassHoverBrush_);
-    create(0xFFFFFF, kGlassStrongAlpha, glassStrongBrush_);
-    create(0x000000, kGlassBorderAlpha, glassBorderBrush_);
-    create(0x000000, kGlassBorderStrongAlpha, glassBorderStrongBrush_);
-    create(0xFFFFFF, 1.0f, inverseBrush_);
+    // 右侧 dock、裁剪底栏、时长底栏、导出条与弹层统一采用视频同款暗场玻璃，内部墨色切换为浅色。
+    create(kDarkTextColor, kDarkTextAlpha, textBrush_);
+    create(kDarkTextColor, kDarkSecondaryTextAlpha, secondaryBrush_);
+    create(kDarkTextColor, kDarkHairlineAlpha, hairlineBrush_);
+    create(kDarkTextColor, kDarkHoverFillAlpha, hoverBrush_);
+    create(kDarkTextColor, kDarkHoverFillAlpha, dockHoverBrush_);
+    create(kDarkTextColor, kDarkPressedFillAlpha, dockPressedBrush_);
+    create(kButtonPrimaryHoverColor, 1.0f, buttonHoverBrush_);
+    create(kButtonPrimaryColor, 1.0f, primaryBrush_);
+    create(kDarkTextColor, kDarkTrackAlpha, trackBrush_);
+    create(kTextColor, 1.0f, darkTextBrush_);
+    create(kCanvasColor, 1.0f, inverseBrush_);
     create(0x000000, 0.32f, dimBrush_);
-    create(0xFFFFFF, 0.55f, gridBrush_);
-    create(0xB3261E, 1.0f, errorBrush_);
+    create(kCanvasColor, 0.55f, gridBrush_);
+    create(kDarkDangerColor, 1.0f, errorBrush_);
 }
 
 bool VideoEditController::HasVisuals() const {
     return context_ && textBrush_ && secondaryBrush_ && hairlineBrush_ && hoverBrush_ &&
-           pressedBrush_ && buttonHoverBrush_ && surfaceBrush_ && trackBrush_ &&
-           glassPanelBrush_ && glassBrush_ && glassHoverBrush_ && glassStrongBrush_ &&
-           glassBorderBrush_ && glassBorderStrongBrush_ && inverseBrush_ && dimBrush_ &&
-           gridBrush_ && errorBrush_ && labelFormat_ && valueFormat_ && buttonFormat_ &&
-           smallFormat_ && detailFormat_;
+           dockHoverBrush_ && dockPressedBrush_ && buttonHoverBrush_ && primaryBrush_ &&
+           trackBrush_ && darkTextBrush_ && inverseBrush_ && dimBrush_ && gridBrush_ &&
+           errorBrush_ && labelFormat_ && valueFormat_ && buttonFormat_ && smallFormat_ &&
+           detailFormat_;
 }
 
 void VideoEditController::ShutdownVisuals() {
@@ -106,16 +103,12 @@ void VideoEditController::ShutdownVisuals() {
     secondaryBrush_.Reset();
     hairlineBrush_.Reset();
     hoverBrush_.Reset();
-    pressedBrush_.Reset();
+    dockHoverBrush_.Reset();
+    dockPressedBrush_.Reset();
     buttonHoverBrush_.Reset();
-    surfaceBrush_.Reset();
+    primaryBrush_.Reset();
     trackBrush_.Reset();
-    glassPanelBrush_.Reset();
-    glassBrush_.Reset();
-    glassHoverBrush_.Reset();
-    glassStrongBrush_.Reset();
-    glassBorderBrush_.Reset();
-    glassBorderStrongBrush_.Reset();
+    darkTextBrush_.Reset();
     inverseBrush_.Reset();
     dimBrush_.Reset();
     gridBrush_.Reset();
@@ -166,25 +159,31 @@ void VideoEditController::CreateTextFormats() {
 
 void VideoEditController::DrawGlassChip(ID2D1DeviceContext* context,
                                         const D2D1_RECT_F& rect, bool highlighted,
-                                        bool strong) {
-    const float radius = kGlassChipRadiusDip * std::max(1.0f, dpiScale_);
-    ID2D1Brush* fill = highlighted ? glassHoverBrush_.Get()
-                                   : (strong ? glassStrongBrush_.Get()
-                                             : glassBrush_.Get());
-    ID2D1Brush* border = highlighted || strong ? glassBorderStrongBrush_.Get()
-                                               : glassBorderBrush_.Get();
-    context->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), fill);
-    context->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), border, 1.0f);
+                                        bool strong, float opacity) {
+    const float scale = std::max(1.0f, dpiScale_);
+    const float radius = kControlRadiusDip * scale;
+    // 暗场玻璃芯片：常态仅白 12% 描边；悬停白 12% 填充，选中/强调白 18% 填充与强描边。
+    const float fillAlpha =
+        strong ? kDarkPressedFillAlpha : (highlighted ? kDarkHoverFillAlpha : 0.0f);
+    const float borderAlpha =
+        (highlighted || strong) ? kDarkGlassBorderStrongAlpha : kDarkHairlineAlpha;
+    ui::DrawButtonSurface(context, rect, radius, kDarkTextColor, fillAlpha, true,
+                          kDarkTextColor, borderAlpha, scale, opacity);
 }
 
 void VideoEditController::DrawOverlay(ID2D1DeviceContext* context, float width, float height,
                                       float topBar) {
-    if (context == nullptr || !surfaceBrush_) {
+    if (context == nullptr || !textBrush_) {
         return;
     }
     context_ = context;
     topBarHeight_ = topBar;
     context->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (transitionPhase_ == TransitionPhase::Exiting) {
+        // 退出过渡：编辑覆盖层淡出与 dock 淡入在同一时间轴内完成，收束后回到浏览稳态。
+        DrawCropMode(context);
+        return;
+    }
     switch (mode_) {
         case Mode::Editing:
             DrawCropMode(context);
@@ -210,29 +209,22 @@ void VideoEditController::DrawDock(ID2D1DeviceContext* context, float opacity) {
     const float alpha = std::clamp(opacity, 0.0f, 1.0f);
     const bool fading = alpha < 0.999f;
     if (fading) {
-        // 过渡退出工具栏：玻璃面板、图标与提示一起淡出，避免整块界面瞬间消失。
+        // 过渡退出工具栏：图标与悬停底色一起淡出，避免整块界面瞬间消失。
         const auto apply = [alpha](ID2D1SolidColorBrush* brush) {
             if (brush != nullptr) {
                 brush->SetOpacity(alpha);
             }
         };
-        apply(glassPanelBrush_.Get());
-        apply(glassBorderBrush_.Get());
         apply(textBrush_.Get());
         apply(errorBrush_.Get());
-        apply(hoverBrush_.Get());
-        apply(pressedBrush_.Get());
-        apply(surfaceBrush_.Get());
-        apply(hairlineBrush_.Get());
-        apply(secondaryBrush_.Get());
+        apply(dockHoverBrush_.Get());
+        apply(dockPressedBrush_.Get());
     }
     const VideoEditLayout layout = Layout();
     const float scale = std::max(1.0f, dpiScale_);
-    const float panelRadius = kGlassPanelRadiusDip * scale;
-    context->FillRoundedRectangle(D2D1::RoundedRect(layout.dock, panelRadius, panelRadius),
-                                  glassPanelBrush_.Get());
-    context->DrawRoundedRectangle(D2D1::RoundedRect(layout.dock, panelRadius, panelRadius),
-                                  glassBorderBrush_.Get(), 1.0f);
+    const float panelRadius = kPanelRadiusDip * scale;
+    // 右侧 dock 与视频底栏同款暗场玻璃。
+    ui::DrawGlassPanel(context, layout.dock, panelRadius, scale, alpha);
     constexpr VideoDockAction actions[5] = {
         VideoDockAction::Edit, VideoDockAction::Reset, VideoDockAction::Save,
         VideoDockAction::SaveAs, VideoDockAction::Delete,
@@ -246,8 +238,8 @@ void VideoEditController::DrawDock(ID2D1DeviceContext* context, float opacity) {
             hoverIndex = index;
         }
         edit_icons::DrawHoverFill(context, rect, scale,
-                                  pressedAction_ == action ? pressedBrush_.Get()
-                                                           : hoverBrush_.Get(),
+                                  pressedAction_ == action ? dockPressedBrush_.Get()
+                                                           : dockHoverBrush_.Get(),
                                   hovered);
         ID2D1Brush* brush = textBrush_.Get();
         if (action == VideoDockAction::Delete && hovered) {
@@ -285,10 +277,8 @@ void VideoEditController::DrawDock(ID2D1DeviceContext* context, float opacity) {
             label = DisabledReason(action);
         }
         if (!label.empty()) {
-            edit_icons::DrawTooltip(context, layout.content, layout.dockItems[hoverIndex],
-                                    label.c_str(), scale, surfaceBrush_.Get(),
-                                    hairlineBrush_.Get(), secondaryBrush_.Get(),
-                                    smallFormat_.Get());
+            ui::DrawTooltip(context, layout.content, layout.dockItems[hoverIndex], label.c_str(),
+                            scale, smallFormat_.Get());
         }
     }
     if (fading) {
@@ -297,15 +287,10 @@ void VideoEditController::DrawDock(ID2D1DeviceContext* context, float opacity) {
                 brush->SetOpacity(1.0f);
             }
         };
-        restore(glassPanelBrush_.Get());
-        restore(glassBorderBrush_.Get());
         restore(textBrush_.Get());
         restore(errorBrush_.Get());
-        restore(hoverBrush_.Get());
-        restore(pressedBrush_.Get());
-        restore(surfaceBrush_.Get());
-        restore(hairlineBrush_.Get());
-        restore(secondaryBrush_.Get());
+        restore(dockHoverBrush_.Get());
+        restore(dockPressedBrush_.Get());
     }
 }
 
@@ -317,33 +302,35 @@ void VideoEditController::SetCropBarOpacity(float opacity) {
         }
     };
     apply(textBrush_.Get());
-    apply(glassPanelBrush_.Get());
-    apply(glassBorderBrush_.Get());
-    apply(glassBrush_.Get());
-    apply(glassHoverBrush_.Get());
-    apply(glassStrongBrush_.Get());
-    apply(glassBorderStrongBrush_.Get());
+    apply(secondaryBrush_.Get());
 }
 
 void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
-    const float raw = transitionActive_ ? transitionRaw_ : 1.0f;
-    const float maskOpacity = transitionActive_ ? SmoothStep((raw - 0.5f) / 0.5f) : 1.0f;
-    const float barOpacity = transitionActive_ ? EaseOutCubic((raw - 0.3f) / 0.7f) : 1.0f;
-    const float dockOpacity = transitionActive_ ? 1.0f - EaseOutCubic(raw / 0.45f) : 0.0f;
-    const D2D1_RECT_F video = AnimatedVideoContentRect();
+    // 进入时遮罩后段浮现、底栏后段浮起、dock 先退；退出时遮罩先隐、底栏滑落、dock 随画面收敛回归。
+    float maskOpacity = 1.0f;
+    float barOpacity = 1.0f;
+    float dockOpacity = 0.0f;
+    if (transitionPhase_ == TransitionPhase::Entering) {
+        const float raw = transitionRaw_;
+        maskOpacity = SmoothStep((raw - 0.5f) / 0.5f);
+        barOpacity = EaseOutCubic((raw - 0.3f) / 0.7f);
+        dockOpacity = 1.0f - EaseOutCubic(raw / 0.45f);
+    } else if (transitionPhase_ == TransitionPhase::Exiting) {
+        const float raw = transitionRaw_;
+        maskOpacity = 1.0f - SmoothStep(raw / 0.5f);
+        barOpacity = 1.0f - EaseOutCubic(raw / 0.7f);
+        dockOpacity = EaseOutCubic(raw / 0.45f);
+    }
+    // 遮罩与裁剪框跟随当前画布帧：与视频绘制使用同一几何，过渡期间始终贴合画面边缘。
+    const VideoCanvasFrame canvas = CurrentCanvasFrame();
+    const D2D1_RECT_F video = canvas.destination;
+    const D2D1_RECT_F frame = MapVideoCropFrame(cropRect_, canvas);
     VideoCropLayout bar = CropLayout();
     RECT client{};
     GetClientRect(hwnd_, &client);
     const float width = static_cast<float>(client.right - client.left);
     const float height = static_cast<float>(client.bottom - client.top);
-    if (video.right > video.left && video.bottom > video.top) {
-        const float videoWidth = video.right - video.left;
-        const float videoHeight = video.bottom - video.top;
-        const D2D1_RECT_F frame =
-            D2D1::RectF(video.left + cropRect_.left * videoWidth,
-                        video.top + cropRect_.top * videoHeight,
-                        video.left + cropRect_.right * videoWidth,
-                        video.top + cropRect_.bottom * videoHeight);
+    if (video.right > video.left && video.bottom > video.top && maskOpacity > 0.001f) {
         dimBrush_->SetOpacity(maskOpacity);
         context->FillRectangle(D2D1::RectF(0.0f, topBarHeight_, width, frame.top),
                                dimBrush_.Get());
@@ -357,8 +344,11 @@ void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
         DrawCropFrame(context, video, frame, maskOpacity);
     }
 
-    if (trimPanel_) {
-        DrawTrimMode(context);
+    if (trimPanel_ || (transitionPhase_ == TransitionPhase::Exiting && exitTrimPanel_)) {
+        DrawTrimMode(context, barOpacity);
+        if (dockOpacity > 0.01f) {
+            DrawDock(context, dockOpacity);
+        }
         return;
     }
 
@@ -378,15 +368,13 @@ void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
     bar.cancel = shifted(bar.cancel);
     bar.apply = shifted(bar.apply);
     SetCropBarOpacity(barOpacity);
-    const float panelRadius = kGlassPanelRadiusDip * scale;
-    context->FillRoundedRectangle(D2D1::RoundedRect(bar.bar, panelRadius, panelRadius),
-                                  glassPanelBrush_.Get());
-    context->DrawRoundedRectangle(D2D1::RoundedRect(bar.bar, panelRadius, panelRadius),
-                                  glassBorderBrush_.Get(), 1.0f);
+    const float panelRadius = kPanelRadiusDip * scale;
+    // 裁剪底栏与视频底栏同款暗场玻璃。
+    ui::DrawGlassPanel(context, bar.bar, panelRadius, scale, barOpacity);
     for (int index = 0; index < 6; ++index) {
         const bool selected = index == cropPreset_;
         const bool highlighted = hoverCropRatio_ == index;
-        DrawGlassChip(context, bar.ratios[index], highlighted, selected);
+        DrawGlassChip(context, bar.ratios[index], highlighted, selected, barOpacity);
         if (buttonFormat_) {
             const wchar_t* label = RatioLabel(index);
             context->DrawText(label, static_cast<UINT32>(wcslen(label)), buttonFormat_.Get(),
@@ -394,7 +382,7 @@ void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
                               D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
-    DrawGlassChip(context, bar.lengthChip, hoverCropLength_, false);
+    DrawGlassChip(context, bar.lengthChip, hoverCropLength_, false, barOpacity);
     if (buttonFormat_) {
         context->DrawText(L"时长", 2, buttonFormat_.Get(), bar.lengthChip,
                           textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -410,12 +398,12 @@ void VideoEditController::DrawCropMode(ID2D1DeviceContext* context) {
                               D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
-    DrawGlassChip(context, bar.cancel, hoverCropButton_ == 1, false);
+    DrawGlassChip(context, bar.cancel, hoverCropButton_ == 1, false, barOpacity);
     if (buttonFormat_) {
         context->DrawText(L"取消", 2, buttonFormat_.Get(), bar.cancel, textBrush_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
-    DrawGlassChip(context, bar.apply, hoverCropButton_ == 2, true);
+    DrawGlassChip(context, bar.apply, hoverCropButton_ == 2, true, barOpacity);
     if (buttonFormat_) {
         context->DrawText(L"应用", 2, buttonFormat_.Get(), bar.apply, textBrush_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -470,14 +458,39 @@ void VideoEditController::DrawCropFrame(ID2D1DeviceContext* context,
     inverseBrush_->SetOpacity(1.0f);
 }
 
-void VideoEditController::DrawTrimMode(ID2D1DeviceContext* context) {
-    const VideoTrimLayout layout = TrimLayout();
+void VideoEditController::DrawTrimMode(ID2D1DeviceContext* context, float opacity) {
+    const float alpha = std::clamp(opacity, 0.0f, 1.0f);
+    VideoTrimLayout layout = TrimLayout();
     const float scale = std::max(1.0f, dpiScale_);
-    context->FillRectangle(layout.bar, surfaceBrush_.Get());
-    context->FillRectangle(
-        D2D1::RectF(layout.bar.left, layout.bar.top, layout.bar.right,
-                    layout.bar.top + 1.0f),
-        hairlineBrush_.Get());
+    // 过渡期间整条截取栏向下滑落：位置与透明度共用同一缓动曲线。
+    const float offset = (1.0f - alpha) * 26.0f * scale;
+    if (offset > 0.001f) {
+        const auto shifted = [offset](D2D1_RECT_F& rect) {
+            rect.top += offset;
+            rect.bottom += offset;
+        };
+        shifted(layout.bar);
+        shifted(layout.play);
+        shifted(layout.readout);
+        shifted(layout.track);
+        shifted(layout.cropTool);
+        shifted(layout.cancel);
+        shifted(layout.apply);
+    }
+    const bool fading = alpha < 0.999f;
+    if (fading) {
+        const auto apply = [alpha](ID2D1SolidColorBrush* brush) {
+            if (brush != nullptr) {
+                brush->SetOpacity(alpha);
+            }
+        };
+        apply(textBrush_.Get());
+        apply(secondaryBrush_.Get());
+        apply(trackBrush_.Get());
+        apply(inverseBrush_.Get());
+    }
+    // 时长底栏与视频底栏同款暗场玻璃，整宽贴底。
+    ui::DrawGlassPanel(context, layout.bar, 0.0f, scale, alpha);
 
     const float centerY = (layout.play.top + layout.play.bottom) * 0.5f;
     const float centerX = (layout.play.left + layout.play.right) * 0.5f;
@@ -581,20 +594,18 @@ void VideoEditController::DrawTrimMode(ID2D1DeviceContext* context) {
     const bool cropToolHovered = trimHover_ == TrimPart::CropTool;
     const bool cancelHovered = trimHover_ == TrimPart::Cancel;
     const bool applyHovered = trimHover_ == TrimPart::Apply;
-    const float radius = kGlassChipRadiusDip * scale;
-    context->FillRoundedRectangle(
-        D2D1::RoundedRect(layout.cropTool, radius, radius),
-        cropToolHovered ? hoverBrush_.Get() : surfaceBrush_.Get());
-    context->DrawRoundedRectangle(D2D1::RoundedRect(layout.cropTool, radius, radius),
-                                  hairlineBrush_.Get(), 1.0f);
-    context->FillRoundedRectangle(
-        D2D1::RoundedRect(layout.cancel, radius, radius),
-        cancelHovered ? hoverBrush_.Get() : surfaceBrush_.Get());
-    context->DrawRoundedRectangle(D2D1::RoundedRect(layout.cancel, radius, radius),
-                                  hairlineBrush_.Get(), 1.0f);
-    context->FillRoundedRectangle(
-        D2D1::RoundedRect(layout.apply, radius, radius),
-        applyHovered ? buttonHoverBrush_.Get() : pressedBrush_.Get());
+    const float radius = kControlRadiusDip * scale;
+    const auto drawDarkChip = [&](const D2D1_RECT_F& rect, bool hovered, bool emphasized) {
+        const float fillAlpha =
+            emphasized ? kDarkPressedFillAlpha : (hovered ? kDarkHoverFillAlpha : 0.0f);
+        const float borderAlpha =
+            (hovered || emphasized) ? kDarkGlassBorderStrongAlpha : kDarkHairlineAlpha;
+        ui::DrawButtonSurface(context, rect, radius, kDarkTextColor, fillAlpha, true,
+                              kDarkTextColor, borderAlpha, scale, alpha);
+    };
+    drawDarkChip(layout.cropTool, cropToolHovered, false);
+    drawDarkChip(layout.cancel, cancelHovered, false);
+    drawDarkChip(layout.apply, applyHovered, true);
     if (buttonFormat_) {
         context->DrawText(L"画面", 2, buttonFormat_.Get(), layout.cropTool, textBrush_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -603,16 +614,24 @@ void VideoEditController::DrawTrimMode(ID2D1DeviceContext* context) {
         context->DrawText(L"应用", 2, buttonFormat_.Get(), layout.apply, textBrush_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
+    if (fading) {
+        const auto restore = [](ID2D1SolidColorBrush* brush) {
+            if (brush != nullptr) {
+                brush->SetOpacity(1.0f);
+            }
+        };
+        restore(textBrush_.Get());
+        restore(secondaryBrush_.Get());
+        restore(trackBrush_.Get());
+        restore(inverseBrush_.Get());
+    }
 }
 
 void VideoEditController::DrawExporting(ID2D1DeviceContext* context) {
     const VideoExportLayout layout = ExportLayout();
     const float scale = std::max(1.0f, dpiScale_);
-    const float panelRadius = kGlassPanelRadiusDip * scale;
-    context->FillRoundedRectangle(D2D1::RoundedRect(layout.panel, panelRadius, panelRadius),
-                                  surfaceBrush_.Get());
-    context->DrawRoundedRectangle(D2D1::RoundedRect(layout.panel, panelRadius, panelRadius),
-                                  hairlineBrush_.Get(), 1.0f);
+    const float panelRadius = kPanelRadiusDip * scale;
+    ui::DrawGlassPanel(context, layout.panel, panelRadius, scale);
     const float centerX = (layout.panel.left + layout.panel.right) * 0.5f;
     const float centerY = layout.panel.top + 40.0f * scale;
     const float radius = 15.0f * scale;
@@ -654,11 +673,8 @@ void VideoEditController::DrawExporting(ID2D1DeviceContext* context) {
 void VideoEditController::DrawConfirmPopup(ID2D1DeviceContext* context) {
     const VideoConfirmLayout layout = ConfirmLayout();
     const float scale = std::max(1.0f, dpiScale_);
-    const float radius = kGlassPanelRadiusDip * scale;
-    context->FillRoundedRectangle(D2D1::RoundedRect(layout.popup, radius, radius),
-                                  surfaceBrush_.Get());
-    context->DrawRoundedRectangle(D2D1::RoundedRect(layout.popup, radius, radius),
-                                  hairlineBrush_.Get(), 1.0f);
+    const float radius = kPanelRadiusDip * scale;
+    ui::DrawGlassPanel(context, layout.popup, radius, scale);
     const bool overwrite = popup_ == Popup::Overwrite;
     const wchar_t* message =
         overwrite ? L"覆盖原文件并导出？" : L"导出将丢弃以下内容";
@@ -684,22 +700,21 @@ void VideoEditController::DrawConfirmPopup(ID2D1DeviceContext* context) {
                           DWRITE_MEASURING_MODE_NATURAL);
     }
     const bool primaryHovered = hoverConfirm_ == ConfirmPart::Primary;
-    const bool primaryPressed = pressedConfirm_ == ConfirmPart::Primary;
     context->FillRoundedRectangle(
         D2D1::RoundedRect(layout.primary, 7.0f * scale, 7.0f * scale),
-        primaryHovered ? buttonHoverBrush_.Get() : pressedBrush_.Get());
+        primaryHovered ? buttonHoverBrush_.Get() : primaryBrush_.Get());
     const bool cancelHovered = hoverConfirm_ == ConfirmPart::Cancel;
-    context->FillRoundedRectangle(
-        D2D1::RoundedRect(layout.cancel, 7.0f * scale, 7.0f * scale),
-        cancelHovered ? hoverBrush_.Get() : surfaceBrush_.Get());
-    context->DrawRoundedRectangle(D2D1::RoundedRect(layout.cancel, 7.0f * scale,
-                                                    7.0f * scale),
-                                  hairlineBrush_.Get(), 1.0f);
+    const float cancelFillAlpha = cancelHovered ? kDarkHoverFillAlpha : 0.0f;
+    const float cancelBorderAlpha =
+        cancelHovered ? kDarkGlassBorderStrongAlpha : kDarkHairlineAlpha;
+    ui::DrawButtonSurface(context, layout.cancel, 7.0f * scale, kDarkTextColor,
+                          cancelFillAlpha, true, kDarkTextColor, cancelBorderAlpha, scale,
+                          1.0f);
     if (buttonFormat_) {
         const wchar_t* primaryText = overwrite ? L"覆盖" : L"继续导出";
+        // 主按钮保持浅灰填充，文字使用深色以保证亮底可读。
         context->DrawText(primaryText, static_cast<UINT32>(wcslen(primaryText)),
-                          buttonFormat_.Get(), layout.primary,
-                          primaryPressed ? secondaryBrush_.Get() : textBrush_.Get(),
+                          buttonFormat_.Get(), layout.primary, darkTextBrush_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         context->DrawText(L"取消", 2, buttonFormat_.Get(), layout.cancel, textBrush_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);

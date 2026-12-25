@@ -27,11 +27,6 @@ public:
     void SetDpiScale(float dpiScale) { dpiScale_ = dpiScale; }
     void SetActive(bool active) { active_ = active; }
     bool active() const { return active_; }
-    // 「正在播放」芯片仅在 Photo/Video 模式且窗口非全屏时参与命中。
-    void SetNowPlaying(bool visible, bool compact) {
-        nowPlayingVisible_ = visible;
-        nowPlayingCompact_ = compact;
-    }
     static void SetRoundedCorners(HWND hwnd, bool rounded);
     static void EnterFullscreen(HWND hwnd, RECT& savedRect, LONG_PTR& savedStyle,
                                 bool& fullscreen);
@@ -59,8 +54,6 @@ private:
     ChromeButton hovered_ = ChromeButton::None;
     ChromeButton pressed_ = ChromeButton::None;
     bool active_ = true;
-    bool nowPlayingVisible_ = false;
-    bool nowPlayingCompact_ = false;
     float dpiScale_ = 1.0f;
 };
 

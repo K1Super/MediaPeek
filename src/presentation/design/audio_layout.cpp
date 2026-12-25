@@ -21,7 +21,7 @@ D2D1_RECT_F Row(float left, float top, float width, float height) {
 AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dpiScale,
                                float margin, bool hasTrack, bool volumePopup,
                                bool hasArtist, bool hasAlbum, bool hasFormat,
-                               bool hasCover, bool errorState, bool showNextTrack,
+                               bool errorState, bool showNextTrack,
                                bool showDefaultPlayerPrompt, bool showEmptyError) {
     AudioLayout layout;
     const float scale = std::max(1.0f, dpiScale);
@@ -78,30 +78,23 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
         const float coverSize = std::clamp(
             std::min(contentHeight - 48.0f * scale, contentWidth * 0.44f), 200.0f * scale,
             460.0f * scale);
+        // 左侧封面位始终存在：无嵌入封面时由渲染端绘制内置默认封面。
         layout.coverSize =
-            hasCover
-                ? std::min(coverSize, std::max(1.0f, std::min(contentWidth, contentHeight)))
-                : 0.0f;
+            std::min(coverSize, std::max(1.0f, std::min(contentWidth, contentHeight)));
         const float gap = 44.0f * scale;
         const float textWidth =
-            hasCover
-                ? std::min(420.0f * scale,
-                           std::max(120.0f * scale,
-                                    contentWidth - layout.coverSize - gap))
-                : std::min(560.0f * scale, std::max(160.0f * scale, contentWidth));
-        const float groupWidth = layout.coverSize + (hasCover ? gap : 0.0f) + textWidth;
+            std::min(420.0f * scale,
+                     std::max(120.0f * scale, contentWidth - layout.coverSize - gap));
+        const float groupWidth = layout.coverSize + gap + textWidth;
         const float groupLeft = left + std::max(0.0f, (contentWidth - groupWidth) * 0.5f);
         const float coverTop = top + (contentHeight - layout.coverSize) * 0.5f;
-        if (hasCover) {
-            layout.cover = D2D1::RectF(groupLeft, coverTop, groupLeft + layout.coverSize,
-                                       coverTop + layout.coverSize);
-        }
-        const float columnLeft =
-            hasCover ? layout.cover.right + gap : groupLeft;
+        layout.cover = D2D1::RectF(groupLeft, coverTop, groupLeft + layout.coverSize,
+                                   coverTop + layout.coverSize);
+        const float columnLeft = layout.cover.right + gap;
         const float columnWidth = textWidth;
 
         const float titleHeight = 80.0f * scale;
-        const float controlsHeight = 44.0f * scale;
+        const float controlsHeight = kAudioControlBarHeightDip * scale;
         float cursor = 0.0f;
         if (errorState) {
             const float reasonHeight = 22.0f * scale;
@@ -110,9 +103,7 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
             const float stackHeight = titleHeight + 8.0f * scale + reasonHeight +
                                       8.0f * scale + actionHeight + 16.0f * scale +
                                       controlsHeight + promptHeight;
-            cursor = hasCover
-                         ? coverTop + std::max(0.0f, (layout.coverSize - stackHeight) * 0.5f)
-                         : top + std::max(0.0f, (contentHeight - stackHeight) * 0.5f);
+            cursor = coverTop + std::max(0.0f, (layout.coverSize - stackHeight) * 0.5f);
             if (cursor + stackHeight > bottom) {
                 cursor = std::max(top, bottom - stackHeight);
             }
@@ -136,9 +127,7 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
             const float stackHeight = titleHeight + 8.0f * scale + artistHeight + albumHeight +
                                       formatHeight + 12.0f * scale + progressHeight + timeHeight +
                                       10.0f * scale + controlsHeight + promptHeight;
-            cursor = hasCover
-                         ? coverTop + std::max(0.0f, (layout.coverSize - stackHeight) * 0.5f)
-                         : top + std::max(0.0f, (contentHeight - stackHeight) * 0.5f);
+            cursor = coverTop + std::max(0.0f, (layout.coverSize - stackHeight) * 0.5f);
             if (cursor + stackHeight > bottom) {
                 cursor = std::max(top, bottom - stackHeight);
             }
@@ -170,14 +159,20 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
         }
         layout = [&] {
             AudioLayout result = layout;
-            const float playSize = 44.0f * scale;
-            const float sideSize = 32.0f * scale;
+            const float playSize = kAudioPlayButtonDip * scale;
+            const float sideSize = kAudioSideButtonDip * scale;
             const float mainGap = 12.0f * scale;
             const float groupGap = 24.0f * scale;
             const float sideGap = 6.0f * scale;
-            const float total = sideSize * 5.0f + playSize + mainGap * 2.0f + groupGap +
-                                sideGap * 2.0f;
-            float controlsLeft = columnLeft + std::max(0.0f, (columnWidth - total) * 0.5f);
+            const float dividerWidth = 1.0f * scale;
+            const float barPadding = kAudioControlBarPaddingDip * scale;
+            const float controlsTotal = sideSize * 5.0f + playSize + mainGap * 2.0f +
+                                        groupGap * 2.0f + dividerWidth + sideGap * 2.0f;
+            const float barWidth = std::min(columnWidth, controlsTotal + barPadding * 2.0f);
+            const float barLeft = columnLeft + std::max(0.0f, (columnWidth - barWidth) * 0.5f);
+            result.controlBar =
+                D2D1::RectF(barLeft, cursor, barLeft + barWidth, cursor + controlsHeight);
+            float controlsLeft = barLeft + barPadding;
             const float centerY = cursor + controlsHeight * 0.5f;
             result.previous = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                           controlsLeft + sideSize,
@@ -188,7 +183,7 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
             controlsLeft += playSize + mainGap;
             result.next = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                       controlsLeft + sideSize, centerY + sideSize * 0.5f);
-            controlsLeft += sideSize + groupGap;
+            controlsLeft += sideSize + groupGap + dividerWidth + groupGap;
             result.playMode = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                           controlsLeft + sideSize,
                                           centerY + sideSize * 0.5f);
@@ -200,7 +195,7 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
                                         controlsLeft + sideSize, centerY + sideSize * 0.5f);
             if (showDefaultPlayerPrompt) {
                 result.defaultPlayerLine =
-                    Row(columnLeft, cursor + controlsHeight + 10.0f * scale, columnWidth,
+                    Row(columnLeft, cursor + controlsHeight + 16.0f * scale, columnWidth,
                         20.0f * scale);
             }
             return result;
@@ -210,19 +205,15 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
             std::min(contentWidth - 64.0f * scale, contentHeight * 0.42f), 160.0f * scale,
             320.0f * scale);
         layout.coverSize =
-            hasCover
-                ? std::min(coverSize, std::max(1.0f, std::min(contentWidth, contentHeight)))
-                : 0.0f;
+            std::min(coverSize, std::max(1.0f, std::min(contentWidth, contentHeight)));
         const float coverLeft = left + (contentWidth - layout.coverSize) * 0.5f;
         const float coverTop = top + 8.0f * scale;
-        if (hasCover) {
-            layout.cover = D2D1::RectF(coverLeft, coverTop, coverLeft + layout.coverSize,
-                                       coverTop + layout.coverSize);
-        }
+        layout.cover = D2D1::RectF(coverLeft, coverTop, coverLeft + layout.coverSize,
+                                   coverTop + layout.coverSize);
         const float columnWidth =
             std::min(420.0f * scale, std::max(120.0f * scale, contentWidth - 64.0f * scale));
         const float columnLeft = left + (contentWidth - columnWidth) * 0.5f;
-        float cursor = hasCover ? layout.cover.bottom + 24.0f * scale : top + 24.0f * scale;
+        float cursor = layout.cover.bottom + 24.0f * scale;
         const float titleHeight = 32.0f * scale;
         const float playSize = 40.0f * scale;
         if (errorState) {
@@ -264,14 +255,20 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
                 Row(columnLeft + columnWidth * 0.5f, cursor, columnWidth * 0.5f, 16.0f * scale);
             cursor += 16.0f * scale + 10.0f * scale;
         }
-        const float sideSize = 32.0f * scale;
+        const float sideSize = kAudioSideButtonDip * scale;
         const float mainGap = 10.0f * scale;
         const float groupGap = 18.0f * scale;
         const float sideGap = 6.0f * scale;
-        const float total = sideSize * 5.0f + playSize + mainGap * 2.0f + groupGap +
-                            sideGap * 2.0f;
-        float controlsLeft = columnLeft + std::max(0.0f, (columnWidth - total) * 0.5f);
-        const float centerY = cursor + playSize * 0.5f;
+        const float dividerWidth = 1.0f * scale;
+        const float barPadding = kAudioControlBarPaddingDip * scale;
+        const float controlsTotal = sideSize * 5.0f + playSize + mainGap * 2.0f +
+                                    groupGap * 2.0f + dividerWidth + sideGap * 2.0f;
+        const float barWidth = std::min(columnWidth, controlsTotal + barPadding * 2.0f);
+        const float barLeft = columnLeft + std::max(0.0f, (columnWidth - barWidth) * 0.5f);
+        const float barHeight = kAudioControlBarHeightDip * scale;
+        layout.controlBar = D2D1::RectF(barLeft, cursor, barLeft + barWidth, cursor + barHeight);
+        float controlsLeft = barLeft + barPadding;
+        const float centerY = cursor + barHeight * 0.5f;
         layout.previous = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                       controlsLeft + sideSize, centerY + sideSize * 0.5f);
         controlsLeft += sideSize + mainGap;
@@ -280,7 +277,7 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
         controlsLeft += playSize + mainGap;
         layout.next = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                   controlsLeft + sideSize, centerY + sideSize * 0.5f);
-        controlsLeft += sideSize + groupGap;
+        controlsLeft += sideSize + groupGap + dividerWidth + groupGap;
         layout.playMode = D2D1::RectF(controlsLeft, centerY - sideSize * 0.5f,
                                       controlsLeft + sideSize, centerY + sideSize * 0.5f);
         controlsLeft += sideSize + sideGap;
@@ -292,7 +289,7 @@ AudioLayout ComputeAudioLayout(float width, float height, float topBar, float dp
         if (showDefaultPlayerPrompt) {
             const float lineWidth = std::min(320.0f * scale, columnWidth);
             const float lineLeft = columnLeft + (columnWidth - lineWidth) * 0.5f;
-            const float lineTop = centerY + playSize * 0.5f + 10.0f * scale;
+            const float lineTop = cursor + barHeight + 16.0f * scale;
             layout.defaultPlayerLine =
                 D2D1::RectF(lineLeft, lineTop, lineLeft + lineWidth, lineTop + 20.0f * scale);
         }
@@ -390,11 +387,11 @@ AudioQueuePanelLayout ComputeAudioQueuePanelLayout(float width, float height,
     if (width <= 1.0f || height <= 1.0f) {
         return layout;
     }
-    const float margin = 16.0f * scale;
-    const float top = 54.0f * scale;
-    const float right = width - margin;
-    const float left = std::max(margin, right - 380.0f * scale);
-    const float bottom = height - margin;
+    const float leftMargin = kQueueLeftDip * scale;
+    const float top = kQueueTopDip * scale;
+    const float left = leftMargin;
+    const float right = std::min(width - leftMargin, left + kQueueWidthDip * scale);
+    const float bottom = height - kQueueBottomDip * scale;
     if (right <= left || bottom <= top) {
         return layout;
     }
@@ -402,7 +399,7 @@ AudioQueuePanelLayout ComputeAudioQueuePanelLayout(float width, float height,
     const float verticalPadding = 8.0f * scale;
     layout.list = D2D1::RectF(left + 4.0f * scale, top + verticalPadding,
                               right - 4.0f * scale, bottom - verticalPadding);
-    layout.rowHeight = 44.0f * scale;
+    layout.rowHeight = kQueueRowHeightDip * scale;
     const float listHeight = layout.list.bottom - layout.list.top;
     if (layout.rowHeight <= 0.0f || listHeight <= 0.0f) {
         return layout;
@@ -413,6 +410,31 @@ AudioQueuePanelLayout ComputeAudioQueuePanelLayout(float width, float height,
     }
     layout.visible = true;
     return layout;
+}
+
+float ComputeAudioQueuePanelOffsetX(float progress, float dpiScale) {
+    const float scale = std::max(1.0f, dpiScale);
+    return -(1.0f - EaseAudioQueueMotion(progress)) * kAudioQueuePanelSlideDip * scale;
+}
+
+AudioQueueRowColumns ComputeAudioQueueRowColumns(float listWidth, float rowHeight,
+                                                 float dpiScale) {
+    AudioQueueRowColumns columns;
+    const float scale = std::max(1.0f, dpiScale);
+    const float width = std::max(0.0f, listWidth);
+    columns.indexOffset = 14.0f * scale;
+    columns.indexWidth = 22.0f * scale;
+    columns.durationWidth = 48.0f * scale;
+    columns.durationOffset = width - 12.0f * scale - columns.durationWidth;
+    const float remaining = std::max(
+        0.0f, columns.durationOffset - (columns.indexOffset + columns.indexWidth + 8.0f * scale));
+    columns.artistWidth = std::min(96.0f * scale, remaining * 0.35f);
+    columns.artistOffset = columns.durationOffset - 6.0f * scale - columns.artistWidth;
+    columns.titleOffset = columns.indexOffset + columns.indexWidth + 8.0f * scale;
+    const float titleRight = std::max(columns.titleOffset, columns.artistOffset - 6.0f * scale);
+    columns.titleWidth = titleRight - columns.titleOffset;
+    columns.textHeight = rowHeight - 15.0f * scale;
+    return columns;
 }
 
 int HitTestAudioQueueRow(const AudioQueuePanelLayout& layout, float x, float y,

@@ -147,23 +147,10 @@ ChromeButton WindowChrome::ButtonAt(HWND hwnd, POINT client, bool fullscreen) co
         return ChromeButton::None;
     }
     const float width = static_cast<float>(rect.right - rect.left);
-    const float scale = std::max(1.0f, dpiScale_);
-    const float chipWidth =
-        nowPlayingVisible_
-            ? (nowPlayingCompact_ ? kNowPlayingChipCompactWidthDip : kNowPlayingChipWidthDip) *
-                  scale
-            : 0.0f;
     const ChromeLayout layout =
-        ComputeChromeLayout(width, static_cast<float>(rect.bottom - rect.top), dpiScale_,
-                            chipWidth);
-    D2D1_RECT_F chip{};
-    const D2D1_RECT_F* chipPointer = nullptr;
-    if (nowPlayingVisible_) {
-        chip = ComputeNowPlayingChipRect(width, dpiScale_, nowPlayingCompact_);
-        chipPointer = &chip;
-    }
+        ComputeChromeLayout(width, static_cast<float>(rect.bottom - rect.top), dpiScale_);
     return HitTestChromeButton(layout, static_cast<float>(client.x),
-                               static_cast<float>(client.y), chipPointer);
+                               static_cast<float>(client.y));
 }
 
 LRESULT WindowChrome::HitTest(HWND hwnd, POINT client, bool fullscreen) const {
@@ -237,7 +224,9 @@ bool WindowChrome::OnLButtonUp(HWND hwnd, POINT client, bool fullscreen,
     }
     const ChromeButton button = pressed_;
     pressed_ = ChromeButton::None;
-    ReleaseCapture();
+    if (GetCapture() == hwnd) {
+        ReleaseCapture();
+    }
     const ChromeButton hit = ButtonAt(hwnd, client, fullscreen);
     if (hit == button) {
         action = button;

@@ -4,3 +4,4 @@
 
 IDI_MEDIAPEEK_APP ICON "assets/mediapeek.ico"
 IDR_MEDIAPEEK_LOGO RCDATA "assets/logo.png"
+IDR_MEDIAPEEK_DEFAULT_COVER RCDATA "assets/default_cover.png"
